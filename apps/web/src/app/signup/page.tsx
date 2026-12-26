@@ -22,6 +22,8 @@ export default function SignupPage() {
   const [password, setPassword] = useState('');
   const [city, setCity] = useState<string>('Bengaluru');
   const [address, setAddress] = useState('');
+  const [latitude, setLatitude] = useState('');
+  const [longitude, setLongitude] = useState('');
   const [diet, setDiet] = useState<DietType>('veg');
   const [allergens, setAllergens] = useState<string[]>([]);
   const [customAllergen, setCustomAllergen] = useState('');
@@ -47,6 +49,14 @@ export default function SignupPage() {
     e.preventDefault();
     setError(null);
     setSubmitting(true);
+    const hasLat = latitude.trim().length > 0;
+    const hasLng = longitude.trim().length > 0;
+    if (hasLat !== hasLng) {
+      setError('Enter both latitude and longitude together, or leave both blank.');
+      setSubmitting(false);
+      return;
+    }
+
     try {
       const res = await apiFetch<{ token: string }>('/api/auth/register', {
         method: 'POST',
@@ -56,6 +66,9 @@ export default function SignupPage() {
           password,
           city,
           ...(address.trim() ? { address: address.trim() } : {}),
+          ...(hasLat && hasLng
+            ? { latitude: Number(latitude), longitude: Number(longitude) }
+            : {}),
           diet,
           allergens,
           defaultBudget: budget.trim() ? Number(budget) : null,
@@ -169,12 +182,46 @@ export default function SignupPage() {
                 Street Address (optional)
               </label>
               <Input
-                placeholder="Leave blank for city-centre coordinates"
+                placeholder="Street address (ETA stays approximate unless geocoded/coords set)"
                 value={address}
                 onChange={(e) => setAddress(e.target.value)}
               />
             </div>
           </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label className="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-ink-500">
+                Latitude (optional)
+              </label>
+              <Input
+                type="number"
+                step="any"
+                min={-90}
+                max={90}
+                placeholder="e.g. 12.9716"
+                value={latitude}
+                onChange={(e) => setLatitude(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-ink-500">
+                Longitude (optional)
+              </label>
+              <Input
+                type="number"
+                step="any"
+                min={-180}
+                max={180}
+                placeholder="e.g. 77.5946"
+                value={longitude}
+                onChange={(e) => setLongitude(e.target.value)}
+              />
+            </div>
+          </div>
+          <p className="-mt-3 text-[11px] text-ink-500">
+            Without coordinates (or a configured server geocoder), ETAs honestly use city-centre fallback coordinates and are labeled as approximate.
+          </p>
 
           <div>
             <label className="mb-2 block text-xs font-semibold uppercase tracking-wide text-ink-500">

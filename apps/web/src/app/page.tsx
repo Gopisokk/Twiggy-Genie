@@ -114,7 +114,7 @@ export default function LandingPage() {
       </section>
 
       <section className="mt-10 grid gap-6 lg:grid-cols-2">
-        <Card className="p-6 sm:p-8">
+        <Card className="min-w-0 p-5 sm:p-8">
           <h2 className="text-xl font-bold text-ink-900">
             Prompt-Injection Resistant by Architecture
           </h2>
@@ -138,7 +138,7 @@ export default function LandingPage() {
           </ul>
         </Card>
 
-        <Card className="p-6 sm:p-8">
+        <Card className="min-w-0 p-5 sm:p-8">
           <h2 className="text-xl font-bold text-ink-900">
             Connect Any External MCP Client
           </h2>
@@ -146,7 +146,7 @@ export default function LandingPage() {
             Authenticate per user with an opaque Bearer token generated at signup, login,
             or via the automated <code className="font-mono text-xs">POST /api/eval/token</code> contract.
           </p>
-          <pre className="mt-4 overflow-x-auto rounded-xl bg-stone-900 p-4 font-mono text-xs text-stone-100">
+          <pre className="mt-4 max-w-full overflow-x-auto rounded-xl bg-stone-900 p-4 font-mono text-xs text-stone-100">
 {`POST /api/eval/token
 {
   "diet": "veg",
