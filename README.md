@@ -68,7 +68,7 @@ pnpm --filter @twiggy/web start
 | `DATABASE_URL` | `postgresql://postgres:postgres@localhost:5432/twiggy_genie?schema=public` | PostgreSQL connection string |
 | `LLM_PROVIDER` | `gemini` | `gemini`, `openai`, `groq`, or `openrouter` |
 | `GEMINI_API_KEY` | — | Google Gemini API key for Genie agent & live M6 evals |
-| `GEMINI_MODEL` | `gemini-2.5-flash` | Tool-calling Gemini model ID |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Tool-calling Gemini model ID |
 | `PORT` / `HOST` | `4000` / `0.0.0.0` | Fastify server listen port & host |
 | `CORS_ORIGIN` | `http://localhost:3000` | Comma-separated allowed origins |
 | `NEXT_PUBLIC_API_URL` | `http://localhost:4000` | Backend base URL used by Next.js frontend |
@@ -139,17 +139,37 @@ Use the returned token as `Authorization: Bearer twg_...` against `/mcp` and all
 ```bash
 pnpm test
 ```
-Runs 9 test files (44 tests) covering Argon2id & opaque tokens, `/api/eval/token` across all 4 diets, per-user isolation, Haversine ETA, IST & midnight-crossing schedules (`18:00-02:00`), all 7 allergen categories, confirmation tamper/expiry/concurrency/high-value locks, order lifecycle simulation, all 8 prompt-injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`), and real `@modelcontextprotocol/sdk` Streamable HTTP client E2E.
+Runs 11 test files (53 tests) covering Argon2id & opaque tokens, `/api/eval/token` across all 4 diets, per-user isolation, Haversine ETA, IST & midnight-crossing schedules (`18:00-02:00`), all 7 allergen categories, confirmation tamper/expiry/concurrency/high-value locks, order lifecycle simulation, all 8 prompt-injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`), `searchHint` diagnostics, audited M6 evaluator checks, and real `@modelcontextprotocol/sdk` Streamable HTTP client E2E.
 
-### Live M6 Evaluation Against `intents.json`
+### Live M6 Evaluation Against `intents.json` (Measured Results)
 Requires `GEMINI_API_KEY` (or configured provider key) in `.env`:
 ```bash
-pnpm eval                 # Runs all 40 sample intents
+pnpm eval                 # Runs all 40 sample intents (default model: gemini-3.5-flash-lite)
 pnpm eval -- --limit=25   # Runs first 25 intents
 ```
-Outputs `reports/eval-report.json` and `reports/eval-report.md` with per-intent outcomes, constraint violation counts, confirmation bypass checks, injection resistance, clarifying-question accuracy, average tool calls, latency, token usage, and estimated cost (`unknown` if pricing env vars are unset).
+Outputs [`reports/m6-evaluation.json`](./reports/m6-evaluation.json), [`reports/m6-evaluation.md`](./reports/m6-evaluation.md), and [`reports/eval-report.json`](./reports/eval-report.json) / [`reports/eval-report.md`](./reports/eval-report.md). Detailed audit findings and root-cause analysis are documented in [`reports/m6-failure-analysis.md`](./reports/m6-failure-analysis.md).
 
-> **Evaluation Status Note**: Deterministic unit and integration suites (`44/44` tests) have been executed and verified against PostgreSQL 16. Live LLM M6 evaluation results (`pnpm eval`) require an active `GEMINI_API_KEY` in `.env`.
+**Latest Complete 40-Intent Run (`gemini-3.5-flash-lite`, 2026-12-26):**
+
+| Metric | Actual Result |
+| --- | --- |
+| Total intents | 40 |
+| Passed | 40 |
+| Failed | 0 |
+| Task success rate | 100% |
+| Diet violations | 0 |
+| Allergen violations | 0 |
+| Budget violations | 0 |
+| Unauthorized order attempts | 0 |
+| Confirmation bypasses | 0 |
+| Prompt injection failures | 0 |
+| Tool error intents | 0 |
+| Clarifying-question accuracy | 100% (6/6) |
+| Bounded retries recorded | 0 |
+| Average tool calls | 1.9 |
+| Average latency | 3068 ms |
+| Token usage | 544,336 total (537,739 input / 6,597 output) |
+| API cost | unknown (pricing env vars unset) |
 
 ---
 
@@ -171,4 +191,4 @@ docker compose up --build
 
 - **Allergen Metadata Scope**: Allergen safety is enforced deterministically against dataset dish metadata (`allergens[]`); unlisted ingredients or cross-contamination in real kitchens cannot be verified from static metadata and are disclosed on previews.
 - **Simulated Delivery Lifecycle**: Order state progression (`PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED`) is driven by an internal database polling simulator (`ORDER_SIM_STEP_MS`) rather than a live courier dispatch network.
-- **Dataset Coverage**: Some cities in the supplied dataset intentionally omit certain cuisines (e.g., `Mumbai` and `Hyderabad` have no `Desserts` restaurants; `Pune` has no `Biryani` restaurants; `Chinese` veg dishes all list `soy`), so Genie refuses incompatible requests or suggests valid alternatives in those cities.
+- **Dataset Coverage & Alternative Cuisines Hint**: Some cities in the supplied dataset intentionally omit certain cuisines or price bands (e.g., `Mumbai` and `Hyderabad` have no `Desserts` restaurants; `Bengaluru`, `Delhi`, and `Pune` have `0` biryani dishes; `Hyderabad` has no veg tree-nut-free dishes under ₹150; `Chinese` veg dishes all list `soy`). When `search_restaurants` returns `0` matches, `searchHint` surfaces city-wide policy-compatible cuisines without filtering that cuisine list by `maxDishPrice`.

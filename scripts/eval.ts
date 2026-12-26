@@ -9,31 +9,60 @@ import {
 
 async function main() {
   const limitArg = process.argv.find((a) => a.startsWith('--limit='));
+  const idsArg = process.argv.find((a) => a.startsWith('--ids='));
   const delayArg = process.argv.find((a) => a.startsWith('--delay='));
   const limit = limitArg ? Number(limitArg.split('=')[1]) : undefined;
-  const delayMsBetweenIntents = delayArg ? Number(delayArg.split('=')[1]) : 400;
+  const intentIds = idsArg
+    ? idsArg
+        .split('=')[1]!
+        .split(',')
+        .map((x) => Number(x.trim()))
+        .filter((n) => Number.isFinite(n))
+    : undefined;
+  const delayMsBetweenIntents = delayArg ? Number(delayArg.split('=')[1]) : 4000;
 
   console.log(
-    `Running Twiggy Genie live M6 evaluation (${limit ? `first ${limit}` : 'all 40'} intents)...`,
+    `Running Twiggy Genie live M6 evaluation (${
+      intentIds?.length
+        ? `intents [${intentIds.join(', ')}]`
+        : limit
+          ? `first ${limit}`
+          : 'all 40'
+    })...`,
   );
 
   const report = await runLiveEvaluation({
     limit: Number.isFinite(limit) ? limit : undefined,
+    intentIds,
     delayMsBetweenIntents: Number.isFinite(delayMsBetweenIntents)
       ? delayMsBetweenIntents
-      : 400,
+      : 4000,
+    onProgress: (index, total, res) => {
+      console.log(
+        `[${index}/${total}] Intent #${res.id} (${res.city}, ${res.diet}) -> ${res.passed ? 'PASS' : 'FAIL'} | tools=${res.metrics.toolCalls} (${res.metrics.toolNames.join(',') || 'none'}) | retries=${res.metrics.retries} | ${res.metrics.latencyMs}ms${res.passed ? '' : ` | category=${res.failureCategory} | reasons=${res.failureReasons.join('; ')}`}`,
+      );
+    },
   });
 
   const reportsDir = resolve(process.cwd(), 'reports');
   mkdirSync(reportsDir, { recursive: true });
 
-  const jsonPath = resolve(reportsDir, 'eval-report.json');
-  const mdPath = resolve(reportsDir, 'eval-report.md');
+  const jsonPath = resolve(reportsDir, 'm6-evaluation.json');
+  const mdPath = resolve(reportsDir, 'm6-evaluation.md');
+  const compatJsonPath = resolve(reportsDir, 'eval-report.json');
+  const compatMdPath = resolve(reportsDir, 'eval-report.md');
 
-  writeFileSync(jsonPath, JSON.stringify(report, null, 2), 'utf-8');
-  writeFileSync(mdPath, formatEvalMarkdownReport(report), 'utf-8');
+  const jsonStr = JSON.stringify(report, null, 2);
+  const mdStr = formatEvalMarkdownReport(report);
 
-  console.log(`Evaluation complete: ${report.passedCount}/${report.evaluatedCount} passed (${report.taskSuccessRate}%).`);
+  writeFileSync(jsonPath, jsonStr, 'utf-8');
+  writeFileSync(mdPath, mdStr, 'utf-8');
+  writeFileSync(compatJsonPath, jsonStr, 'utf-8');
+  writeFileSync(compatMdPath, mdStr, 'utf-8');
+
+  console.log(
+    `Evaluation complete: ${report.passedCount}/${report.evaluatedCount} passed (${report.taskSuccessRate}%).`,
+  );
   console.log(`JSON report written to ${jsonPath}`);
   console.log(`Markdown report written to ${mdPath}`);
 }
