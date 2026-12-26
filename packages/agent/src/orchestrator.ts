@@ -3,6 +3,7 @@ import {
   approveHighValueConfirmation,
   getLatestPendingConfirmation,
   getUserPreferenceSummary,
+  mergeTighterTurnConstraints,
   placeOrder,
   viewCart,
   type AuthContext,
@@ -604,7 +605,28 @@ export async function runGenieTurn(params: {
     loadUserPreferenceMemory(auth.userId),
     getUserPreferenceSummary(auth),
   ]);
+  const priorContext =
+    conversation.context && typeof conversation.context === 'object'
+      ? (conversation.context as { activeConstraints?: import('@twiggy/shared').TurnConstraints })
+      : {};
   const normalizedConstraints = extractNormalizedFoodConstraints(effectiveUserText);
+  const currentTurnConstraints = {
+    ...(normalizedConstraints.vegOnly ? { vegOnly: true } : {}),
+    ...(normalizedConstraints.jainFriendly ? { jainFriendly: true } : {}),
+    excludedAllergens: normalizedConstraints.excludedAllergens,
+    excludedIngredients: normalizedConstraints.excludedIngredients,
+    maxTotalBudgetInr: normalizedConstraints.maxPriceInr,
+  };
+  const hasNewTurnConstraint =
+    Boolean(currentTurnConstraints.vegOnly) ||
+    Boolean(currentTurnConstraints.jainFriendly) ||
+    currentTurnConstraints.excludedAllergens.length > 0 ||
+    currentTurnConstraints.excludedIngredients.length > 0 ||
+    currentTurnConstraints.maxTotalBudgetInr !== null;
+  const activeTurnConstraints = mergeTighterTurnConstraints(
+    initialCart.items.length > 0 ? priorContext.activeConstraints : undefined,
+    hasNewTurnConstraint ? currentTurnConstraints : undefined,
+  );
   const targetLanguage = resolveTargetReplyLanguage({
     preferredLanguage: auth.profile.preferredLanguage,
     latestMessageText: effectiveUserText,
@@ -631,6 +653,7 @@ export async function runGenieTurn(params: {
   const allTools = createGenieTools({
     auth,
     canPlaceOrderThisTurn: false,
+    turnConstraints: activeTurnConstraints,
     executedLedger,
     onToolStart: (trace) => {
       callbacks?.onPhaseChange?.({
@@ -865,6 +888,8 @@ export async function runGenieTurn(params: {
         modelSwitches: totalModelSwitches,
         lastProvider: activeConfig.provider,
         lastModel: activeConfig.modelName,
+        activeConstraints:
+          finalCart.items.length > 0 ? (activeTurnConstraints ?? null) : null,
       } as unknown as Prisma.InputJsonValue,
     },
   });

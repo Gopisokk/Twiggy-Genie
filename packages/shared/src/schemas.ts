@@ -548,6 +548,22 @@ export const GroupModerateParticipantSchema = z.object({
   action: z.enum(['REMOVE_PARTICIPANT', 'CLEAR_PARTICIPANT_ITEMS']),
 });
 
+// ---------------------------------------------------------------------------
+// Request/Turn-Scoped Tightening Constraints (never relax user profile policy)
+// ---------------------------------------------------------------------------
+export const TurnConstraintsSchema = z.object({
+  vegOnly: z.boolean().optional(),
+  jainFriendly: z.boolean().optional(),
+  excludedAllergens: NormalizedAllergensSchema.optional().default([]),
+  excludedIngredients: z
+    .array(z.string().trim().min(1).max(60))
+    .max(20)
+    .optional()
+    .default([]),
+  maxTotalBudgetInr: z.number().int().positive().max(100000).nullable().optional(),
+});
+
+export type TurnConstraints = z.infer<typeof TurnConstraintsSchema>;
 export type UpsertExplicitPreferenceInput = z.infer<typeof UpsertExplicitPreferenceSchema>;
 export type CreateGroupOrderInput = z.infer<typeof CreateGroupOrderInputSchema>;
 export type JoinGroupOrderInput = z.infer<typeof JoinGroupOrderInputSchema>;

@@ -33,6 +33,7 @@ import {
   UpdateCartItemInputSchema,
   UpsertExplicitPreferenceSchema,
   ViewCartInputSchema,
+  type TurnConstraints,
 } from '@twiggy/shared';
 import { createHash } from 'node:crypto';
 import { tool, type ToolSet } from 'ai';
@@ -164,11 +165,19 @@ export function sanitizeToolTraceForClient(
 export function createGenieTools(params: {
   auth: AuthContext;
   canPlaceOrderThisTurn: boolean;
+  turnConstraints?: TurnConstraints;
   executedLedger?: Map<string, { summary: string; result: unknown; toolCallId: string }>;
   onToolStart?: (trace: ToolExecutionTrace) => void;
   onToolTrace?: (trace: ToolExecutionTrace) => void;
 }): ToolSet {
-  const { auth, canPlaceOrderThisTurn, executedLedger, onToolStart, onToolTrace } = params;
+  const {
+    auth,
+    canPlaceOrderThisTurn,
+    turnConstraints,
+    executedLedger,
+    onToolStart,
+    onToolTrace,
+  } = params;
 
   async function executeLogged<TArgs extends Record<string, unknown>, TResult>(
     toolName: string,
@@ -326,7 +335,7 @@ export function createGenieTools(params: {
           'add_to_cart',
           toolCallId,
           args,
-          () => addToCart(auth, args),
+          () => addToCart(auth, args, new Date(), { constraints: turnConstraints }),
           (cart) =>
             `Cart v${cart.version}: ${cart.itemCount} item(s), subtotal ₹${cart.subtotal}`,
         ),
@@ -341,7 +350,7 @@ export function createGenieTools(params: {
           'update_cart_item',
           toolCallId,
           args,
-          () => updateCartItem(auth, args),
+          () => updateCartItem(auth, args, new Date(), { constraints: turnConstraints }),
           (cart) =>
             `Updated cart v${cart.version}: ${cart.itemCount} item(s), subtotal ₹${cart.subtotal}`,
         ),
@@ -386,7 +395,7 @@ export function createGenieTools(params: {
           'preview_order',
           toolCallId,
           args,
-          () => previewOrder(auth, args),
+          () => previewOrder(auth, args, new Date(), { constraints: turnConstraints }),
           (preview) =>
             `Preview ready: ₹${preview.subtotal}, ETA ${preview.estimatedEtaMinutes}m`,
         ),
@@ -411,7 +420,12 @@ export function createGenieTools(params: {
                 'Order placement is blocked until the user explicitly confirms the order preview in their own message or UI button.',
               );
             }
-            return placeOrder(auth, { confirmationId: args.confirmationId });
+            return placeOrder(
+              auth,
+              { confirmationId: args.confirmationId },
+              new Date(),
+              { constraints: turnConstraints },
+            );
           },
           (order) =>
             `Order ${order.orderId} placed (${order.status}, ₹${order.subtotal})`,

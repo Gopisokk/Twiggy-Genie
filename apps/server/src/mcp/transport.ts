@@ -10,6 +10,7 @@ import { createUserMcpServer } from './server.js';
 
 interface ActiveMcpSession {
   userId: string;
+  currentAuth: import('@twiggy/commerce').AuthContext;
   server: McpServer;
   transport: StreamableHTTPServerTransport;
   createdAt: number;
@@ -178,6 +179,9 @@ export async function registerMcpRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
+      // Finding 2: Refresh session's AuthContext from PostgreSQL on every single request
+      // so diet, allergen, city, address, and budget updates take effect immediately.
+      existing.currentAuth = auth;
       existing.lastActiveAt = Date.now();
       forwardFastifyHeadersToRaw(reply);
       reply.hijack();
@@ -234,21 +238,31 @@ export async function registerMcpRoutes(app: FastifyInstance): Promise<void> {
         }
       }
 
-      const server = createUserMcpServer(auth);
+      let latestAuth = auth;
+      const server = createUserMcpServer(() => latestAuth);
       const now = Date.now();
       let transport: StreamableHTTPServerTransport;
+      const sessionHolder: ActiveMcpSession = {
+        userId: auth.userId,
+        get currentAuth() {
+          return latestAuth;
+        },
+        set currentAuth(next) {
+          latestAuth = next;
+        },
+        server,
+        transport: undefined as unknown as StreamableHTTPServerTransport,
+        createdAt: now,
+        lastActiveAt: now,
+      };
       transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: (newSessionId) => {
-          sessions.set(newSessionId, {
-            userId: auth.userId,
-            server,
-            transport,
-            createdAt: now,
-            lastActiveAt: now,
-          });
+          sessionHolder.transport = transport;
+          sessions.set(newSessionId, sessionHolder);
         },
       });
+      sessionHolder.transport = transport;
 
       transport.onclose = () => {
         if (transport.sessionId) {
@@ -265,7 +279,7 @@ export async function registerMcpRoutes(app: FastifyInstance): Promise<void> {
 
     if (request.method === 'POST') {
       // Stateless single-request fallback for clients omitting mcp-session-id
-      const server = createUserMcpServer(auth);
+      const server = createUserMcpServer(() => auth);
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         enableJsonResponse: true,
