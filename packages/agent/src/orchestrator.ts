@@ -22,7 +22,7 @@ import {
   type OrderOutput,
   type PreviewOrderOutput,
 } from '@twiggy/shared';
-import { stepCountIs, streamText, type ModelMessage } from 'ai';
+import { stepCountIs, streamText, type LanguageModel, type ModelMessage } from 'ai';
 import { buildGenieSystemPrompt, type UserOrderMemoryItem } from './prompt.js';
 import {
   AllProvidersExhaustedError,
@@ -32,6 +32,8 @@ import {
   type FailoverAttemptSummary,
   type FailoverSwitchEvent,
   type LlmProviderId,
+  type ProviderEntry,
+  type ProviderQuotaManager,
 } from './providers/index.js';
 import {
   LlmQuotaError,
@@ -39,8 +41,11 @@ import {
   type LlmConfig,
 } from './provider.js';
 import {
+  PostgresToolExecutionStore,
+  buildOperationId,
   createGenieTools,
   sanitizeToolTraceForClient,
+  type ToolExecutionStore,
   type ToolExecutionTrace,
 } from './tools.js';
 
@@ -263,6 +268,10 @@ export async function runGenieTurn(params: {
   idempotencyKey?: string;
   providerOverride?: LlmProviderId;
   modelOverride?: string;
+  quotaManager?: ProviderQuotaManager;
+  providerRegistry?: ProviderEntry[];
+  modelFactory?: (entry: ProviderEntry) => LanguageModel;
+  toolExecutionStore?: ToolExecutionStore;
   abortSignal?: AbortSignal;
   callbacks?: GenieStreamCallbacks;
   now?: Date;
@@ -276,6 +285,10 @@ export async function runGenieTurn(params: {
     idempotencyKey,
     providerOverride,
     modelOverride,
+    quotaManager: injectedQuotaManager,
+    providerRegistry,
+    modelFactory,
+    toolExecutionStore: injectedToolStore,
     abortSignal,
     callbacks,
   } = params;
@@ -643,18 +656,61 @@ export async function runGenieTurn(params: {
     canPlaceOrderThisTurn: false,
   });
 
-  // Per-turn idempotency ledger so mid-turn LLM failover NEVER re-executes a succeeded side effect
+  // Stable operation ID scoped to this turn (or client idempotencyKey across retries/containers)
+  const operationId = buildOperationId(conversation.id, idempotencyKey);
+  const toolExecutionStore = injectedToolStore ?? new PostgresToolExecutionStore();
   const executedLedger = new Map<
     string,
     { summary: string; result: unknown; toolCallId: string }
   >();
+  const executedDishAdds = new Map<
+    string,
+    { quantity: number; summary: string; result: unknown }
+  >();
   const executedCheckpoints: ExecutedToolCheckpoint[] = [];
+  let inFailoverAttempt = false;
+
+  // Hydrate any tool executions persisted by a previous crashed container for the same idempotencyKey
+  if (idempotencyKey) {
+    const priorRecords = await toolExecutionStore.listByOperation(auth.userId, operationId);
+    for (const rec of priorRecords) {
+      executedLedger.set(rec.invocationKey, {
+        toolCallId: `persisted_${rec.invocationKey}`,
+        summary: rec.summary,
+        result: rec.result,
+      });
+      if (rec.toolName === 'add_to_cart' && rec.dishKey) {
+        const recQty = typeof rec.args.quantity === 'number' ? rec.args.quantity : 1;
+        executedDishAdds.set(rec.dishKey, {
+          quantity: recQty,
+          summary: rec.summary,
+          result: rec.result,
+        });
+      }
+      executedCheckpoints.push({
+        toolCallId: `persisted_${rec.invocationKey}`,
+        toolName: rec.toolName,
+        args: rec.args,
+        status: 'success',
+        summary: rec.summary,
+        result: rec.result,
+      });
+    }
+    if (priorRecords.length > 0) {
+      inFailoverAttempt = true;
+    }
+  }
 
   const allTools = createGenieTools({
     auth,
     canPlaceOrderThisTurn: false,
     turnConstraints: activeTurnConstraints,
+    operationId,
+    toolExecutionStore,
+    isFailoverAttempt: () => inFailoverAttempt,
+    getCartVersion: async () => (await viewCart(auth)).version,
     executedLedger,
+    executedDishAdds,
     onToolStart: (trace) => {
       callbacks?.onPhaseChange?.({
         phase: trace.toolName,
@@ -709,7 +765,7 @@ export async function runGenieTurn(params: {
     ? AbortSignal.any([timeoutSignal, abortSignal])
     : timeoutSignal;
 
-  const quotaManager = getSharedQuotaManager();
+  const quotaManager = injectedQuotaManager ?? getSharedQuotaManager();
   let activeConfig: LlmConfig = {
     provider: providerOverride ?? 'gemini',
     modelName: modelOverride ?? 'unknown',
@@ -729,11 +785,14 @@ export async function runGenieTurn(params: {
       baseMessages: historyMessages,
       executedTools: executedCheckpoints,
       quotaManager,
+      registry: providerRegistry,
+      modelFactory,
       providerOverride,
       modelOverride,
       conversationId: conversation.id,
       abortSignal: combinedSignal,
       onProviderSwitch: (ev) => {
+        inFailoverAttempt = true;
         callbacks?.onTextReset?.();
         callbacks?.onPhaseChange?.({
           phase: 'failover',
@@ -741,7 +800,10 @@ export async function runGenieTurn(params: {
         });
         callbacks?.onProviderSwitch?.(ev);
       },
-      executeAttempt: async ({ model, messages: attemptMessages }) => {
+      executeAttempt: async ({ model, messages: attemptMessages, isFailover }) => {
+        if (isFailover) {
+          inFailoverAttempt = true;
+        }
         const streamResult = streamText({
           model,
           system: systemPrompt,

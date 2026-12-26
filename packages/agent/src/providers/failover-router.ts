@@ -1,6 +1,6 @@
 import type { LanguageModel, ModelMessage } from 'ai';
 import type { LlmProviderId } from './capabilities.js';
-import { classifyProviderError, type ClassifiedProviderError } from './error-classifier.js';
+import { classifyProviderError, redactUpstreamSecrets, type ClassifiedProviderError } from './error-classifier.js';
 import { createModelForProviderEntry } from './factory.js';
 import { ProviderHealthManager } from './health-manager.js';
 import type { ProviderQuotaManager } from './quota-manager.js';
@@ -77,7 +77,7 @@ export function buildToolCheckpointMessages(
 
   if (partialReply.trim()) {
     lines.push(
-      `Previous provider streamed this partial draft before interrupting: "${partialReply.trim().slice(0, 500)}" — provide a clean, complete final reply.`,
+      `Previous provider streamed this partial draft before interrupting: "${redactUpstreamSecrets(partialReply.trim()).slice(0, 500)}" — provide a clean, complete final reply.`,
     );
   }
 
@@ -137,6 +137,9 @@ export async function executeWithProviderFailover(params: {
   }) => Promise<StreamRunOutput>;
 }): Promise<FailoverExecutionResult> {
   const healthManager = new ProviderHealthManager(params.quotaManager);
+  // Always synchronize durable quota state (e.g. PostgreSQL) before picking providers
+  // so replaced or horizontally scaled containers immediately respect active cooldowns.
+  await params.quotaManager.syncFromStore();
   const registry =
     params.registry ??
     buildProviderRegistry({
@@ -194,7 +197,7 @@ export async function executeWithProviderFailover(params: {
 
     if (lastFailedEntry && lastError) {
       switchCount += 1;
-      params.quotaManager.recordFailover({
+      await params.quotaManager.recordFailoverAndPersist({
         fromProvider: lastFailedEntry.providerId,
         fromModel: lastFailedEntry.modelId,
         toProvider: entry.providerId,
@@ -234,7 +237,13 @@ export async function executeWithProviderFailover(params: {
         providerId: entry.providerId,
         modelId: entry.modelId,
       });
-      healthManager.onFailure(entry.providerId, entry.modelId, classified);
+      await healthManager.onFailureAsync(entry.providerId, entry.modelId, {
+        kind: classified.kind,
+        retryAfterSeconds: classified.retryAfterSeconds,
+        resetSource: classified.resetSource,
+        disableUntilReset: classified.disableUntilReset,
+        disableConfig: classified.disableConfig,
+      });
       lastFailedEntry = entry;
       lastError = classified;
       attempts.push({
@@ -258,7 +267,7 @@ export async function executeWithProviderFailover(params: {
           messages: attemptMessages,
           isFailover: lastFailedEntry !== null,
         });
-        healthManager.onSuccess(entry.providerId, entry.modelId, {
+        await healthManager.onSuccessAsync(entry.providerId, entry.modelId, {
           promptTokens: output.promptTokens,
           completionTokens: output.completionTokens,
         });
@@ -302,9 +311,10 @@ export async function executeWithProviderFailover(params: {
               : Math.min(minRetryAfter, classified.retryAfterSeconds);
         }
 
-        healthManager.onFailure(entry.providerId, entry.modelId, {
+        await healthManager.onFailureAsync(entry.providerId, entry.modelId, {
           kind: classified.kind,
           retryAfterSeconds: classified.retryAfterSeconds,
+          resetSource: classified.resetSource,
           disableUntilReset: classified.disableUntilReset,
           disableConfig: classified.disableConfig,
         });

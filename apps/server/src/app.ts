@@ -1,6 +1,6 @@
 import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
-import { LlmQuotaError } from '@twiggy/agent';
+import { LlmQuotaError, resolveQuotaStoreConfig, sanitizeErrorForLogging } from '@twiggy/agent';
 import { toSafeErrorPayload } from '@twiggy/commerce';
 import { prisma } from '@twiggy/database';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -15,6 +15,9 @@ import { registerGroupOrderRoutes } from './routes/group-orders.js';
 import { validateOriginHeader } from './security/origins.js';
 
 export async function buildServer(): Promise<FastifyInstance> {
+  // Fail fast in production if ephemeral local quota storage is configured
+  resolveQuotaStoreConfig();
+
   const app = Fastify({
     forceCloseConnections: true,
     logger: {
@@ -23,9 +26,35 @@ export async function buildServer(): Promise<FastifyInstance> {
         paths: [
           'req.headers.authorization',
           'req.headers.cookie',
+          'req.headers["x-api-key"]',
+          'req.headers["x-goog-api-key"]',
+          'req.headers["x-group-participant-token"]',
           'req.body.password',
+          'req.body.token',
+          'req.body.apiKey',
+          'req.body.audioBase64',
+          '*.apiKey',
+          '*.api_key',
+          '*.authorization',
+          '*.responseBody',
+          '*.requestBodyValues',
+          'err.config.headers',
+          'err.request.headers',
+          'err.response.config.headers',
         ],
         censor: '[REDACTED]',
+      },
+      serializers: {
+        err: (error) => {
+          const clean = sanitizeErrorForLogging(error);
+          return {
+            type: clean.name,
+            message: clean.message,
+            stack: clean.stack ?? '',
+            ...(clean.code ? { code: clean.code } : {}),
+            ...(clean.statusCode !== undefined ? { statusCode: clean.statusCode } : {}),
+          };
+        },
       },
     },
     genReqId: (req) => {
@@ -117,7 +146,10 @@ export async function buildServer(): Promise<FastifyInstance> {
 
     const safe = toSafeErrorPayload(error);
     if (safe.statusCode >= 500) {
-      request.log.error({ err: error, requestId: request.id }, 'Unhandled server error');
+      request.log.error(
+        { err: sanitizeErrorForLogging(error), requestId: request.id },
+        'Unhandled server error',
+      );
     }
 
     return reply.status(safe.statusCode).send({

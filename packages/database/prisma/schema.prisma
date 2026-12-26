@@ -389,3 +389,66 @@ model GroupOrderEvent {
   @@index([groupOrderId, seq])
   @@map("group_order_events")
 }
+
+model ProviderQuotaState {
+  key                       String    @id
+  providerId                String    @map("provider_id")
+  modelId                   String    @map("model_id")
+  requestsMade              Int       @default(0) @map("requests_made")
+  dailyRequestsDate         String    @map("daily_requests_date")
+  dailyRequestsCount        Int       @default(0) @map("daily_requests_count")
+  rateLimitResponses        Int       @default(0) @map("rate_limit_responses")
+  dailyQuotaExhausted       Boolean   @default(false) @map("daily_quota_exhausted")
+  cooldownUntil             DateTime? @map("cooldown_until")
+  lastRetryAfterSeconds     Int?      @map("last_retry_after_seconds")
+  lastResetSource           String?   @map("last_reset_source")
+  lastSuccessAt             DateTime? @map("last_success_at")
+  lastFailureAt             DateTime? @map("last_failure_at")
+  lastFailureCode           String?   @map("last_failure_code")
+  estimatedPromptTokens     Int       @default(0) @map("estimated_prompt_tokens")
+  estimatedCompletionTokens Int       @default(0) @map("estimated_completion_tokens")
+  healthState               String    @default("CLOSED") @map("health_state")
+  consecutiveFailures       Int       @default(0) @map("consecutive_failures")
+  disabledConfigReason      String?   @map("disabled_config_reason")
+  updatedAt                 DateTime  @updatedAt @map("updated_at")
+
+  @@index([providerId])
+  @@index([cooldownUntil])
+  @@map("provider_quota_states")
+}
+
+model ProviderFailoverEvent {
+  id             String   @id @default(cuid())
+  fromProvider   String   @map("from_provider")
+  fromModel      String   @map("from_model")
+  toProvider     String   @map("to_provider")
+  toModel        String   @map("to_model")
+  reasonKind     String   @map("reason_kind")
+  conversationId String?  @map("conversation_id")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  @@index([createdAt])
+  @@map("provider_failover_events")
+}
+
+model ToolExecutionRecord {
+  id            String   @id @default(cuid())
+  userId        String   @map("user_id")
+  operationId   String   @map("operation_id")
+  invocationKey String   @map("invocation_key")
+  toolName      String   @map("tool_name")
+  dishKey       String?  @map("dish_key")
+  argsHash      String   @map("args_hash")
+  argsJson      Json     @map("args_json")
+  status        String
+  summary       String
+  resultJson    Json     @map("result_json")
+  createdAt     DateTime @default(now()) @map("created_at")
+  expiresAt     DateTime @map("expires_at")
+
+  @@unique([operationId, invocationKey])
+  @@index([userId, operationId])
+  @@index([operationId, toolName, dishKey])
+  @@index([expiresAt])
+  @@map("tool_execution_records")
+}

@@ -271,6 +271,16 @@ async function callOpenAiCompatibleStt(params: {
     };
   }
 
+  if (res.status === 401 || res.status === 403) {
+    return {
+      ok: false,
+      code: 'STT_PROVIDER_ERROR',
+      statusCode: 502,
+      message: `${params.providerLabel} speech-to-text authentication failed. Check server-side credentials. No paid fallback was called.`,
+      retryAfterSeconds: null,
+    };
+  }
+
   if (!res.ok) {
     return {
       ok: false,

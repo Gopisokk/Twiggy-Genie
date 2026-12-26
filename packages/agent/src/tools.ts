@@ -20,6 +20,7 @@ import {
   viewCart,
   type AuthContext,
 } from '@twiggy/commerce';
+import { prisma, type Prisma } from '@twiggy/database';
 import { wrapUntrustedCatalogText } from '@twiggy/security';
 import {
   AddToCartInputSchema,
@@ -35,9 +36,10 @@ import {
   ViewCartInputSchema,
   type TurnConstraints,
 } from '@twiggy/shared';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { tool, type ToolSet } from 'ai';
 import { z } from 'zod';
+import { redactUpstreamSecrets } from './providers/error-classifier.js';
 
 function canonicalJson(val: unknown): string {
   if (val === null || val === undefined || typeof val !== 'object') {
@@ -52,6 +54,24 @@ function canonicalJson(val: unknown): string {
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
 }
 
+export function buildOperationId(
+  conversationId: string,
+  idempotencyKey?: string,
+): string {
+  if (idempotencyKey && idempotencyKey.trim().length > 0) {
+    const digest = createHash('sha256')
+      .update(idempotencyKey.trim())
+      .digest('hex')
+      .slice(0, 24);
+    return `op:${conversationId}:${digest}`;
+  }
+  return `op:${conversationId}:turn:${randomUUID()}`;
+}
+
+export function buildToolArgsHash(args: Record<string, unknown>): string {
+  return createHash('sha256').update(canonicalJson(args)).digest('hex').slice(0, 24);
+}
+
 export function buildToolInvocationKey(
   toolName: string,
   args: Record<string, unknown>,
@@ -61,6 +81,84 @@ export function buildToolInvocationKey(
     .digest('hex')
     .slice(0, 16);
   return `${toolName}:${digest}`;
+}
+
+export interface PersistedToolExecution {
+  userId: string;
+  operationId: string;
+  invocationKey: string;
+  toolName: string;
+  dishKey: string | null;
+  argsHash: string;
+  args: Record<string, unknown>;
+  status: 'success';
+  summary: string;
+  result: unknown;
+}
+
+export interface ToolExecutionStore {
+  listByOperation(userId: string, operationId: string): Promise<PersistedToolExecution[]>;
+  save(record: PersistedToolExecution): Promise<void>;
+}
+
+const TOOL_EXECUTION_TTL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Durable PostgreSQL store for idempotent tool execution records scoped strictly
+ * by (userId, operationId, invocationKey). Survives provider failover, process
+ * restarts, and container replacements.
+ */
+export class PostgresToolExecutionStore implements ToolExecutionStore {
+  public async listByOperation(
+    userId: string,
+    operationId: string,
+  ): Promise<PersistedToolExecution[]> {
+    const rows = await prisma.toolExecutionRecord.findMany({
+      where: {
+        userId,
+        operationId,
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+    return rows.map((r) => ({
+      userId: r.userId,
+      operationId: r.operationId,
+      invocationKey: r.invocationKey,
+      toolName: r.toolName,
+      dishKey: r.dishKey,
+      argsHash: r.argsHash,
+      args: (r.argsJson ?? {}) as Record<string, unknown>,
+      status: 'success' as const,
+      summary: r.summary,
+      result: r.resultJson,
+    }));
+  }
+
+  public async save(record: PersistedToolExecution): Promise<void> {
+    await prisma.toolExecutionRecord.upsert({
+      where: {
+        operationId_invocationKey: {
+          operationId: record.operationId,
+          invocationKey: record.invocationKey,
+        },
+      },
+      update: {},
+      create: {
+        userId: record.userId,
+        operationId: record.operationId,
+        invocationKey: record.invocationKey,
+        toolName: record.toolName,
+        dishKey: record.dishKey,
+        argsHash: record.argsHash,
+        argsJson: record.args as unknown as Prisma.InputJsonValue,
+        status: record.status,
+        summary: record.summary,
+        resultJson: record.result as unknown as Prisma.InputJsonValue,
+        expiresAt: new Date(Date.now() + TOOL_EXECUTION_TTL_MS),
+      },
+    });
+  }
 }
 
 const IDEMPOTENT_GUARDED_TOOLS = new Set([
@@ -121,10 +219,7 @@ const SENSITIVE_KEYS = new Set([
 ]);
 
 function redactStringSecrets(text: string): string {
-  return text
-    .replace(/conf_[A-Za-z0-9_-]{8,}/g, '[REDACTED_CONFIRMATION]')
-    .replace(/twg_[A-Za-z0-9_-]{8,}/g, '[REDACTED_TOKEN]')
-    .replace(/Bearer\s+[A-Za-z0-9_.-]+/gi, 'Bearer [REDACTED]');
+  return redactUpstreamSecrets(text);
 }
 
 function redactValueDeep(val: unknown, depth = 0): unknown {
@@ -166,7 +261,12 @@ export function createGenieTools(params: {
   auth: AuthContext;
   canPlaceOrderThisTurn: boolean;
   turnConstraints?: TurnConstraints;
+  operationId?: string;
+  toolExecutionStore?: ToolExecutionStore;
+  isFailoverAttempt?: () => boolean;
+  getCartVersion?: () => Promise<number>;
   executedLedger?: Map<string, { summary: string; result: unknown; toolCallId: string }>;
+  executedDishAdds?: Map<string, { quantity: number; summary: string; result: unknown }>;
   onToolStart?: (trace: ToolExecutionTrace) => void;
   onToolTrace?: (trace: ToolExecutionTrace) => void;
 }): ToolSet {
@@ -174,7 +274,12 @@ export function createGenieTools(params: {
     auth,
     canPlaceOrderThisTurn,
     turnConstraints,
+    operationId,
+    toolExecutionStore,
+    isFailoverAttempt,
+    getCartVersion,
     executedLedger,
+    executedDishAdds,
     onToolStart,
     onToolTrace,
   } = params;
@@ -190,11 +295,74 @@ export function createGenieTools(params: {
     const startedAt = new Date(start).toISOString();
     const phase = TOOL_PHASE_LABELS[toolName] ?? 'Running commerce tool';
 
-    // CRITICAL FAILOVER IDEMPOTENCY: Never execute a side-effecting tool twice
-    // for identical arguments within the same turn (e.g. after mid-turn LLM failover).
-    const invKey = buildToolInvocationKey(toolName, args);
-    if (executedLedger && IDEMPOTENT_GUARDED_TOOLS.has(toolName)) {
-      const prior = executedLedger.get(invKey);
+    const dishKey =
+      toolName === 'add_to_cart' && typeof args.dishId === 'string'
+        ? args.dishId
+        : null;
+    const isGuarded = IDEMPOTENT_GUARDED_TOOLS.has(toolName);
+
+    // For preview_order, incorporate cartVersion so editing the cart permits a fresh preview
+    // while retrying preview_order at the same cartVersion returns the exact same confirmationId.
+    let keyArgs: Record<string, unknown> = args;
+    if (toolName === 'preview_order' && isGuarded && getCartVersion) {
+      try {
+        const version = await getCartVersion();
+        keyArgs = { ...args, _cartVersion: version };
+      } catch {
+        keyArgs = args;
+      }
+    }
+
+    const invKey = buildToolInvocationKey(toolName, keyArgs);
+    const argsHash = buildToolArgsHash(keyArgs);
+
+    // CRITICAL FAILOVER IDEMPOTENCY:
+    // 1) Never execute a side-effecting tool twice for identical args in the same operationId
+    //    (checked both in fast memory ledger and optional durable PostgreSQL ToolExecutionStore).
+    if (isGuarded) {
+      let prior = executedLedger?.get(invKey);
+      let priorDishAdd = dishKey ? executedDishAdds?.get(dishKey) : undefined;
+
+      if (!prior && operationId && toolExecutionStore) {
+        const persisted = await toolExecutionStore.listByOperation(auth.userId, operationId);
+        for (const rec of persisted) {
+          executedLedger?.set(rec.invocationKey, {
+            toolCallId: `persisted_${rec.invocationKey}`,
+            summary: rec.summary,
+            result: rec.result,
+          });
+          if (rec.toolName === 'add_to_cart' && rec.dishKey) {
+            const recQty =
+              typeof rec.args.quantity === 'number' ? rec.args.quantity : 1;
+            executedDishAdds?.set(rec.dishKey, {
+              quantity: recQty,
+              summary: rec.summary,
+              result: rec.result,
+            });
+          }
+          if (rec.invocationKey === invKey) {
+            prior = {
+              toolCallId: `persisted_${rec.invocationKey}`,
+              summary: rec.summary,
+              result: rec.result,
+            };
+          }
+          if (
+            dishKey &&
+            rec.toolName === 'add_to_cart' &&
+            rec.dishKey === dishKey
+          ) {
+            const recQty =
+              typeof rec.args.quantity === 'number' ? rec.args.quantity : 1;
+            priorDishAdd = {
+              quantity: recQty,
+              summary: rec.summary,
+              result: rec.result,
+            };
+          }
+        }
+      }
+
       if (prior) {
         const dedupTrace: ToolExecutionTrace = {
           toolCallId,
@@ -210,6 +378,31 @@ export function createGenieTools(params: {
         };
         onToolTrace?.(dedupTrace);
         return prior.result as TResult;
+      }
+
+      // 2) Changed-argument anti-stacking guard during failover:
+      //    If Provider A already ran add_to_cart(D0001, qty=1) and failed mid-turn,
+      //    block Provider B from re-calling add_to_cart(D0001, qty=2) (which would stack 1+2=3).
+      //    Intentional quantity changes MUST use update_cart_item (or a new user turn).
+      if (toolName === 'add_to_cart' && dishKey && priorDishAdd && isFailoverAttempt?.()) {
+        const msg = `add_to_cart already succeeded for dish ${dishKey} (quantity ${priorDishAdd.quantity}) in this turn. Skipping changed add_to_cart retry during provider failover to prevent quantity stacking; use update_cart_item only if the user explicitly asked to change the quantity.`;
+        const blockedTrace: ToolExecutionTrace = {
+          toolCallId,
+          toolName,
+          args,
+          status: 'blocked',
+          phase,
+          startedAt,
+          durationMs: 0,
+          summary: `DUPLICATE_MUTATION_BLOCKED: ${msg}`,
+          error: msg,
+        };
+        onToolTrace?.(blockedTrace);
+        return {
+          ok: false,
+          errorCode: 'DUPLICATE_MUTATION_BLOCKED',
+          message: msg,
+        };
       }
     }
 
@@ -229,8 +422,26 @@ export function createGenieTools(params: {
     try {
       const result = await fn();
       const summary = summarize(result);
-      if (executedLedger && IDEMPOTENT_GUARDED_TOOLS.has(toolName)) {
-        executedLedger.set(invKey, { summary, result, toolCallId });
+      if (isGuarded) {
+        executedLedger?.set(invKey, { summary, result, toolCallId });
+        if (toolName === 'add_to_cart' && dishKey) {
+          const qty = typeof args.quantity === 'number' ? args.quantity : 1;
+          executedDishAdds?.set(dishKey, { quantity: qty, summary, result });
+        }
+        if (operationId && toolExecutionStore) {
+          await toolExecutionStore.save({
+            userId: auth.userId,
+            operationId,
+            invocationKey: invKey,
+            toolName,
+            dishKey,
+            argsHash,
+            args: keyArgs,
+            status: 'success',
+            summary,
+            result,
+          });
+        }
       }
       const trace: ToolExecutionTrace = {
         toolCallId,

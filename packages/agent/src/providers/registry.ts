@@ -34,6 +34,7 @@ export interface ProviderDiagnosticItem {
   healthState: 'CLOSED' | 'OPEN' | 'HALF_OPEN';
   quotaExhausted: boolean;
   cooldownUntil: string | null;
+  lastResetSource: string | null;
   requestsMade: number;
   dailyRequestsCount: number;
   rateLimitResponses: number;
@@ -188,6 +189,7 @@ export function getSafeProviderDiagnostics(
   activeProvider: LlmProviderId | null;
   activeModel: string | null;
   paidFallbackAllowed: false;
+  quotaStore: { kind: 'postgres' | 'file' | 'memory'; durable: boolean };
   providers: ProviderDiagnosticItem[];
   lastFailoverEvent: ReturnType<ProviderQuotaManager['getLastFailoverEvent']>;
 } {
@@ -217,6 +219,7 @@ export function getSafeProviderDiagnostics(
       healthState: st.healthState,
       quotaExhausted: st.dailyQuotaExhausted,
       cooldownUntil: st.cooldownUntil,
+      lastResetSource: st.lastResetSource,
       requestsMade: st.requestsMade,
       dailyRequestsCount: st.dailyRequestsCount,
       rateLimitResponses: st.rateLimitResponses,
@@ -238,7 +241,16 @@ export function getSafeProviderDiagnostics(
     activeProvider: firstAvailable?.providerId ?? null,
     activeModel: firstAvailable?.modelId ?? null,
     paidFallbackAllowed: false,
+    quotaStore: quotaManager.getStoreInfo(),
     providers,
     lastFailoverEvent: quotaManager.getLastFailoverEvent(),
   };
+}
+
+export async function getSafeProviderDiagnosticsAsync(
+  quotaManager: ProviderQuotaManager,
+  now = new Date(),
+) {
+  await quotaManager.syncFromStore();
+  return getSafeProviderDiagnostics(quotaManager, now);
 }

@@ -1,5 +1,5 @@
 import type { LlmProviderId } from './capabilities.js';
-import type { ProviderErrorKind } from './error-classifier.js';
+import type { ProviderErrorKind, QuotaResetSource } from './error-classifier.js';
 import type { HealthState, ProviderQuotaManager } from './quota-manager.js';
 
 export interface ProviderHealthSnapshot {
@@ -46,17 +46,42 @@ export class ProviderHealthManager {
     this.quotaManager.recordSuccess(providerId, modelId, usage, now);
   }
 
+  public async onSuccessAsync(
+    providerId: LlmProviderId,
+    modelId: string,
+    usage?: { promptTokens?: number; completionTokens?: number },
+    now = new Date(),
+  ): Promise<void> {
+    await this.quotaManager.recordSuccessAndPersist(providerId, modelId, usage, now);
+  }
+
   public onFailure(
     providerId: LlmProviderId,
     modelId: string,
     info: {
       kind: ProviderErrorKind;
       retryAfterSeconds: number | null;
+      resetSource?: QuotaResetSource | null;
       disableUntilReset?: boolean;
       disableConfig?: boolean;
     },
     now = new Date(),
   ): void {
     this.quotaManager.recordFailure(providerId, modelId, info, now);
+  }
+
+  public async onFailureAsync(
+    providerId: LlmProviderId,
+    modelId: string,
+    info: {
+      kind: ProviderErrorKind;
+      retryAfterSeconds: number | null;
+      resetSource?: QuotaResetSource | null;
+      disableUntilReset?: boolean;
+      disableConfig?: boolean;
+    },
+    now = new Date(),
+  ): Promise<void> {
+    await this.quotaManager.recordFailureAndPersist(providerId, modelId, info, now);
   }
 }

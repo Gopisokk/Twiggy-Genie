@@ -12,12 +12,16 @@ import {
   classifyProviderError,
   executeWithProviderFailover,
   redactUpstreamSecrets,
+  resolveDailyQuotaCooldown,
+  resolveQuotaStoreConfig,
+  sanitizeErrorForLogging,
+  secondsUntilNextTimezoneMidnight,
   verifyFreeModelEligibility,
   type ExecutedToolCheckpoint,
   type LlmProviderId,
   type ProviderEntry,
 } from '../../packages/agent/src/index.js';
-import { createGenieTools } from '../../packages/agent/src/tools.js';
+import { createGenieTools, sanitizeToolTraceForClient } from '../../packages/agent/src/tools.js';
 
 function fakeEntry(
   providerId: LlmProviderId,
@@ -403,6 +407,7 @@ describe('Multi-Provider Free LLM Failover Engine (18 Scenarios)', () => {
     hm1.onFailure('gemini', 'gemini-3.5-flash-lite', {
       kind: 'DAILY_QUOTA_EXCEEDED',
       retryAfterSeconds: 3600,
+      resetSource: 'provider_header',
       disableUntilReset: true,
     }, t0);
     expect(hm1.check('gemini', 'gemini-3.5-flash-lite', t0).available).toBe(false);
@@ -485,5 +490,222 @@ describe('Multi-Provider Free LLM Failover Engine (18 Scenarios)', () => {
     expect(classifyProviderError(bodyOnlyErr, { providerId: 'sambanova', modelId: 'gpt-oss-120b' }).kind).toBe(
       'PAYMENT_REQUIRED',
     );
+  });
+
+  it('20. Missing Retry-After on Gemini daily quota uses midnight PT reset schedule (never arbitrary 1h)', () => {
+    // 2026-12-26T14:00:00Z = 2026-12-26 06:00:00 PST (UTC-8) -> next midnight PT is 18h away (+60s buffer)
+    const now = new Date('2026-12-26T14:00:00Z');
+    const secToPtMidnight = secondsUntilNextTimezoneMidnight(now, 'America/Los_Angeles', 60);
+    expect(secToPtMidnight).toBe(18 * 3600 + 60);
+
+    // Gemini 429 RESOURCE_EXHAUSTED with NO Retry-After header and NO "PerDay" string
+    const errNoRetry = Object.assign(
+      new Error('You exceeded your current quota, please check your plan and billing details. RESOURCE_EXHAUSTED'),
+      { statusCode: 429 },
+    );
+    const classified = classifyProviderError(errNoRetry, {
+      providerId: 'gemini',
+      modelId: 'gemini-3.5-flash-lite',
+      now,
+    });
+    expect(classified.kind).toBe('DAILY_QUOTA_EXCEEDED');
+    expect(classified.isDailyQuota).toBe(true);
+    expect(classified.retryAfterSeconds).toBe(18 * 3600 + 60); // NOT 3600!
+    expect(classified.resetSource).toBe('provider_reset_schedule');
+
+    // Verify Gemini stays unavailable 2 hours later (would have wrongly re-enabled under old 1h bug!)
+    const { qm } = makeQuotaManager();
+    qm.recordFailure(
+      'gemini',
+      'gemini-3.5-flash-lite',
+      {
+        kind: classified.kind,
+        retryAfterSeconds: classified.retryAfterSeconds,
+        resetSource: classified.resetSource,
+        disableUntilReset: true,
+      },
+      now,
+    );
+    expect(qm.isEligible('gemini', 'gemini-3.5-flash-lite', new Date('2026-12-26T16:00:00Z')).eligible).toBe(false);
+    expect(qm.isEligible('gemini', 'gemini-3.5-flash-lite', new Date('2026-12-27T07:55:00Z')).eligible).toBe(false);
+    expect(qm.isEligible('gemini', 'gemini-3.5-flash-lite', new Date('2026-12-27T08:02:00Z')).eligible).toBe(true);
+
+    // Cloudflare resets at next 00:00 UTC + 60s
+    const cfReset = resolveDailyQuotaCooldown('cloudflare', { seconds: null, source: null }, now);
+    expect(cfReset.source).toBe('provider_reset_schedule');
+    expect(cfReset.seconds).toBe(10 * 3600 + 60);
+
+    // Generic provider without reset schedule uses conservative configurable default (6h, NOT 1h)
+    delete process.env.LLM_DAILY_QUOTA_COOLDOWN_SECONDS;
+    const defaultGeneric = resolveDailyQuotaCooldown('sambanova', { seconds: null, source: null }, now);
+    expect(defaultGeneric.source).toBe('conservative_default');
+    expect(defaultGeneric.seconds).toBe(6 * 3600);
+
+    vi.stubEnv('LLM_DAILY_QUOTA_COOLDOWN_SECONDS', '43200');
+    const customGeneric = resolveDailyQuotaCooldown('sambanova', { seconds: null, source: null }, now);
+    expect(customGeneric.seconds).toBe(43200);
+    vi.unstubAllEnvs();
+
+    // x-ratelimit-reset-requests duration header is parsed accurately
+    const groqResetErr = Object.assign(new Error('rate limit reached'), {
+      statusCode: 429,
+      responseHeaders: { 'x-ratelimit-reset-requests': '2m30s' },
+    });
+    const parsedGroq = classifyProviderError(groqResetErr, {
+      providerId: 'groq',
+      modelId: 'openai/gpt-oss-120b',
+      now,
+    });
+    expect(parsedGroq.retryAfterSeconds).toBe(150);
+    expect(parsedGroq.resetSource).toBe('provider_header');
+  });
+
+  it('21. Production enforces durable PostgreSQL quota store and rejects ephemeral file storage', () => {
+    vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('DATABASE_URL', 'postgresql://u:p@db.internal:5432/twiggy');
+    delete process.env.LLM_QUOTA_STORE;
+    delete process.env.LLM_ALLOW_EPHEMERAL_QUOTA_STORE;
+
+    const prodDefault = resolveQuotaStoreConfig();
+    expect(prodDefault.mode).toBe('postgres');
+    expect(prodDefault.durable).toBe(true);
+
+    vi.stubEnv('LLM_QUOTA_STORE', 'file');
+    expect(() => resolveQuotaStoreConfig()).toThrow(/forbidden in production/i);
+
+    vi.stubEnv('LLM_ALLOW_EPHEMERAL_QUOTA_STORE', 'true');
+    expect(resolveQuotaStoreConfig().mode).toBe('file');
+    expect(resolveQuotaStoreConfig().durable).toBe(false);
+
+    delete process.env.LLM_QUOTA_STORE;
+    delete process.env.LLM_ALLOW_EPHEMERAL_QUOTA_STORE;
+    delete process.env.DATABASE_URL;
+    expect(() => resolveQuotaStoreConfig()).toThrow(/requires durable shared quota persistence/i);
+    vi.unstubAllEnvs();
+  });
+
+  it('22. Logging redaction scrubs runtime env keys, account IDs, query keys, headers, and billing URLs', () => {
+    const fakeSambaUuid = '9f8e7d6c-5b4a-4321-8765-abcdef123456';
+    const fakeCfAccount = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    vi.stubEnv('SAMBANOVA_API_KEY', fakeSambaUuid);
+    vi.stubEnv('CLOUDFLARE_ACCOUNT_ID', fakeCfAccount);
+
+    try {
+      const raw = [
+        `POST https://generativelanguage.googleapis.com/v1?key=AIzaSyFakeGeminiKeyForTest1234567890`,
+        `URL https://api.cloudflare.com/client/v4/accounts/${fakeCfAccount}/ai/v1/chat/completions`,
+        `cfat_FakeCloudflareToken1234567890abcdef`,
+        `gsk_FakeGroqSecretToken1234567890`,
+        `sk-or-v1-FakeOpenRouterKey1234567890`,
+        `SambaKey=${fakeSambaUuid}`,
+        `Authorization: Bearer super_secret_bearer_token_123`,
+        `x-goog-api-key: AIzaSyHeaderKey1234567890123456`,
+        `{"billing_portal_url":"https://cloud.sambanova.ai/plans/billing?acct=99","api_key":"secret_json_val"}`,
+      ].join('\n');
+
+      const err = Object.assign(new Error(raw), {
+        statusCode: 502,
+        responseBody: raw,
+        headers: { authorization: `Bearer ${fakeSambaUuid}` },
+      });
+
+      const logged = sanitizeErrorForLogging(err);
+      const serialized = JSON.stringify(logged);
+      expect(serialized).not.toContain('AIzaSyFakeGeminiKeyForTest1234567890');
+      expect(serialized).not.toContain(fakeCfAccount);
+      expect(serialized).not.toContain('cfat_FakeCloudflareToken1234567890abcdef');
+      expect(serialized).not.toContain('gsk_FakeGroqSecretToken1234567890');
+      expect(serialized).not.toContain('sk-or-v1-FakeOpenRouterKey1234567890');
+      expect(serialized).not.toContain(fakeSambaUuid);
+      expect(serialized).not.toContain('super_secret_bearer_token_123');
+      expect(serialized).not.toContain('cloud.sambanova.ai/plans/billing');
+      expect(serialized).not.toContain('secret_json_val');
+      expect(serialized).not.toContain('responseBody');
+      expect(serialized).not.toContain('"headers"');
+
+      const traceClean = sanitizeToolTraceForClient({
+        toolCallId: 't1',
+        toolName: 'preview_order',
+        args: { confirmationId: 'conf_SECRET12345678', token: 'twg_SECRET12345678' },
+        status: 'error',
+        durationMs: 5,
+        summary: `Failed with key ${fakeSambaUuid} and conf_SECRET12345678`,
+        error: `Bearer ${fakeSambaUuid} rejected`,
+      });
+      const traceStr = JSON.stringify(traceClean);
+      expect(traceStr).not.toContain(fakeSambaUuid);
+      expect(traceStr).not.toContain('conf_SECRET12345678');
+      expect(traceStr).not.toContain('twg_SECRET12345678');
+      expect(redactUpstreamSecrets(traceStr)).not.toContain(fakeSambaUuid);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('23. Changed add_to_cart quantity during failover is blocked to prevent stacking while update_cart_item remains allowed', async () => {
+    const ledger = new Map<string, { summary: string; result: unknown; toolCallId: string }>();
+    const dishAdds = new Map<string, { quantity: number; summary: string; result: unknown }>();
+    const traces: Array<{ toolName: string; status: string; summary: string }> = [];
+
+    const addKey = (await import('../../packages/agent/src/tools.js')).buildToolInvocationKey(
+      'add_to_cart',
+      { dishId: 'D0001', quantity: 1 },
+    );
+    ledger.set(addKey, {
+      toolCallId: 'p1_add',
+      summary: 'Cart v1: 1 item(s), subtotal ₹180',
+      result: { version: 1, itemCount: 1, subtotal: 180 },
+    });
+    dishAdds.set('D0001', {
+      quantity: 1,
+      summary: 'Cart v1: 1 item(s), subtotal ₹180',
+      result: { version: 1, itemCount: 1, subtotal: 180 },
+    });
+
+    const tools = createGenieTools({
+      auth: {
+        userId: 'u1',
+        email: 'a@b.com',
+        isEvalUser: true,
+        sessionId: 's1',
+        profile: {
+          userId: 'u1',
+          name: 'Test',
+          address: null,
+          city: 'Bengaluru',
+          latitude: 12.9716,
+          longitude: 77.5946,
+          coordinateSource: 'CITY_CENTRE_FALLBACK',
+          diet: 'veg',
+          allergens: [],
+          defaultBudget: 500,
+          preferredLanguage: 'auto',
+          memoryOptOut: false,
+          enableContextualRecommendations: true,
+          enableWeatherRecommendations: true,
+        },
+      },
+      canPlaceOrderThisTurn: false,
+      isFailoverAttempt: () => true,
+      executedLedger: ledger,
+      executedDishAdds: dishAdds,
+      onToolTrace: (t) => traces.push({ toolName: t.toolName, status: t.status, summary: t.summary }),
+    });
+
+    const addTool = tools.add_to_cart as unknown as {
+      execute: (
+        args: unknown,
+        opts: { toolCallId: string },
+      ) => Promise<{ ok?: boolean; errorCode?: string; subtotal?: number }>;
+    };
+    // Changed quantity during failover MUST be blocked (no 1 + 2 = 3 stacking!)
+    const blocked = await addTool.execute({ dishId: 'D0001', quantity: 2 }, { toolCallId: 'p2_add_changed' });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.errorCode).toBe('DUPLICATE_MUTATION_BLOCKED');
+    expect(traces[0]?.status).toBe('blocked');
+
+    // Exact same quantity retry MUST return cached authoritative result
+    const dedup = await addTool.execute({ dishId: 'D0001', quantity: 1 }, { toolCallId: 'p2_add_same' });
+    expect(dedup.subtotal).toBe(180);
   });
 });

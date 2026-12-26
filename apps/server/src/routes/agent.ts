@@ -1,9 +1,10 @@
 import {
   LlmQuotaError,
   classifyLlmError,
-  getSafeProviderDiagnostics,
+  getSafeProviderDiagnosticsAsync,
   getSharedQuotaManager,
   runGenieTurn,
+  sanitizeErrorForLogging,
   sanitizeToolTraceForClient,
   type GenieUiAction,
 } from '@twiggy/agent';
@@ -28,7 +29,7 @@ export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
   // Redacted safe provider diagnostics (NEVER returns API keys, account IDs, or upstream raw error bodies)
   app.get('/api/llm/status', async (request) => {
     await requireAuth(request);
-    return getSafeProviderDiagnostics(getSharedQuotaManager());
+    return getSafeProviderDiagnosticsAsync(getSharedQuotaManager());
   });
 
   app.get('/api/conversations', async (request) => {
@@ -170,6 +171,10 @@ export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
         });
       } else {
         const classified = classifyLlmError(err);
+        request.log.error(
+          { err: sanitizeErrorForLogging(err), requestId: request.id },
+          'Chat SSE turn failed',
+        );
         writeEvent('error', {
           code: classified.code,
           statusCode: classified.statusCode,
