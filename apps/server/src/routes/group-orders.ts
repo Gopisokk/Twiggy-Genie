@@ -28,6 +28,7 @@ import {
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { optionalAuth, requireAuth } from '../middleware/auth.js';
+import { buildSseHeaders, validateOriginHeader } from '../security/origins.js';
 
 async function authenticateGroupActor(
   request: FastifyRequest,
@@ -178,12 +179,15 @@ export async function registerGroupOrderRoutes(app: FastifyInstance): Promise<vo
     const actor = await authenticateGroupActor(request, params.id);
     const initial = await getGroupOrderViewForActor(actor);
 
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'Access-Control-Allow-Origin': request.headers.origin ?? '*',
-    });
+    const originCheck = validateOriginHeader(request.headers.origin);
+    if (!originCheck.allowed) {
+      return reply.status(403).send({
+        error: 'ORIGIN_FORBIDDEN',
+        message: 'Untrusted Origin header for group order SSE stream.',
+      });
+    }
+
+    reply.raw.writeHead(200, buildSseHeaders(request.headers.origin));
     reply.hijack();
 
     let seq = initial.latestEventSeq;
@@ -198,8 +202,10 @@ export async function registerGroupOrderRoutes(app: FastifyInstance): Promise<vo
 
     writeEvent('snapshot', { group: initial });
 
-    const onGroupUpdate = (payload: unknown) => {
-      writeEvent('group_update', { group: payload });
+    const onGroupUpdate = () => {
+      void getGroupOrderViewForActor(actor)
+        .then((scopedView) => writeEvent('group_update', { group: scopedView }))
+        .catch(() => {});
     };
     groupOrderEvents.on(`group:${actor.groupOrderId}`, onGroupUpdate);
 

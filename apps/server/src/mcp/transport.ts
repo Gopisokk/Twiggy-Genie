@@ -5,12 +5,20 @@ import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { recordAuditEvent } from '@twiggy/security';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { requireAuth } from '../middleware/auth.js';
+import { validateHostHeader, validateOriginHeader } from '../security/origins.js';
 import { createUserMcpServer } from './server.js';
 
 interface ActiveMcpSession {
   userId: string;
   server: McpServer;
   transport: StreamableHTTPServerTransport;
+  createdAt: number;
+  lastActiveAt: number;
+}
+
+function getPositiveIntEnv(name: string, fallback: number): number {
+  const val = Number(process.env[name] ?? fallback);
+  return Number.isFinite(val) && val > 0 ? Math.floor(val) : fallback;
 }
 
 function forwardFastifyHeadersToRaw(reply: FastifyReply): void {
@@ -24,25 +32,117 @@ function forwardFastifyHeadersToRaw(reply: FastifyReply): void {
 
 export async function registerMcpRoutes(app: FastifyInstance): Promise<void> {
   const sessions = new Map<string, ActiveMcpSession>();
+  const initAttemptsByUser = new Map<string, number[]>();
+
+  const idleTtlMs = getPositiveIntEnv('MCP_SESSION_IDLE_TTL_MS', 30 * 60 * 1000);
+  const maxSessions = getPositiveIntEnv('MCP_MAX_SESSIONS', 200);
+  const maxSessionsPerUser = getPositiveIntEnv('MCP_MAX_SESSIONS_PER_USER', 10);
+  const maxInitsPerMinute = getPositiveIntEnv('MCP_INIT_RATE_LIMIT', 30);
+
+  async function closeAndDeleteSession(sessionId: string): Promise<void> {
+    const existing = sessions.get(sessionId);
+    if (!existing) return;
+    sessions.delete(sessionId);
+    await existing.transport.close().catch(() => {});
+    await existing.server.close().catch(() => {});
+  }
+
+  async function sweepExpiredSessions(now = Date.now()): Promise<void> {
+    const expired: string[] = [];
+    for (const [id, session] of sessions.entries()) {
+      if (now - session.lastActiveAt > idleTtlMs) {
+        expired.push(id);
+      }
+    }
+    for (const id of expired) {
+      await closeAndDeleteSession(id);
+    }
+  }
+
+  function allowMcpInitForUser(userId: string, now = Date.now()): boolean {
+    const windowStart = now - 60_000;
+    const recent = (initAttemptsByUser.get(userId) ?? []).filter((t) => t > windowStart);
+    if (recent.length >= maxInitsPerMinute) {
+      initAttemptsByUser.set(userId, recent);
+      return false;
+    }
+    recent.push(now);
+    initAttemptsByUser.set(userId, recent);
+    return true;
+  }
+
+  const sweepTimer = setInterval(() => {
+    void sweepExpiredSessions();
+    const cutoff = Date.now() - 60_000;
+    for (const [uid, times] of initAttemptsByUser.entries()) {
+      const kept = times.filter((t) => t > cutoff);
+      if (kept.length === 0) initAttemptsByUser.delete(uid);
+      else initAttemptsByUser.set(uid, kept);
+    }
+  }, 60_000);
+  sweepTimer.unref?.();
+
+  async function closeAllSessions(): Promise<void> {
+    clearInterval(sweepTimer);
+    const ids = [...sessions.keys()];
+    for (const id of ids) {
+      await closeAndDeleteSession(id);
+    }
+    initAttemptsByUser.clear();
+  }
 
   app.addHook('preClose', async () => {
-    for (const session of sessions.values()) {
-      await session.transport.close().catch(() => {});
-      await session.server.close().catch(() => {});
-    }
-    sessions.clear();
+    await closeAllSessions();
   });
 
   app.addHook('onClose', async () => {
-    for (const session of sessions.values()) {
-      await session.transport.close().catch(() => {});
-      await session.server.close().catch(() => {});
-    }
-    sessions.clear();
+    await closeAllSessions();
   });
 
   async function handleMcpRequest(request: FastifyRequest, reply: FastifyReply) {
+    // 1. Validate Host & Origin headers BEFORE session lookup / creation (never log bearer tokens)
+    const hostCheck = validateHostHeader(request.headers.host);
+    if (!hostCheck.allowed) {
+      await recordAuditEvent({
+        userId: null,
+        action: 'MCP_HOST_REJECTED',
+        resourceId: '/mcp',
+        outcome: 'DENIED',
+        details: { reason: hostCheck.reason },
+      });
+      return reply.status(403).send({
+        jsonrpc: '2.0',
+        error: {
+          code: -32003,
+          message: 'Forbidden: untrusted Host header.',
+        },
+        id: null,
+      });
+    }
+
+    const originCheck = validateOriginHeader(request.headers.origin);
+    if (!originCheck.allowed) {
+      await recordAuditEvent({
+        userId: null,
+        action: 'MCP_ORIGIN_REJECTED',
+        resourceId: '/mcp',
+        outcome: 'DENIED',
+        details: { reason: originCheck.reason },
+      });
+      return reply.status(originCheck.reason?.includes('Malformed') ? 400 : 403).send({
+        jsonrpc: '2.0',
+        error: {
+          code: -32003,
+          message: 'Forbidden: untrusted or malformed Origin header.',
+        },
+        id: null,
+      });
+    }
+
+    // 2. Authenticate per-user bearer token
     const auth = await requireAuth(request);
+    await sweepExpiredSessions();
+
     const sessionIdHeader = request.headers['mcp-session-id'];
     const sessionId = Array.isArray(sessionIdHeader)
       ? sessionIdHeader[0]
@@ -78,6 +178,7 @@ export async function registerMcpRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
+      existing.lastActiveAt = Date.now();
       forwardFastifyHeadersToRaw(reply);
       reply.hijack();
       await existing.transport.handleRequest(request.raw, reply.raw, request.body);
@@ -85,7 +186,56 @@ export async function registerMcpRoutes(app: FastifyInstance): Promise<void> {
     }
 
     if (request.method === 'POST' && isInitializeRequest(request.body)) {
+      if (!allowMcpInitForUser(auth.userId)) {
+        return reply.status(429).send({
+          jsonrpc: '2.0',
+          error: {
+            code: -32029,
+            message: 'Too many MCP session initializations. Please retry shortly.',
+          },
+          id: null,
+        });
+      }
+
+      if (sessions.size >= maxSessions) {
+        await recordAuditEvent({
+          userId: auth.userId,
+          action: 'MCP_SESSION_LIMIT_REACHED',
+          resourceId: '/mcp',
+          outcome: 'DENIED',
+          details: { scope: 'global', activeSessions: sessions.size },
+        });
+        return reply.status(503).send({
+          jsonrpc: '2.0',
+          error: {
+            code: -32004,
+            message: 'MCP server session capacity reached. Please retry shortly.',
+          },
+          id: null,
+        });
+      }
+
+      let userSessionCount = 0;
+      for (const s of sessions.values()) {
+        if (s.userId === auth.userId) userSessionCount += 1;
+      }
+      if (userSessionCount >= maxSessionsPerUser) {
+        // Reclaim oldest idle session belonging strictly to this user
+        let oldestId: string | null = null;
+        let oldestTs = Infinity;
+        for (const [sid, s] of sessions.entries()) {
+          if (s.userId === auth.userId && s.lastActiveAt < oldestTs) {
+            oldestTs = s.lastActiveAt;
+            oldestId = sid;
+          }
+        }
+        if (oldestId) {
+          await closeAndDeleteSession(oldestId);
+        }
+      }
+
       const server = createUserMcpServer(auth);
+      const now = Date.now();
       let transport: StreamableHTTPServerTransport;
       transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
@@ -94,6 +244,8 @@ export async function registerMcpRoutes(app: FastifyInstance): Promise<void> {
             userId: auth.userId,
             server,
             transport,
+            createdAt: now,
+            lastActiveAt: now,
           });
         },
       });
