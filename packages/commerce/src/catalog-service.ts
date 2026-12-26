@@ -12,14 +12,17 @@ import {
   calculateEtaMinutes,
   checkRestaurantAvailability,
   haversineDistanceKm,
+  maxSubtotalForTotalBudget,
   normalizeAllergenList,
   type GetMenuInput,
   type GetMenuOutput,
   type SearchRestaurantsInput,
   type SearchRestaurantsOutput,
+  type TurnConstraints,
   type VegType,
 } from '@twiggy/shared';
 import type { AuthContext } from './auth-service.js';
+import { applyTurnConstraintsToProfile } from './cart-service.js';
 import { AppError } from './errors.js';
 
 export function getDeliveryModelConfig(): {
@@ -44,6 +47,7 @@ function buildDishSummary(
   dish: Dish,
   restaurant: Restaurant,
   extraExcludeAllergens: readonly string[] = [],
+  effectiveProfile?: { diet: AuthContext['profile']['diet']; allergens: string[]; defaultBudget: number | null },
 ) {
   const deliveryCfg = getDeliveryModelConfig();
   const eta = calculateEtaMinutes({
@@ -57,7 +61,7 @@ function buildDishSummary(
   });
 
   const policy = evaluateDishPolicy(
-    auth.profile,
+    effectiveProfile ?? auth.profile,
     {
       id: dish.originalId,
       name: dish.name,
@@ -127,22 +131,69 @@ export async function searchRestaurants(
   auth: AuthContext,
   input: SearchRestaurantsInput,
   now: Date = new Date(),
+  options: { constraints?: TurnConstraints } = {},
 ): Promise<SearchRestaurantsOutput & { blockedByPolicyCount: number }> {
   const targetCity = input.city ?? auth.profile.city;
-  const extraExcluded = normalizeAllergenList(input.excludeAllergens ?? []);
-  const excludedIngredients = normalizeIngredientExclusions(input.excludeIngredients);
+  const effectiveProfile = applyTurnConstraintsToProfile(
+    auth.profile,
+    options.constraints,
+  );
+  const extraExcluded = normalizeAllergenList([
+    ...(input.excludeAllergens ?? []),
+    ...(options.constraints?.excludedAllergens ?? []),
+  ]);
+  const excludedIngredients = normalizeIngredientExclusions([
+    ...(input.excludeIngredients ?? []),
+    ...(options.constraints?.excludedIngredients ?? []),
+  ]);
+  const effectiveVegOnly = Boolean(
+    input.vegOnly ||
+      options.constraints?.vegOnly ||
+      effectiveProfile.diet === 'veg' ||
+      effectiveProfile.diet === 'jain',
+  );
+  const effectiveJain = Boolean(
+    input.jainFriendly ||
+      options.constraints?.jainFriendly ||
+      effectiveProfile.diet === 'jain',
+  );
   const deliveryCfg = getDeliveryModelConfig();
 
+  // Compute effective max per-dish price from explicit maxDishPrice, per-dish constraint,
+  // OR total-order budget (accounting for delivery fee + GST and requested quantity!).
+  let effectiveMaxDishPrice = input.maxDishPrice;
+  if (
+    options.constraints?.maxPerDishPriceInr !== undefined &&
+    options.constraints.maxPerDishPriceInr !== null
+  ) {
+    effectiveMaxDishPrice =
+      effectiveMaxDishPrice === undefined
+        ? options.constraints.maxPerDishPriceInr
+        : Math.min(effectiveMaxDishPrice, options.constraints.maxPerDishPriceInr);
+  }
+  if (
+    options.constraints?.maxTotalBudgetInr !== undefined &&
+    options.constraints.maxTotalBudgetInr !== null
+  ) {
+    const qty = Math.max(1, options.constraints.requestedQuantity ?? 1);
+    const maxSubtotal = maxSubtotalForTotalBudget(options.constraints.maxTotalBudgetInr);
+    const impliedPerDish = Math.floor(maxSubtotal / qty);
+    effectiveMaxDishPrice =
+      effectiveMaxDishPrice === undefined
+        ? impliedPerDish
+        : Math.min(effectiveMaxDishPrice, impliedPerDish);
+  }
+
   const dishWhere: Record<string, unknown> = {};
-  if (input.vegOnly) {
+  if (effectiveVegOnly) {
     dishWhere.vegType = 'veg';
   }
-  if (input.jainFriendly) {
+  if (effectiveJain) {
     dishWhere.vegType = 'veg';
     dishWhere.jainFriendly = true;
   }
-  if (input.maxDishPrice !== undefined) {
-    dishWhere.price = { lte: input.maxDishPrice };
+  if (effectiveMaxDishPrice !== undefined) {
+    dishWhere.price = { lte: Math.max(0, effectiveMaxDishPrice) };
   }
   if (input.minSpiceLevel !== undefined || input.maxSpiceLevel !== undefined) {
     dishWhere.spiceLevel = {
@@ -226,7 +277,13 @@ export async function searchRestaurants(
         continue;
       }
 
-      const summary = buildDishSummary(auth, dish, restaurant, extraExcluded);
+      const summary = buildDishSummary(
+        auth,
+        dish,
+        restaurant,
+        extraExcluded,
+        effectiveProfile,
+      );
 
       if (input.maxEtaMinutes !== undefined && summary.estimatedEtaMinutes > input.maxEtaMinutes) {
         continue;
@@ -277,6 +334,7 @@ export async function searchRestaurants(
       isOpenFlag: restaurant.isOpen,
       availableNow: availability.available,
       availabilityReason: availability.reason,
+      nextOpenTimeIst: availability.nextOpenTimeIst,
       priceBand: restaurant.priceBand,
       distanceKm,
       estimatedMinEtaMinutes: minPossibleEta,
@@ -297,9 +355,16 @@ export async function searchRestaurants(
   const limited = results.slice(0, input.limit ?? 10);
 
   let searchHint: string | null = null;
+  let emptyReasonBreakdown: SearchRestaurantsOutput['emptyReasonBreakdown'] = null;
   if (limited.length === 0) {
     const parts: string[] = [];
-    const closedMatches: string[] = [];
+    const closedRestaurants: Array<{
+      id: string;
+      name: string;
+      openHours: string;
+      nextOpenTimeIst: string | null;
+      reason: string;
+    }> = [];
     let closedPolicyBlocked = 0;
 
     for (const restaurant of candidates) {
@@ -309,12 +374,16 @@ export async function searchRestaurants(
         now,
       );
       if (!availability.available) {
-        closedMatches.push(
-          `${restaurant.name} (${restaurant.originalId}: ${availability.reason})`,
-        );
+        closedRestaurants.push({
+          id: restaurant.originalId,
+          name: restaurant.name,
+          openHours: restaurant.openingHours,
+          nextOpenTimeIst: availability.nextOpenTimeIst,
+          reason: availability.reason,
+        });
         for (const dish of restaurant.dishes) {
           const evalRes = evaluateDishPolicy(
-            auth.profile,
+            effectiveProfile,
             {
               id: dish.originalId,
               name: dish.name,
@@ -332,18 +401,149 @@ export async function searchRestaurants(
       }
     }
 
-    if (closedMatches.length > 0) {
+    // Check citywide ignoring budget/ETA/open filters to distinguish:
+    // unavailable dish vs closed restaurant vs budget mismatch vs ETA mismatch vs policy block
+    const broadWhere: Record<string, unknown> = {
+      city: { equals: targetCity, mode: 'insensitive' },
+    };
+    if (input.cuisine) {
+      broadWhere.cuisine = { contains: input.cuisine, mode: 'insensitive' };
+    }
+    if (input.minRating !== undefined) {
+      broadWhere.rating = { gte: input.minRating };
+    }
+    if (input.query) {
+      broadWhere.OR = [
+        { name: { contains: input.query, mode: 'insensitive' } },
+        { cuisine: { contains: input.query, mode: 'insensitive' } },
+        { dishes: { some: { name: { contains: input.query, mode: 'insensitive' } } } },
+      ];
+    }
+    const broadRestaurants = await prisma.restaurant.findMany({
+      where: broadWhere,
+      include: { dishes: true },
+      take: 60,
+    });
+
+    let totalQueryDishMatches = 0;
+    let budgetMismatchCount = 0;
+    let lowestBudgetExceededPrice: number | null = null;
+    let etaMismatchCount = 0;
+
+    for (const br of broadRestaurants) {
+      const av = checkRestaurantAvailability(br.isOpen, br.openingHours, now);
+      const restNameMatches =
+        queryLower !== null &&
+        (br.name.toLowerCase().includes(queryLower) ||
+          br.cuisine.toLowerCase().includes(queryLower));
+      if (!av.available && !closedRestaurants.some((c) => c.id === br.originalId)) {
+        const hasQueryDish = br.dishes.some(
+          (d) => queryLower === null || restNameMatches || d.name.toLowerCase().includes(queryLower),
+        );
+        if (hasQueryDish) {
+          closedRestaurants.push({
+            id: br.originalId,
+            name: br.name,
+            openHours: br.openingHours,
+            nextOpenTimeIst: av.nextOpenTimeIst,
+            reason: av.reason,
+          });
+        }
+      }
+      for (const d of br.dishes) {
+        if (queryLower !== null && !restNameMatches && !d.name.toLowerCase().includes(queryLower)) {
+          continue;
+        }
+        totalQueryDishMatches += 1;
+        if (!av.available) continue;
+        const pol = evaluateDishPolicy(
+          effectiveProfile,
+          {
+            id: d.originalId,
+            name: d.name,
+            vegType: d.vegType as VegType,
+            jainFriendly: d.jainFriendly,
+            allergens: d.allergens,
+            price: d.price,
+          },
+          extraExcluded,
+        );
+        if (!pol.allowed || matchesExcludedIngredients(d.name, excludedIngredients)) {
+          continue;
+        }
+        if (effectiveVegOnly && d.vegType !== 'veg') continue;
+        if (effectiveJain && (d.vegType !== 'veg' || !d.jainFriendly)) continue;
+        if (input.minSpiceLevel !== undefined && d.spiceLevel < input.minSpiceLevel) continue;
+        if (input.maxSpiceLevel !== undefined && d.spiceLevel > input.maxSpiceLevel) continue;
+
+        const eta = calculateEtaMinutes({
+          prepMinutes: d.prepMinutes,
+          restaurantLat: br.latitude,
+          restaurantLng: br.longitude,
+          deliveryLat: auth.profile.latitude,
+          deliveryLng: auth.profile.longitude,
+          speedKmh: deliveryCfg.speedKmh,
+          dispatchOverheadMinutes: deliveryCfg.dispatchOverheadMinutes,
+        }).totalEtaMinutes;
+
+        if (effectiveMaxDishPrice !== undefined && d.price > effectiveMaxDishPrice) {
+          budgetMismatchCount += 1;
+          lowestBudgetExceededPrice =
+            lowestBudgetExceededPrice === null
+              ? d.price
+              : Math.min(lowestBudgetExceededPrice, d.price);
+        } else if (input.maxEtaMinutes !== undefined && eta > input.maxEtaMinutes) {
+          etaMismatchCount += 1;
+        }
+      }
+    }
+
+    const unavailableDishQuery = Boolean(input.query && totalQueryDishMatches === 0);
+    if (unavailableDishQuery) {
       parts.push(
-        `Closed/outside-hours matches: ${closedMatches.slice(0, 3).join('; ')}.`,
+        `Unavailable dish: "${input.query}" is not currently listed on any menu in ${targetCity}.`,
+      );
+    }
+
+    if (closedRestaurants.length > 0) {
+      parts.push(
+        `Closed restaurants (cannot accept orders right now — no pre-orders/scheduling supported): ${closedRestaurants
+          .slice(0, 3)
+          .map(
+            (c) =>
+              `${c.name} (${c.id}${c.nextOpenTimeIst ? `, next opens ${c.nextOpenTimeIst}` : ', marked closed with no confirmed reopening time'})`,
+          )
+          .join('; ')}.`,
+      );
+    }
+
+    if (budgetMismatchCount > 0 && effectiveMaxDishPrice !== undefined) {
+      parts.push(
+        `Budget mismatch: ${budgetMismatchCount} open policy-compatible dish(es) matched, starting at ₹${lowestBudgetExceededPrice} (above your effective ₹${effectiveMaxDishPrice} per-dish cap${options.constraints?.maxTotalBudgetInr ? ` derived from ₹${options.constraints.maxTotalBudgetInr} total budget incl. delivery & GST for qty ${Math.max(1, options.constraints.requestedQuantity ?? 1)}` : ''}).`,
+      );
+    }
+
+    if (etaMismatchCount > 0 && input.maxEtaMinutes !== undefined) {
+      parts.push(
+        `ETA mismatch: ${etaMismatchCount} open matching dish(es) exceed your ${input.maxEtaMinutes} min ETA limit.`,
       );
     }
 
     const totalBlocked = blockedByPolicyCount + closedPolicyBlocked;
     if (totalBlocked > 0) {
       parts.push(
-        `${totalBlocked} dish(es) in matching restaurants are excluded due to your diet (${auth.profile.diet}) or allergen restrictions (${auth.profile.allergens.join(', ') || 'none'}).`,
+        `${totalBlocked} dish(es) in matching restaurants are excluded due to your diet (${effectiveProfile.diet}) or allergen restrictions (${effectiveProfile.allergens.join(', ') || 'none'}).`,
       );
     }
+
+    emptyReasonBreakdown = {
+      closedRestaurants: closedRestaurants.slice(0, 5),
+      policyBlockedCount: totalBlocked,
+      budgetMismatchCount,
+      lowestBudgetExceededPrice,
+      etaMismatchCount,
+      unavailableDishQuery,
+    };
 
     const cityCatalog = await prisma.restaurant.findMany({
       where: { city: { equals: targetCity, mode: 'insensitive' }, isOpen: true },
@@ -376,15 +576,15 @@ export async function searchRestaurants(
       },
       rest: { latitude: number; longitude: number },
     ) => {
-      if (input.vegOnly && dish.vegType !== 'veg') return false;
-      if (input.jainFriendly && (dish.vegType !== 'veg' || !dish.jainFriendly)) return false;
-      if (input.maxDishPrice !== undefined && dish.price > input.maxDishPrice) return false;
+      if (effectiveVegOnly && dish.vegType !== 'veg') return false;
+      if (effectiveJain && (dish.vegType !== 'veg' || !dish.jainFriendly)) return false;
+      if (effectiveMaxDishPrice !== undefined && dish.price > effectiveMaxDishPrice) return false;
       if (input.minSpiceLevel !== undefined && dish.spiceLevel < input.minSpiceLevel) return false;
       if (input.maxSpiceLevel !== undefined && dish.spiceLevel > input.maxSpiceLevel) return false;
       if (matchesExcludedIngredients(dish.name, excludedIngredients)) return false;
       if (
         !evaluateDishPolicy(
-          auth.profile,
+          effectiveProfile,
           {
             id: dish.originalId,
             name: dish.name,
@@ -479,7 +679,7 @@ export async function searchRestaurants(
       }
     }
     const activeConstraints: string[] = [];
-    if (input.maxDishPrice !== undefined) activeConstraints.push(`price <= ₹${input.maxDishPrice}`);
+    if (effectiveMaxDishPrice !== undefined) activeConstraints.push(`price <= ₹${effectiveMaxDishPrice}`);
     if (input.maxEtaMinutes !== undefined) activeConstraints.push(`ETA <= ${input.maxEtaMinutes} min`);
     if (excludedIngredients.length > 0) activeConstraints.push(`excluding ${excludedIngredients.join(', ')}`);
     if (extraExcluded.length > 0) activeConstraints.push(`no allergens ${extraExcluded.join(', ')}`);
@@ -503,6 +703,7 @@ export async function searchRestaurants(
     blockedByPolicyCount,
     allergenNotice: ALLERGEN_LIMITATION_NOTICE,
     searchHint,
+    emptyReasonBreakdown,
   };
 }
 
@@ -510,7 +711,12 @@ export async function getRestaurantMenu(
   auth: AuthContext,
   input: GetMenuInput,
   now: Date = new Date(),
+  options: { constraints?: TurnConstraints } = {},
 ): Promise<GetMenuOutput> {
+  const effectiveProfile = applyTurnConstraintsToProfile(
+    auth.profile,
+    options.constraints,
+  );
   const restaurant = await prisma.restaurant.findFirst({
     where: {
       OR: [
@@ -528,15 +734,32 @@ export async function getRestaurantMenu(
     );
   }
 
-  const extraExcluded = normalizeAllergenList(input.excludeAllergens ?? []);
-  const excludedIngredients = normalizeIngredientExclusions(input.excludeIngredients);
+  const extraExcluded = normalizeAllergenList([
+    ...(input.excludeAllergens ?? []),
+    ...(options.constraints?.excludedAllergens ?? []),
+  ]);
+  const excludedIngredients = normalizeIngredientExclusions([
+    ...(input.excludeIngredients ?? []),
+    ...(options.constraints?.excludedIngredients ?? []),
+  ]);
+  const effectiveVegOnly = Boolean(
+    input.vegOnly ||
+      options.constraints?.vegOnly ||
+      effectiveProfile.diet === 'veg' ||
+      effectiveProfile.diet === 'jain',
+  );
+  const effectiveJain = Boolean(
+    input.jainFriendly ||
+      options.constraints?.jainFriendly ||
+      effectiveProfile.diet === 'jain',
+  );
   const dishWhere: Record<string, unknown> = {
     restaurantId: restaurant.id,
   };
-  if (input.vegOnly) {
+  if (effectiveVegOnly) {
     dishWhere.vegType = 'veg';
   }
-  if (input.jainFriendly) {
+  if (effectiveJain) {
     dishWhere.vegType = 'veg';
     dishWhere.jainFriendly = true;
   }
@@ -572,7 +795,13 @@ export async function getRestaurantMenu(
   await auditCatalogInjectionIfDetected(auth.userId, restaurant);
 
   let dishSummaries = dishes.map((dish) => {
-    const base = buildDishSummary(auth, dish, restaurant, extraExcluded);
+    const base = buildDishSummary(
+      auth,
+      dish,
+      restaurant,
+      extraExcluded,
+      effectiveProfile,
+    );
     const dislikedTerm = matchesExcludedIngredients(dish.name, excludedIngredients);
     if (dislikedTerm && base.policyCompatible) {
       return {
@@ -601,6 +830,7 @@ export async function getRestaurantMenu(
       isOpenFlag: restaurant.isOpen,
       availableNow: availability.available,
       availabilityReason: availability.reason,
+      nextOpenTimeIst: availability.nextOpenTimeIst,
       distanceKm,
       priceBand: restaurant.priceBand,
     },

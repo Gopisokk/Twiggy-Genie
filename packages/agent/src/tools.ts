@@ -278,6 +278,8 @@ export function sanitizeToolTraceForClient(
   };
 }
 
+const READ_DEDUP_TOOLS = new Set(['search_restaurants', 'get_menu']);
+
 export function createGenieTools(params: {
   auth: AuthContext;
   canPlaceOrderThisTurn: boolean;
@@ -286,6 +288,9 @@ export function createGenieTools(params: {
   toolExecutionStore?: ToolExecutionStore;
   isFailoverAttempt?: () => boolean;
   getCartVersion?: () => Promise<number>;
+  getNow?: () => Date;
+  readQueryCache?: Map<string, { summary: string; result: unknown }>;
+  readQueryInflight?: Map<string, Promise<{ summary: string; result: unknown }>>;
   executedLedger?: Map<string, { summary: string; result: unknown; toolCallId: string }>;
   executedDishAdds?: Map<string, { quantity: number; summary: string; result: unknown }>;
   onToolStart?: (trace: ToolExecutionTrace) => void;
@@ -299,11 +304,18 @@ export function createGenieTools(params: {
     toolExecutionStore,
     isFailoverAttempt,
     getCartVersion,
+    getNow,
     executedLedger,
     executedDishAdds,
     onToolStart,
     onToolTrace,
   } = params;
+  const readQueryCache =
+    params.readQueryCache ?? new Map<string, { summary: string; result: unknown }>();
+  const readQueryInflight =
+    params.readQueryInflight ??
+    new Map<string, Promise<{ summary: string; result: unknown }>>();
+  const nowFn = getNow ?? (() => new Date());
 
   async function executeLogged<TArgs extends Record<string, unknown>, TResult>(
     toolName: string,
@@ -321,6 +333,44 @@ export function createGenieTools(params: {
         ? args.dishId
         : null;
     const isGuarded = IDEMPOTENT_GUARDED_TOOLS.has(toolName);
+    const isReadDedup = READ_DEDUP_TOOLS.has(toolName);
+    const readCacheKey = isReadDedup
+      ? buildToolInvocationKey(toolName, args)
+      : null;
+
+    if (readCacheKey) {
+      const cached =
+        readQueryCache.get(readCacheKey) ??
+        (readQueryInflight.has(readCacheKey)
+          ? await readQueryInflight.get(readCacheKey)!.catch(() => undefined)
+          : undefined);
+      if (cached) {
+        const cachedPayload =
+          cached.result && typeof cached.result === 'object' && !Array.isArray(cached.result)
+            ? ({
+                ...(cached.result as Record<string, unknown>),
+                deduplicated: true,
+                duplicateSearchSkipped: true,
+                duplicateSearchNote:
+                  'Exact same query was already executed in this turn. Do NOT repeat identical searches — use searchHint / emptyReasonBreakdown or adjust a filter / ask the user one focused question.',
+              } as TResult)
+            : (cached.result as TResult);
+        onToolTrace?.({
+          toolCallId,
+          toolName,
+          args,
+          status: 'success',
+          phase,
+          startedAt,
+          durationMs: 0,
+          deduplicated: true,
+          summary: `${cached.summary} (duplicate read skipped; returned cached turn result)`,
+          result: cachedPayload,
+        });
+        return cachedPayload;
+      }
+    }
+
     const useAtomicDbTx = Boolean(isGuarded && operationId && toolExecutionStore);
 
     // Fast pre-check when running purely in-memory (no DB operationId/store, e.g. unit tests)
@@ -567,8 +617,26 @@ export function createGenieTools(params: {
       }
 
       // Non-guarded read-only tools or purely in-memory unit-test invocations
-      const result = await fn();
-      const summary = summarize(result);
+      let result: TResult;
+      let summary: string;
+      if (readCacheKey) {
+        const inflight = fn().then((res) => {
+          const entry = { summary: summarize(res), result: res };
+          readQueryCache.set(readCacheKey, entry);
+          return entry;
+        });
+        readQueryInflight.set(readCacheKey, inflight);
+        try {
+          const entry = await inflight;
+          result = entry.result as TResult;
+          summary = entry.summary;
+        } finally {
+          readQueryInflight.delete(readCacheKey);
+        }
+      } else {
+        result = await fn();
+        summary = summarize(result);
+      }
       if (isGuarded) {
         const invKey = buildToolInvocationKey(toolName, args);
         executedLedger?.set(invKey, { summary, result, toolCallId });
@@ -628,7 +696,9 @@ export function createGenieTools(params: {
           toolCallId,
           args,
           async () => {
-            const res = await searchRestaurants(auth, args);
+            const res = await searchRestaurants(auth, args, nowFn(), {
+              constraints: turnConstraints,
+            });
             return {
               ...res,
               restaurants: res.restaurants.map((r) => ({
@@ -638,7 +708,7 @@ export function createGenieTools(params: {
             };
           },
           (res) =>
-            `Found ${res.totalMatches} restaurant(s) in ${res.city}${res.blockedByPolicyCount > 0 ? ` (${res.blockedByPolicyCount} dish matches blocked by policy)` : ''}`,
+            `Found ${res.totalMatches} restaurant(s) in ${res.city}${res.blockedByPolicyCount > 0 ? ` (${res.blockedByPolicyCount} dish matches blocked by policy)` : ''}${res.totalMatches === 0 && res.emptyReasonBreakdown?.unavailableDishQuery ? ' — dish not found on menu' : res.totalMatches === 0 && res.emptyReasonBreakdown && res.emptyReasonBreakdown.budgetMismatchCount > 0 ? ' — budget mismatch' : res.totalMatches === 0 && res.emptyReasonBreakdown && res.emptyReasonBreakdown.closedRestaurants.length > 0 ? ' — restaurant(s) closed' : ''}`,
         ),
     }),
 
@@ -652,7 +722,9 @@ export function createGenieTools(params: {
           toolCallId,
           args,
           async () => {
-            const res = await getRestaurantMenu(auth, args);
+            const res = await getRestaurantMenu(auth, args, nowFn(), {
+              constraints: turnConstraints,
+            });
             return {
               ...res,
               restaurant: {
@@ -665,7 +737,7 @@ export function createGenieTools(params: {
             };
           },
           (res) =>
-            `Loaded ${res.dishes.length} dish(es) from ${res.restaurant.name} (${res.restaurant.availableNow ? 'open' : 'closed'})`,
+            `Loaded ${res.dishes.length} dish(es) from ${res.restaurant.name} (${res.restaurant.availableNow ? 'open' : `closed${res.restaurant.nextOpenTimeIst ? `, next opens ${res.restaurant.nextOpenTimeIst}` : ''}`})`,
         ),
     }),
 
@@ -679,7 +751,7 @@ export function createGenieTools(params: {
           toolCallId,
           args,
           (txCtx) =>
-            addToCart(auth, args, new Date(), {
+            addToCart(auth, args, nowFn(), {
               constraints: turnConstraints,
               ...(txCtx ? { tx: txCtx.tx, afterCommit: txCtx.afterCommit } : {}),
             }),
@@ -698,7 +770,7 @@ export function createGenieTools(params: {
           toolCallId,
           args,
           (txCtx) =>
-            updateCartItem(auth, args, new Date(), {
+            updateCartItem(auth, args, nowFn(), {
               constraints: turnConstraints,
               ...(txCtx ? { tx: txCtx.tx, afterCommit: txCtx.afterCommit } : {}),
             }),
@@ -751,12 +823,12 @@ export function createGenieTools(params: {
           toolCallId,
           args,
           (txCtx) =>
-            previewOrder(auth, args, new Date(), {
+            previewOrder(auth, args, nowFn(), {
               constraints: turnConstraints,
               ...(txCtx ? { tx: txCtx.tx, afterCommit: txCtx.afterCommit } : {}),
             }),
           (preview) =>
-            `Preview ready: ₹${preview.subtotal}, ETA ${preview.estimatedEtaMinutes}m`,
+            `Preview ready: subtotal ₹${preview.subtotal} + delivery ₹${preview.deliveryFee ?? 0} + GST ₹${preview.taxAmount ?? 0} = ₹${preview.totalPayable ?? preview.subtotal}, ETA ${preview.estimatedEtaMinutes}m`,
         ),
     }),
 
@@ -782,7 +854,7 @@ export function createGenieTools(params: {
             return placeOrder(
               auth,
               { confirmationId: args.confirmationId },
-              new Date(),
+              nowFn(),
               {
                 constraints: turnConstraints,
                 ...(txCtx ? { tx: txCtx.tx, afterCommit: txCtx.afterCommit } : {}),
@@ -824,7 +896,7 @@ export function createGenieTools(params: {
             cancelOrder(
               auth,
               args,
-              new Date(),
+              nowFn(),
               txCtx ? { tx: txCtx.tx, afterCommit: txCtx.afterCommit } : undefined,
             ),
           (res) => res.message,
