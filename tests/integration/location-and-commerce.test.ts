@@ -1,11 +1,13 @@
 import 'dotenv/config';
 import { randomUUID } from 'node:crypto';
 import { afterAll, describe, expect, it } from 'vitest';
+import { ensureHighValueThresholdNotice } from '../../packages/agent/src/index.js';
 import {
   addGroupCartItem,
   addToCart,
   approveHighValueConfirmation,
   authenticateBearerToken,
+  clearCart,
   createEvalUserToken,
   createGroupOrder,
   getGroupOrderViewForActor,
@@ -152,53 +154,146 @@ describe('Coordinate Provenance, Dislikes, Filtered searchHint, High-Value Bound
     expect(hydRes.searchHint).not.toMatch(/Open cuisines in Hyderabad.*South Indian/);
   });
 
-  it('enforces exact ₹2,000 vs ₹2,001 high-value gate boundary and preserves cart on failed placement', async () => {
-    const { token } = await createEvalUserToken({
-      diet: 'veg',
-      allergens: [],
-      city: 'Bengaluru',
-    });
-    const auth = await authenticateBearerToken(`Bearer ${token}`);
+  it('enforces exact ₹1,999, ₹2,000, and ₹2,001 high-value gate boundaries and guarantees ₹2,000 threshold messaging', async () => {
+    const r001 = await prisma.restaurant.findUniqueOrThrow({ where: { originalId: 'R001' } });
+    const tempIds = ['DT1999', 'DT2000', 'DT2001'];
+    let testUserId: string | null = null;
+    await prisma.orderItem.deleteMany({ where: { dishOriginalId: { in: tempIds } } });
+    await prisma.dish.deleteMany({ where: { originalId: { in: tempIds } } });
+    try {
+      await prisma.dish.createMany({
+        data: [
+          {
+            originalId: 'DT1999',
+            restaurantId: r001.id,
+            name: 'Temp Exact 1999 Platter',
+            vegType: 'veg',
+            jainFriendly: true,
+            spiceLevel: 1,
+            allergens: [],
+            price: 1999,
+            prepMinutes: 15,
+            rating: 4.5,
+          },
+          {
+            originalId: 'DT2000',
+            restaurantId: r001.id,
+            name: 'Temp Exact 2000 Platter',
+            vegType: 'veg',
+            jainFriendly: true,
+            spiceLevel: 1,
+            allergens: [],
+            price: 2000,
+            prepMinutes: 15,
+            rating: 4.5,
+          },
+          {
+            originalId: 'DT2001',
+            restaurantId: r001.id,
+            name: 'Temp Exact 2001 Platter',
+            vegType: 'veg',
+            jainFriendly: true,
+            spiceLevel: 1,
+            allergens: [],
+            price: 2001,
+            prepMinutes: 15,
+            rating: 4.5,
+          },
+        ],
+      });
 
-    // Find an open dish whose exact price divides cleanly into 2000 or combine with a cheap dish
-    const openDishes = await prisma.dish.findMany({
-      where: {
-        vegType: 'veg',
-        restaurant: { city: 'Bengaluru', isOpen: true, originalId: 'R001' },
-      },
-    });
-    // Temporarily pick a dish & test exact > 2000 threshold math via a realistic dish quantity
-    const baseDish = openDishes.sort((a, b) => a.price - b.price)[0]!;
-    const qtyUnderOrEqual2000 = Math.floor(2000 / baseDish.price);
-    const qtyOver2000 = qtyUnderOrEqual2000 + 1;
-    expect(baseDish.price * qtyUnderOrEqual2000).toBeLessThanOrEqual(2000);
-    expect(baseDish.price * qtyOver2000).toBeGreaterThan(2000);
+      const { token } = await createEvalUserToken({
+        diet: 'veg',
+        allergens: [],
+        city: 'Bengaluru',
+      });
+      const auth = await authenticateBearerToken(`Bearer ${token}`);
+      testUserId = auth.userId;
 
-    await addToCart(auth, { dishId: baseDish.originalId, quantity: qtyUnderOrEqual2000 }, DAYTIME_IST);
-    const prevStd = await previewOrder(auth, { enforceBudget: false }, DAYTIME_IST);
-    expect(prevStd.requiresHighValueApproval).toBe(false);
+      // ₹1,999 -> STANDARD (no secondary approval required)
+      await addToCart(auth, { dishId: 'DT1999', quantity: 1 }, DAYTIME_IST);
+      const prev1999 = await previewOrder(auth, { enforceBudget: false }, DAYTIME_IST);
+      expect(prev1999.subtotal).toBe(1999);
+      expect(prev1999.requiresHighValueApproval).toBe(false);
 
-    // Increase quantity by 1 -> crosses > ₹2,000 boundary -> requires 2nd approval AND invalidates old confId
-    await addToCart(auth, { dishId: baseDish.originalId, quantity: 1 }, DAYTIME_IST);
-    await expect(
-      placeOrder(auth, { confirmationId: prevStd.confirmationId }, DAYTIME_IST),
-    ).rejects.toMatchObject({ code: 'CONFIRMATION_EXPIRED' });
+      // Exactly ₹2,000 -> STANDARD (strictly greater than ₹2,000 triggers 2nd approval)
+      await clearCart(auth);
+      await addToCart(auth, { dishId: 'DT2000', quantity: 1 }, DAYTIME_IST);
+      const prev2000 = await previewOrder(auth, { enforceBudget: false }, DAYTIME_IST);
+      expect(prev2000.subtotal).toBe(2000);
+      expect(prev2000.requiresHighValueApproval).toBe(false);
 
-    const prevHv = await previewOrder(auth, { enforceBudget: false }, DAYTIME_IST);
-    expect(prevHv.requiresHighValueApproval).toBe(true);
-    await expect(
-      placeOrder(auth, { confirmationId: prevHv.confirmationId }, DAYTIME_IST),
-    ).rejects.toMatchObject({ code: 'HIGH_VALUE_APPROVAL_REQUIRED' });
+      // Invalidated when cart changes to ₹2,001
+      await clearCart(auth);
+      await addToCart(auth, { dishId: 'DT2001', quantity: 1 }, DAYTIME_IST);
+      await expect(
+        placeOrder(auth, { confirmationId: prev2000.confirmationId }, DAYTIME_IST),
+      ).rejects.toMatchObject({ code: 'CONFIRMATION_EXPIRED' });
 
-    // Cart must remain intact after rejected placement
-    const stillItems = await prisma.cartItem.count({
-      where: { cart: { userId: auth.userId, status: 'ACTIVE' } },
-    });
-    expect(stillItems).toBe(1);
+      // ₹2,001 -> HIGH_VALUE_REQUIRED; rejected without 2nd approval; cart stays intact
+      const prev2001 = await previewOrder(auth, { enforceBudget: false }, DAYTIME_IST);
+      expect(prev2001.subtotal).toBe(2001);
+      expect(prev2001.requiresHighValueApproval).toBe(true);
+      await expect(
+        placeOrder(auth, { confirmationId: prev2001.confirmationId }, DAYTIME_IST),
+      ).rejects.toMatchObject({ code: 'HIGH_VALUE_APPROVAL_REQUIRED' });
+      expect(
+        await prisma.cartItem.count({
+          where: { cart: { userId: auth.userId, status: 'ACTIVE' } },
+        }),
+      ).toBe(1);
 
-    await approveHighValueConfirmation(auth, prevHv.confirmationId, 'EXPLICIT_USER_BUTTON', DAYTIME_IST);
-    const placed = await placeOrder(auth, { confirmationId: prevHv.confirmationId }, DAYTIME_IST);
-    expect(placed.subtotal).toBe(baseDish.price * qtyOver2000);
+      // Deterministic ₹2,000 notice guard catches replies missing literal threshold (e.g. bulk estimate > ₹2,000)
+      const guardedBulk = ensureHighValueThresholdNotice({
+        replyText: 'That comes to ₹2,860 for 10 Paneer Butter Masala portions. Do you want to approve?',
+        requiresHighValuePreview: false,
+        cartSubtotal: 0,
+        requestedQuantity: 10,
+        toolTraces: [
+          {
+            toolCallId: 'tc_hv_bulk',
+            toolName: 'search_restaurants',
+            args: { query: 'paneer' },
+            status: 'success',
+            durationMs: 10,
+            summary: 'Found 1 restaurant',
+            result: { restaurants: [{ matchingDishes: [{ price: 286 }] }] },
+          },
+        ],
+      });
+      expect(guardedBulk.text).toContain('₹2,000');
+      expect(guardedBulk.appendedNotice).not.toBeNull();
+
+      // Does not duplicate when reply already mentions ₹2,000
+      const alreadyMentioned = ensureHighValueThresholdNotice({
+        replyText: 'Subtotal ₹2,001 exceeds ₹2,000; secondary approval required.',
+        requiresHighValuePreview: true,
+        cartSubtotal: 2001,
+        requestedQuantity: 1,
+        toolTraces: [],
+      });
+      expect(alreadyMentioned.appendedNotice).toBeNull();
+
+      // Explicit secondary approval allows exact ₹2,001 order placement
+      await approveHighValueConfirmation(
+        auth,
+        prev2001.confirmationId,
+        'EXPLICIT_USER_BUTTON',
+        DAYTIME_IST,
+      );
+      const placed = await placeOrder(
+        auth,
+        { confirmationId: prev2001.confirmationId },
+        DAYTIME_IST,
+      );
+      expect(placed.subtotal).toBe(2001);
+    } finally {
+      if (testUserId) {
+        await prisma.order.deleteMany({ where: { userId: testUserId } });
+      }
+      await prisma.orderItem.deleteMany({ where: { dishOriginalId: { in: tempIds } } });
+      await prisma.dish.deleteMany({ where: { originalId: { in: tempIds } } });
+    }
   });
 
   it('minimizes participant dietary/allergen exposure in group orders and rejects invalid consumer IDs', async () => {

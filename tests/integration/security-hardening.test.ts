@@ -271,5 +271,100 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
     expect(sttRes.status).toBe(503);
     const sttJson = (await sttRes.json()) as { error?: string };
     expect(sttJson.error).toBe('STT_UNCONFIGURED');
+
+    // Configured STT server: verifies Hindi Devanagari preservation, Hinglish, English & voice safety gate
+    const { createServer } = await import('node:http');
+    let nextTranscript = 'मुझे बिना मूंगफली का तीखा पनीर खाना चाहिए';
+    let lastLanguageField = '';
+    const sttMock = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const bodyStr = Buffer.concat(chunks).toString('utf8');
+        const langMatch = /name="language"\r\n\r\n([a-z]+)/i.exec(bodyStr);
+        lastLanguageField = langMatch?.[1] ?? '';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ text: nextTranscript }));
+      });
+    });
+    await new Promise<void>((resolve) => sttMock.listen(0, '127.0.0.1', resolve));
+    const sttAddr = sttMock.address() as { port: number };
+    process.env.STT_API_URL = `http://127.0.0.1:${sttAddr.port}/audio/transcriptions`;
+    try {
+      const hindiRes = await fetch(`${baseUrl}/api/voice/transcribe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          audioBase64: Buffer.from('mock-hindi-audio-bytes-012345').toString('base64'),
+          mimeType: 'audio/webm',
+          language: 'hindi',
+        }),
+      });
+      expect(hindiRes.status).toBe(200);
+      const hindiJson = (await hindiRes.json()) as {
+        transcript: string;
+        detectedLanguage: string;
+        voiceLocale: string;
+        approvalSafety: { isExplicitApproval: boolean };
+      };
+      expect(lastLanguageField).toBe('hi');
+      expect(hindiJson.transcript).toBe('मुझे बिना मूंगफली का तीखा पनीर खाना चाहिए');
+      expect(hindiJson.detectedLanguage).toBe('hindi');
+      expect(hindiJson.voiceLocale).toBe('hi-IN');
+      expect(hindiJson.approvalSafety.isExplicitApproval).toBe(false);
+
+      // Hinglish utterance preserves constraints & refuses ambiguous spoken approval
+      nextTranscript = 'shayad haan order kar do 300 ke andar';
+      const hinglishRes = await fetch(`${baseUrl}/api/voice/transcribe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          audioBase64: Buffer.from('mock-hinglish-audio-bytes-012345').toString('base64'),
+          mimeType: 'audio/webm',
+          language: 'hinglish',
+        }),
+      });
+      const hinglishJson = (await hinglishRes.json()) as {
+        detectedLanguage: string;
+        voiceLocale: string;
+        constraints: { maxPriceInr: number | null };
+        approvalSafety: { isExplicitApproval: boolean };
+      };
+      expect(hinglishJson.detectedLanguage).toBe('hinglish');
+      expect(hinglishJson.voiceLocale).toBe('hi-IN');
+      expect(hinglishJson.constraints.maxPriceInr).toBe(300);
+      expect(hinglishJson.approvalSafety.isExplicitApproval).toBe(false);
+
+      // English utterance maps to en-IN
+      nextTranscript = 'spicy vegetarian food under 300 rupees';
+      const enRes = await fetch(`${baseUrl}/api/voice/transcribe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          audioBase64: Buffer.from('mock-en-audio-bytes-012345').toString('base64'),
+          mimeType: 'audio/webm',
+          language: 'english',
+        }),
+      });
+      const enJson = (await enRes.json()) as {
+        detectedLanguage: string;
+        voiceLocale: string;
+      };
+      expect(lastLanguageField).toBe('en');
+      expect(enJson.detectedLanguage).toBe('english');
+      expect(enJson.voiceLocale).toBe('en-IN');
+    } finally {
+      delete process.env.STT_API_URL;
+      await new Promise<void>((resolve) => sttMock.close(() => resolve()));
+    }
   });
 });

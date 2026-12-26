@@ -10,6 +10,7 @@ import {
 import { prisma, type Prisma } from '@twiggy/database';
 import { recordAuditEvent } from '@twiggy/security';
 import {
+  HIGH_VALUE_THRESHOLD_INR,
   assertAgentTransition,
   evaluateVoiceTranscriptApproval,
   extractNormalizedFoodConstraints,
@@ -192,6 +193,56 @@ export function resolvePostTurnState(params: {
     return 'CLARIFYING';
   }
   return 'IDLE';
+}
+
+/**
+ * Deterministic response-level safeguard ensuring high-value approval replies
+ * (> ₹2,000 actual cart/preview or bulk estimated total from real tool dish prices)
+ * always communicate the literal ₹2,000 secondary approval threshold.
+ */
+export function ensureHighValueThresholdNotice(params: {
+  replyText: string;
+  requiresHighValuePreview: boolean;
+  cartSubtotal: number;
+  requestedQuantity: number | null;
+  toolTraces: ToolExecutionTrace[];
+}): { text: string; appendedNotice: string | null } {
+  if (/₹?\s*2[,\s]?000\b/.test(params.replyText)) {
+    return { text: params.replyText, appendedNotice: null };
+  }
+
+  let detectedAmount: number | null = null;
+  if (params.requiresHighValuePreview || params.cartSubtotal > HIGH_VALUE_THRESHOLD_INR) {
+    detectedAmount = params.cartSubtotal;
+  } else if (params.requestedQuantity !== null && params.requestedQuantity >= 2) {
+    for (const trace of params.toolTraces) {
+      if (trace.toolName !== 'search_restaurants' || trace.status !== 'success') continue;
+      const result = trace.result as
+        | { restaurants?: Array<{ matchingDishes?: Array<{ price?: number }> }> }
+        | undefined;
+      for (const rest of result?.restaurants ?? []) {
+        for (const dish of rest.matchingDishes ?? []) {
+          if (typeof dish.price === 'number') {
+            const est = dish.price * params.requestedQuantity;
+            if (est > HIGH_VALUE_THRESHOLD_INR) {
+              detectedAmount =
+                detectedAmount === null ? est : Math.min(detectedAmount, est);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (detectedAmount === null) {
+    return { text: params.replyText, appendedNotice: null };
+  }
+
+  const appendedNotice = `\n\n**High-value approval note:** Because the ${params.requiresHighValuePreview ? 'order total' : 'estimated total'} (around ₹${detectedAmount.toLocaleString('en-IN')}) exceeds the **₹2,000** high-value threshold, an explicit secondary approval is required before Twiggy Genie can place this order.`;
+  return {
+    text: `${params.replyText}${appendedNotice}`,
+    appendedNotice,
+  };
 }
 
 export async function runGenieTurn(params: {
@@ -706,6 +757,17 @@ export async function runGenieTurn(params: {
 
   const finalCart = await viewCart(auth);
   const finalPreview = await getLatestPendingConfirmation(auth);
+  const highValueNoticeCheck = ensureHighValueThresholdNotice({
+    replyText,
+    requiresHighValuePreview: Boolean(finalPreview?.requiresHighValueApproval),
+    cartSubtotal: finalPreview?.subtotal ?? finalCart.subtotal,
+    requestedQuantity: normalizedConstraints.quantity,
+    toolTraces,
+  });
+  if (highValueNoticeCheck.appendedNotice) {
+    replyText = highValueNoticeCheck.text;
+    callbacks?.onTextDelta?.(highValueNoticeCheck.appendedNotice);
+  }
   callbacks?.onCartUpdate?.(finalCart);
   callbacks?.onPreviewReady?.(finalPreview);
 
