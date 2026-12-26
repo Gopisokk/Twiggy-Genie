@@ -23,7 +23,7 @@ export interface ProviderModelQuotaState {
   estimatedCompletionTokens: number;
   healthState: HealthState;
   consecutiveFailures: number;
-  disabledConfigReason: 'AUTH_ERROR' | 'INVALID_MODEL' | null;
+  disabledConfigReason: 'AUTH_ERROR' | 'INVALID_MODEL' | 'PAYMENT_REQUIRED' | null;
 }
 
 export interface FailoverEventRecord {
@@ -258,7 +258,11 @@ export class ProviderQuotaManager {
     let healthState: HealthState = st.healthState;
     let disabledConfigReason = st.disabledConfigReason;
 
-    if (info.kind === 'AUTH_ERROR' || info.kind === 'INVALID_MODEL') {
+    if (
+      info.kind === 'AUTH_ERROR' ||
+      info.kind === 'INVALID_MODEL' ||
+      info.kind === 'PAYMENT_REQUIRED'
+    ) {
       disabledConfigReason = info.kind;
       healthState = 'OPEN';
       cooldownUntil = null;

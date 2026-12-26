@@ -42,7 +42,7 @@ export interface ProviderDiagnosticItem {
   remainingQuota: 'unknown';
   quotaUnit: ProviderCapabilities['quotaUnit'];
   freeTierNote: string;
-  disabledConfigReason: 'AUTH_ERROR' | 'INVALID_MODEL' | null;
+  disabledConfigReason: 'AUTH_ERROR' | 'INVALID_MODEL' | 'PAYMENT_REQUIRED' | null;
   lastSuccessAt: string | null;
   lastFailureAt: string | null;
   lastFailureCode: string | null;

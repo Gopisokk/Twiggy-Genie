@@ -82,7 +82,7 @@ export const PROVIDER_CAPABILITIES: Record<LlmProviderId, ProviderCapabilities> 
     supportsStructuredToolArgs: true,
     quotaUnit: 'requests_and_tokens',
     freeTierNote:
-      'SambaNova Cloud Free Tier (no card linked; e.g. ~20 RPM / 20 RPD / 200k TPD documented on gpt-oss-120b; verify current Console limits).',
+      'SambaNova Cloud (verify Console limits; accounts without balance may return HTTP 402 PAYMENT_METHOD_REQUIRED and are disabled automatically under the Free-Tier Only Policy).',
   },
   openrouter: {
     supportsTools: true,
