@@ -124,11 +124,21 @@ describe('[MOCKED-LLM / REAL-DB] Multi-Provider Failover & Idempotency E2E', () 
     vegDishId = r001.dishes[r001.dishes.length - 1]!.originalId;
   });
 
+  const suiteQuotaKeys = [
+    'gemini::gemini-3.5-flash-lite',
+    'groq::openai/gpt-oss-120b',
+    'sambanova::gpt-oss-120b',
+  ];
+
   beforeEach(async () => {
     vi.setSystemTime(FIXED_DAYTIME_IST);
     resetSharedQuotaManagerForTest();
-    await prisma.providerQuotaState.deleteMany();
-    await prisma.providerFailoverEvent.deleteMany();
+    await prisma.providerQuotaState.deleteMany({
+      where: { key: { in: suiteQuotaKeys } },
+    });
+    await prisma.providerFailoverEvent.deleteMany({
+      where: { fromModel: 'gemini-3.5-flash-lite' },
+    });
   });
 
   afterAll(async () => {
@@ -139,8 +149,12 @@ describe('[MOCKED-LLM / REAL-DB] Multi-Provider Failover & Idempotency E2E', () 
     await prisma.user.deleteMany({
       where: { id: { in: createdUserIds } },
     });
-    await prisma.providerQuotaState.deleteMany();
-    await prisma.providerFailoverEvent.deleteMany();
+    await prisma.providerQuotaState.deleteMany({
+      where: { key: { in: suiteQuotaKeys } },
+    });
+    await prisma.providerFailoverEvent.deleteMany({
+      where: { fromModel: 'gemini-3.5-flash-lite' },
+    });
     resetSharedQuotaManagerForTest();
   });
 
