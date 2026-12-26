@@ -1,4 +1,5 @@
 import {
+  AppError,
   clearAllUserPreferences,
   deleteUserPreference,
   getCityWeather,
@@ -15,6 +16,7 @@ import {
   UpsertExplicitPreferenceSchema,
   evaluateVoiceTranscriptApproval,
   extractNormalizedFoodConstraints,
+  getVoiceRecognitionLocale,
   resolveTargetReplyLanguage,
 } from '@twiggy/shared';
 import type { FastifyInstance } from 'fastify';
@@ -147,8 +149,122 @@ export async function registerFeatureRoutes(app: FastifyInstance): Promise<void>
       transcript: body.transcript,
       detectedLanguage: constraints.detectedLanguage,
       targetReplyLanguage,
+      voiceLocale: getVoiceRecognitionLocale(targetReplyLanguage),
       constraints,
       approvalSafety,
+    };
+  });
+
+  // Bonus 1: Optional Server-Side Speech-to-Text fallback (zero paid deps added).
+  // Only executes when STT_API_URL (e.g. self-hosted Whisper) or STT_PROVIDER=groq + GROQ_API_KEY
+  // is explicitly configured. Preserves Hindi/Devanagari verbatim without forced translation.
+  app.post('/api/voice/transcribe', async (request, reply) => {
+    const auth = await requireAuth(request);
+    const body = z
+      .object({
+        audioBase64: z.string().min(16).max(6_500_000),
+        mimeType: z
+          .string()
+          .trim()
+          .regex(/^audio\/[a-z0-9.+-]+$/i)
+          .default('audio/webm'),
+        language: PreferredLanguageSchema.optional(),
+      })
+      .parse(request.body ?? {});
+
+    const sttApiUrl = process.env.STT_API_URL?.trim();
+    const sttProvider = (process.env.STT_PROVIDER ?? '').trim().toLowerCase();
+    const groqKey = process.env.GROQ_API_KEY?.trim();
+
+    let targetUrl: string | null = null;
+    let bearerKey: string | null = process.env.STT_API_KEY?.trim() || null;
+    let modelName = process.env.STT_MODEL?.trim() || 'whisper-1';
+
+    if (sttApiUrl) {
+      targetUrl = sttApiUrl;
+    } else if (sttProvider === 'groq' && groqKey) {
+      targetUrl = 'https://api.groq.com/openai/v1/audio/transcriptions';
+      bearerKey = groqKey;
+      modelName = process.env.STT_MODEL?.trim() || 'whisper-large-v3-turbo';
+    }
+
+    if (!targetUrl) {
+      throw new AppError(
+        'STT_UNCONFIGURED',
+        503,
+        'Server-side speech-to-text fallback is not configured on this server. Configure STT_API_URL (e.g. self-hosted Whisper) or STT_PROVIDER=groq with GROQ_API_KEY in .env, use Chrome/Edge for browser dictation, or edit your message manually.',
+        {
+          supportedLocales: ['en-IN', 'hi-IN'],
+        },
+      );
+    }
+
+    const audioBuffer = Buffer.from(body.audioBase64, 'base64');
+    if (audioBuffer.length === 0 || audioBuffer.length > 5 * 1024 * 1024) {
+      throw new AppError(
+        'INVALID_AUDIO_SIZE',
+        400,
+        'Audio clip must be non-empty and under 5 MB.',
+      );
+    }
+
+    const effectiveLang = body.language ?? auth.profile.preferredLanguage;
+    const ext = body.mimeType.includes('ogg')
+      ? 'ogg'
+      : body.mimeType.includes('wav')
+        ? 'wav'
+        : body.mimeType.includes('mp4')
+          ? 'mp4'
+          : 'webm';
+
+    const form = new FormData();
+    form.append(
+      'file',
+      new Blob([audioBuffer], { type: body.mimeType }),
+      `voice-clip.${ext}`,
+    );
+    form.append('model', modelName);
+    if (effectiveLang === 'hindi') {
+      form.append('language', 'hi');
+    } else if (effectiveLang === 'english') {
+      form.append('language', 'en');
+    }
+    // Never force translation: transcriptions endpoint preserves spoken Hindi/Hinglish verbatim
+
+    const headers: Record<string, string> = {};
+    if (bearerKey) {
+      headers.Authorization = `Bearer ${bearerKey}`;
+    }
+
+    const timeoutMs = Number(process.env.STT_TIMEOUT_MS ?? 15000);
+    const res = await fetch(targetUrl, {
+      method: 'POST',
+      headers,
+      body: form,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    if (!res.ok) {
+      return reply.status(502).send({
+        error: 'STT_PROVIDER_ERROR',
+        message: 'Speech-to-text provider failed to transcribe audio. Please retry or type manually.',
+      });
+    }
+
+    const json = (await res.json()) as { text?: string };
+    const transcript = typeof json.text === 'string' ? json.text.trim() : '';
+    const constraints = extractNormalizedFoodConstraints(transcript);
+    const approvalSafety = evaluateVoiceTranscriptApproval(transcript);
+
+    return {
+      transcript,
+      detectedLanguage: constraints.detectedLanguage,
+      voiceLocale: getVoiceRecognitionLocale(
+        effectiveLang === 'auto' ? constraints.detectedLanguage : effectiveLang,
+      ),
+      constraints,
+      approvalSafety,
+      provider: sttApiUrl ? 'custom' : 'groq',
     };
   });
 }

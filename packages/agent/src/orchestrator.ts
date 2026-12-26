@@ -22,7 +22,15 @@ import {
 } from '@twiggy/shared';
 import { stepCountIs, streamText, type ModelMessage } from 'ai';
 import { buildGenieSystemPrompt, type UserOrderMemoryItem } from './prompt.js';
-import { createLanguageModel, estimateCostUsd } from './provider.js';
+import {
+  LlmQuotaError,
+  classifyLlmError,
+  createLanguageModel,
+  createLanguageModelFromConfig,
+  estimateCostUsd,
+  resolveFallbackLlmConfig,
+  type LlmConfig,
+} from './provider.js';
 import {
   createGenieTools,
   sanitizeToolTraceForClient,
@@ -584,47 +592,117 @@ export async function runGenieTurn(params: {
     }));
   historyMessages.push({ role: 'user', content: effectiveUserText });
 
-  const { model, config } = createLanguageModel();
+  const { model: primaryModel, config: primaryConfig } = createLanguageModel();
   const timeoutSignal = AbortSignal.timeout(45_000);
   const combinedSignal = abortSignal
     ? AbortSignal.any([timeoutSignal, abortSignal])
     : timeoutSignal;
 
-  const streamResult = streamText({
-    model,
-    system: systemPrompt,
-    messages: historyMessages,
-    tools: activeTools,
-    stopWhen: stepCountIs(8),
-    temperature: 0.2,
-    abortSignal: combinedSignal,
-  });
+  const attemptCandidates: Array<{ model: typeof primaryModel; config: LlmConfig }> = [
+    { model: primaryModel, config: primaryConfig },
+  ];
+  const fallbackConfig = resolveFallbackLlmConfig(primaryConfig);
+  if (fallbackConfig) {
+    attemptCandidates.push(createLanguageModelFromConfig(fallbackConfig));
+  }
 
+  let activeConfig = primaryConfig;
   let replyText = '';
   let ttftMs: number | undefined;
-  for await (const part of streamResult.fullStream) {
-    if (part.type === 'text-delta') {
-      if (ttftMs === undefined) {
-        ttftMs = Date.now() - startMs;
-        callbacks?.onPhaseChange?.({
-          phase: 'responding',
-          label: 'Streaming response',
-        });
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let totalTokens = 0;
+  let lastClassified: ReturnType<typeof classifyLlmError> | null = null;
+  let succeeded = false;
+
+  for (let i = 0; i < attemptCandidates.length; i += 1) {
+    const candidate = attemptCandidates[i]!;
+    activeConfig = candidate.config;
+    if (i > 0) {
+      callbacks?.onPhaseChange?.({
+        phase: 'fallback',
+        label: `Primary quota unavailable — using configured fallback ${candidate.config.provider}/${candidate.config.modelName}`,
+      });
+    }
+
+    try {
+      const streamResult = streamText({
+        model: candidate.model,
+        system: systemPrompt,
+        messages: historyMessages,
+        tools: activeTools,
+        stopWhen: stepCountIs(8),
+        temperature: 0.2,
+        // Disable blind SDK retries so exhausted daily quotas fail fast and preserve user state
+        maxRetries: 0,
+        abortSignal: combinedSignal,
+      });
+
+      replyText = '';
+      ttftMs = undefined;
+      for await (const part of streamResult.fullStream) {
+        if (part.type === 'text-delta') {
+          if (ttftMs === undefined) {
+            ttftMs = Date.now() - startMs;
+            callbacks?.onPhaseChange?.({
+              phase: 'responding',
+              label: 'Streaming response',
+            });
+          }
+          replyText += part.text;
+          callbacks?.onTextDelta?.(part.text);
+        } else if (part.type === 'error') {
+          throw part.error instanceof Error
+            ? part.error
+            : new Error(`LLM stream error: ${String(part.error)}`);
+        }
       }
-      replyText += part.text;
-      callbacks?.onTextDelta?.(part.text);
-    } else if (part.type === 'error') {
-      throw part.error instanceof Error
-        ? part.error
-        : new Error(`LLM stream error: ${String(part.error)}`);
+
+      const finalUsage = await streamResult.totalUsage;
+      promptTokens = finalUsage?.inputTokens ?? 0;
+      completionTokens = finalUsage?.outputTokens ?? 0;
+      totalTokens = finalUsage?.totalTokens ?? promptTokens + completionTokens;
+      succeeded = true;
+      break;
+    } catch (err) {
+      if (abortSignal?.aborted) {
+        throw err;
+      }
+      const classified = classifyLlmError(err, candidate.config);
+      lastClassified = classified;
+
+      const canTryFallback =
+        i + 1 < attemptCandidates.length &&
+        !replyText &&
+        (classified.code === 'LLM_QUOTA_EXCEEDED' ||
+          classified.code === 'LLM_RATE_LIMITED' ||
+          classified.code === 'LLM_UNAVAILABLE');
+      if (canTryFallback) {
+        continue;
+      }
+
+      throw new LlmQuotaError(classified, { cause: err });
     }
   }
 
-  const finalUsage = await streamResult.totalUsage;
-  const promptTokens = finalUsage?.inputTokens ?? 0;
-  const completionTokens = finalUsage?.outputTokens ?? 0;
-  const totalTokens = finalUsage?.totalTokens ?? promptTokens + completionTokens;
-  const estimatedCostUsd = estimateCostUsd(promptTokens, completionTokens, config);
+  if (!succeeded) {
+    throw new LlmQuotaError(
+      lastClassified ?? {
+        code: 'LLM_ERROR',
+        statusCode: 500,
+        isDailyQuota: false,
+        retryable: false,
+        retryAfterSeconds: null,
+        userMessage: 'Genie could not reach the AI provider right now. Your conversation and cart have been preserved.',
+      },
+    );
+  }
+
+  const estimatedCostUsd = estimateCostUsd(
+    promptTokens,
+    completionTokens,
+    activeConfig,
+  );
 
   const finalCart = await viewCart(auth);
   const finalPreview = await getLatestPendingConfirmation(auth);
@@ -675,8 +753,8 @@ export async function runGenieTurn(params: {
           completionTokens,
           totalTokens,
           estimatedCostUsd,
-          model: config.modelName,
-          provider: config.provider,
+          model: activeConfig.modelName,
+          provider: activeConfig.provider,
         },
       } as unknown as Prisma.InputJsonValue,
     },
@@ -695,8 +773,8 @@ export async function runGenieTurn(params: {
       completionTokens,
       totalTokens,
       estimatedCostUsd,
-      model: config.modelName,
-      provider: config.provider,
+      model: activeConfig.modelName,
+      provider: activeConfig.provider,
     },
     latencyMs: Date.now() - startMs,
     ttftMs,

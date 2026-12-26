@@ -44,6 +44,23 @@ const NUMBER_WORD_MAP: Record<string, number> = {
   das: 10,
 };
 
+const DISLIKED_INGREDIENT_KEYWORDS: Array<[RegExp, string]> = [
+  [/\b(chicken|murgh|murg)\b/i, 'chicken'],
+  [/\b(mutton|lamb|gosht)\b/i, 'mutton'],
+  [/\b(fish|machhli|machli)\b/i, 'fish'],
+  [/\b(prawn|prawns|shrimp|jhinga)\b/i, 'prawn'],
+  [/\b(paneer|cottage\s+cheese)\b/i, 'paneer'],
+  [/\b(mushroom|mushrooms)\b/i, 'mushroom'],
+  [/\b(onion|pyaa?z)\b/i, 'onion'],
+  [/\b(garlic|lehsun|lahsun)\b/i, 'garlic'],
+];
+
+export function getVoiceRecognitionLocale(
+  language: PreferredLanguage | DetectedLanguage,
+): 'en-IN' | 'hi-IN' {
+  return language === 'hindi' || language === 'hinglish' ? 'hi-IN' : 'en-IN';
+}
+
 export interface NormalizedFoodConstraints {
   detectedLanguage: DetectedLanguage;
   quantity: number | null;
@@ -54,6 +71,7 @@ export interface NormalizedFoodConstraints {
   minSpiceLevel: number | null;
   maxSpiceLevel: number | null;
   excludedAllergens: string[];
+  excludedIngredients: string[];
   intentSignals: {
     wantsUsualOrder: boolean;
     avoidPreviousRestaurant: boolean;
@@ -160,16 +178,25 @@ export function extractNormalizedFoodConstraints(
     jainFriendly = true;
   }
 
+  const eggsExplicitlyAllowed =
+    /\b(eggs?\s+(?:are|is)\s+(?:fine|ok|okay|allowed|good)|egg\s+chalega)\b/i.test(lower);
   let vegOnly: boolean | null = null;
   if (
     jainFriendly ||
     /\b(veg|vegetarian|shakahari|pure\s+veg)\b/i.test(lower) ||
-    /\b(chicken|mutton|meat|fish|non[- ]?veg)\s+(mat|nahi|nahin|na)\b/i.test(lower) ||
-    /\b(no\s+(?:[a-z]+\s+and\s+)?(?:chicken|mutton|meat|non[- ]?veg)|bina\s+(?:[a-z]+\s+aur\s+)?(?:chicken|mutton|meat|non[- ]?veg))\b/i.test(
-      lower,
-    )
+    (!eggsExplicitlyAllowed &&
+      (/\b(chicken|mutton|meat|fish|non[- ]?veg)\s+(mat|nahi|nahin|na)\b/i.test(lower) ||
+        /\b(no\s+(?:[a-z]+\s+and\s+)?(?:chicken|mutton|meat|non[- ]?veg)|bina\s+(?:[a-z]+\s+aur\s+)?(?:chicken|mutton|meat|non[- ]?veg))\b/i.test(
+          lower,
+        )))
   ) {
-    vegOnly = true;
+    // Only mark vegOnly when the user isn't merely saying "I don't like chicken, eggs are fine"
+    const onlyDislikeChicken =
+      /\b(don'?t\s+like|dislike|hate|skip)\s+chicken\b/i.test(lower) &&
+      !/\b(veg|vegetarian|shakahari|pure\s+veg)\b/i.test(lower);
+    if (!onlyDislikeChicken) {
+      vegOnly = true;
+    }
   }
 
   // Spice normalization
@@ -204,6 +231,19 @@ export function extractNormalizedFoodConstraints(
   }
   const excludedAllergens = normalizeAllergenList(rawExcluded);
 
+  // Disliked ingredient exclusions (distinct from user profile allergens!)
+  const excludedIngredients: string[] = [];
+  for (const [regex, canonical] of DISLIKED_INGREDIENT_KEYWORDS) {
+    if (!regex.test(lower)) continue;
+    const dislikePattern = new RegExp(
+      `(?:no|without|avoid|bina|don'?t\\s+like|dislike|hate|skip|not)\\s+(?:[a-z]+\\s+and\\s+)?${regex.source}|${regex.source}\\s*(?:free|mat|nahi|nahin|na)`,
+      'i',
+    );
+    if (dislikePattern.test(lower) && !excludedIngredients.includes(canonical)) {
+      excludedIngredients.push(canonical);
+    }
+  }
+
   const wantsUsualOrder =
     /\b(usual|same\s+as\s+last|hamesha|roz\s+wala|last\s+order|pichhla|pichla)\b/i.test(
       lower,
@@ -235,6 +275,7 @@ export function extractNormalizedFoodConstraints(
     minSpiceLevel,
     maxSpiceLevel,
     excludedAllergens,
+    excludedIngredients,
     intentSignals: {
       wantsUsualOrder,
       avoidPreviousRestaurant,
