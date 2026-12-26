@@ -3,13 +3,20 @@ import {
   addToCart,
   cancelOrder,
   clearCart,
+  createGroupOrder,
+  getContextualRecommendations,
+  getGroupOrderViewForActor,
   getRestaurantMenu,
+  getUserPreferenceSummary,
   placeOrder,
   previewOrder,
+  recallRevalidatedUsualOrders,
+  resolveGroupActor,
   searchRestaurants,
   toSafeErrorPayload,
   trackOrder,
   updateCartItem,
+  upsertExplicitPreference,
   viewCart,
   type AuthContext,
 } from '@twiggy/commerce';
@@ -17,11 +24,14 @@ import { wrapUntrustedCatalogText } from '@twiggy/security';
 import {
   AddToCartInputSchema,
   CancelOrderInputSchema,
+  CreateGroupOrderInputSchema,
   GetMenuInputSchema,
+  MealSlotSchema,
   PreviewOrderInputSchema,
   SearchRestaurantsInputSchema,
   TrackOrderInputSchema,
   UpdateCartItemInputSchema,
+  UpsertExplicitPreferenceSchema,
   ViewCartInputSchema,
 } from '@twiggy/shared';
 import { tool, type ToolSet } from 'ai';
@@ -31,19 +41,95 @@ export interface ToolExecutionTrace {
   toolCallId: string;
   toolName: string;
   args: Record<string, unknown>;
-  status: 'success' | 'error' | 'blocked';
+  status: 'running' | 'success' | 'error' | 'blocked';
+  phase?: string;
+  startedAt?: string;
   durationMs: number;
   summary: string;
   result?: unknown;
   error?: string;
 }
 
+const TOOL_PHASE_LABELS: Record<string, string> = {
+  search_restaurants: 'Searching catalog & checking dietary policies',
+  get_menu: 'Inspecting restaurant menu & allergens',
+  add_to_cart: 'Validating & adding item to cart',
+  update_cart_item: 'Updating cart quantities',
+  clear_cart: 'Clearing cart',
+  view_cart: 'Checking active cart',
+  preview_order: 'Validating policies & preparing order preview',
+  place_order: 'Confirming & placing order',
+  track_order: 'Checking live order status',
+  cancel_order: 'Cancelling order',
+  get_user_preferences: 'Recalling personal food preferences',
+  update_user_preferences: 'Saving personal preference',
+  create_group_order: 'Creating shareable group order',
+  get_group_order: 'Checking group cart & participant restrictions',
+};
+
+const SENSITIVE_KEYS = new Set([
+  'confirmationId',
+  'password',
+  'passwordHash',
+  'token',
+  'tokenHash',
+  'invitationToken',
+  'invitationTokenHash',
+  'guestSessionToken',
+  'guestSessionTokenHash',
+  'deliveryAddress',
+  'address',
+  'authorization',
+]);
+
+function redactStringSecrets(text: string): string {
+  return text
+    .replace(/conf_[A-Za-z0-9_-]{8,}/g, '[REDACTED_CONFIRMATION]')
+    .replace(/twg_[A-Za-z0-9_-]{8,}/g, '[REDACTED_TOKEN]')
+    .replace(/Bearer\s+[A-Za-z0-9_.-]+/gi, 'Bearer [REDACTED]');
+}
+
+function redactValueDeep(val: unknown, depth = 0): unknown {
+  if (depth > 5 || val === null || val === undefined) return val;
+  if (typeof val === 'string') return redactStringSecrets(val);
+  if (typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => redactValueDeep(item, depth + 1));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    if (SENSITIVE_KEYS.has(k)) {
+      out[k] = '[REDACTED]';
+    } else {
+      out[k] = redactValueDeep(v, depth + 1);
+    }
+  }
+  return out;
+}
+
+export function sanitizeToolTraceForClient(
+  trace: ToolExecutionTrace,
+): ToolExecutionTrace {
+  return {
+    toolCallId: trace.toolCallId,
+    toolName: trace.toolName,
+    args: (redactValueDeep(trace.args) ?? {}) as Record<string, unknown>,
+    status: trace.status,
+    ...(trace.phase ? { phase: trace.phase } : {}),
+    ...(trace.startedAt ? { startedAt: trace.startedAt } : {}),
+    durationMs: trace.durationMs,
+    summary: redactStringSecrets(trace.summary),
+    ...(trace.error ? { error: redactStringSecrets(trace.error) } : {}),
+  };
+}
+
 export function createGenieTools(params: {
   auth: AuthContext;
   canPlaceOrderThisTurn: boolean;
+  onToolStart?: (trace: ToolExecutionTrace) => void;
   onToolTrace?: (trace: ToolExecutionTrace) => void;
 }): ToolSet {
-  const { auth, canPlaceOrderThisTurn, onToolTrace } = params;
+  const { auth, canPlaceOrderThisTurn, onToolStart, onToolTrace } = params;
 
   async function executeLogged<TArgs extends Record<string, unknown>, TResult>(
     toolName: string,
@@ -53,6 +139,22 @@ export function createGenieTools(params: {
     summarize: (res: TResult) => string,
   ): Promise<TResult | { ok: false; errorCode: string; message: string }> {
     const start = Date.now();
+    const startedAt = new Date(start).toISOString();
+    const phase = TOOL_PHASE_LABELS[toolName] ?? 'Running commerce tool';
+
+    onToolStart?.(
+      sanitizeToolTraceForClient({
+        toolCallId,
+        toolName,
+        args,
+        status: 'running',
+        phase,
+        startedAt,
+        durationMs: 0,
+        summary: phase,
+      }),
+    );
+
     try {
       const result = await fn();
       const trace: ToolExecutionTrace = {
@@ -60,6 +162,8 @@ export function createGenieTools(params: {
         toolName,
         args,
         status: 'success',
+        phase,
+        startedAt,
         durationMs: Date.now() - start,
         summary: summarize(result),
         result,
@@ -80,6 +184,8 @@ export function createGenieTools(params: {
         toolName,
         args,
         status: isBlocked ? 'blocked' : 'error',
+        phase,
+        startedAt,
         durationMs: Date.now() - start,
         summary: `${safe.code}: ${safe.message}`,
         error: safe.message,
@@ -216,7 +322,7 @@ export function createGenieTools(params: {
           args,
           () => previewOrder(auth, args),
           (preview) =>
-            `Preview ready (${preview.confirmationId}): ₹${preview.subtotal}, ETA ${preview.estimatedEtaMinutes}m`,
+            `Preview ready: ₹${preview.subtotal}, ETA ${preview.estimatedEtaMinutes}m`,
         ),
     }),
 
@@ -274,6 +380,94 @@ export function createGenieTools(params: {
           args,
           () => cancelOrder(auth, args),
           (res) => res.message,
+        ),
+    }),
+
+    get_user_preferences: tool({
+      description:
+        'Retrieve this user personal food preference memory (past favourites, spice level, time patterns, avoided restaurants) and revalidate usual items against live open hours, current prices, diet, allergens, and ETA.',
+      inputSchema: z.object({
+        restaurantQuery: z.string().trim().min(1).optional(),
+        mealSlot: MealSlotSchema.optional(),
+        avoidLastRestaurant: z.boolean().optional(),
+      }),
+      execute: async (args, { toolCallId }) =>
+        executeLogged(
+          'get_user_preferences',
+          toolCallId,
+          args,
+          () => recallRevalidatedUsualOrders(auth, args),
+          (res) => res.honestMessage,
+        ),
+    }),
+
+    update_user_preferences: tool({
+      description:
+        'Save an explicit user preference or avoidance rule (for example AVOID_RESTAURANT, AVOID_DISH, CUISINE, SPICE_LEVEL, EXPLICIT_NOTE) scoped strictly to this authenticated user.',
+      inputSchema: UpsertExplicitPreferenceSchema,
+      execute: async (args, { toolCallId }) =>
+        executeLogged(
+          'update_user_preferences',
+          toolCallId,
+          args,
+          () => upsertExplicitPreference(auth, args),
+          (saved) => `Saved preference ${saved.kind}: ${saved.label}`,
+        ),
+    }),
+
+    get_contextual_recommendations: tool({
+      description:
+        'Get time-of-day (Asia/Kolkata) and live weather-aware dish recommendations strictly filtered by open restaurants, diet, allergens, and budget. ONLY call when user explicitly asks for time-based (morning breakfast, evening snacks, late night) or weather-based suggestions — do not use for vague requests like "something nice".',
+      inputSchema: z.object({
+        maxBudget: z.number().int().positive().optional(),
+        limit: z.number().int().min(1).max(10).optional().default(5),
+      }),
+      execute: async (args, { toolCallId }) =>
+        executeLogged(
+          'get_contextual_recommendations',
+          toolCallId,
+          args,
+          () => getContextualRecommendations(auth, args),
+          (res) =>
+            `Contextual recommendations (${res.mealSlot} IST${res.weather?.available ? `, ${res.weather.conditionLabel}` : ''}): ${res.recommendations.length} option(s)`,
+        ),
+    }),
+
+    create_group_order: tool({
+      description:
+        'Create a new group order with a shareable invitation link so friends can add their own dishes while respecting per-participant and shared dietary/allergen rules.',
+      inputSchema: CreateGroupOrderInputSchema,
+      execute: async (args, { toolCallId }) =>
+        executeLogged(
+          'create_group_order',
+          toolCallId,
+          args,
+          () => createGroupOrder(auth, args),
+          (res) =>
+            `Created group order "${res.group.title}" (${res.group.id}) with shareable link ${res.invitationUrlPath}`,
+        ),
+    }),
+
+    get_group_order: tool({
+      description:
+        'Inspect a group order live cart, participants, dietary conflict warnings, and aggregate subtotal.',
+      inputSchema: z.object({
+        groupOrderId: z.string().trim().min(4),
+      }),
+      execute: async (args, { toolCallId }) =>
+        executeLogged(
+          'get_group_order',
+          toolCallId,
+          args,
+          async () => {
+            const actor = await resolveGroupActor({
+              groupOrderId: args.groupOrderId,
+              auth,
+            });
+            return getGroupOrderViewForActor(actor);
+          },
+          (grp) =>
+            `Group "${grp.title}" (${grp.status}): ${grp.participants.length} participant(s), ${grp.items.length} item(s), subtotal ₹${grp.subtotal}`,
         ),
     }),
   };

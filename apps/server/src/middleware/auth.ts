@@ -12,3 +12,18 @@ export async function requireAuth(request: FastifyRequest): Promise<AuthContext>
   request.authContext = auth;
   return auth;
 }
+
+export async function optionalAuth(
+  request: FastifyRequest,
+): Promise<AuthContext | null> {
+  if (!request.headers.authorization) {
+    return null;
+  }
+  try {
+    const auth = await authenticateBearerToken(request.headers.authorization);
+    request.authContext = auth;
+    return auth;
+  } catch {
+    return null;
+  }
+}

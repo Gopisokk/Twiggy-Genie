@@ -1,4 +1,8 @@
-import { runGenieTurn, type GenieUiAction } from '@twiggy/agent';
+import {
+  runGenieTurn,
+  sanitizeToolTraceForClient,
+  type GenieUiAction,
+} from '@twiggy/agent';
 import { AppError, getLatestPendingConfirmation, viewCart } from '@twiggy/commerce';
 import { prisma } from '@twiggy/database';
 import type { FastifyInstance } from 'fastify';
@@ -11,6 +15,7 @@ const ChatRequestSchema = z.object({
   action: z
     .enum(['CONFIRM_ORDER', 'APPROVE_HIGH_VALUE', 'CANCEL_PREVIEW'])
     .optional(),
+  idempotencyKey: z.string().trim().min(6).max(120).optional(),
   stream: z.boolean().optional().default(true),
 });
 
@@ -78,9 +83,20 @@ export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
         message: body.message,
         conversationId: body.conversationId,
         action: body.action as GenieUiAction | undefined,
+        idempotencyKey: body.idempotencyKey,
       });
-      return reply.status(200).send(result);
+      return reply.status(200).send({
+        ...result,
+        toolTraces: result.toolTraces.map(sanitizeToolTraceForClient),
+      });
     }
+
+    const streamAbort = new AbortController();
+    request.raw.on('close', () => {
+      if (!reply.raw.writableEnded) {
+        streamAbort.abort();
+      }
+    });
 
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -90,9 +106,13 @@ export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
     });
     reply.hijack();
 
+    let sseSeq = 0;
     const writeEvent = (event: string, data: unknown) => {
       if (!reply.raw.writableEnded) {
-        reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        sseSeq += 1;
+        reply.raw.write(
+          `id: ${sseSeq}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`,
+        );
       }
     };
 
@@ -102,20 +122,33 @@ export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
         message: body.message,
         conversationId: body.conversationId,
         action: body.action as GenieUiAction | undefined,
+        idempotencyKey: body.idempotencyKey,
+        abortSignal: streamAbort.signal,
         callbacks: {
+          onPhaseChange: (phase) => writeEvent('phase', phase),
           onStateChange: (state) => writeEvent('state', { state }),
           onTextDelta: (delta) => writeEvent('text_delta', { delta }),
-          onToolTrace: (trace) => writeEvent('tool_trace', { trace }),
+          onToolStart: (trace) =>
+            writeEvent('tool_start', { trace: sanitizeToolTraceForClient(trace) }),
+          onToolTrace: (trace) =>
+            writeEvent('tool_trace', { trace: sanitizeToolTraceForClient(trace) }),
           onCartUpdate: (cart) => writeEvent('cart', { cart }),
           onPreviewReady: (preview) => writeEvent('preview', { preview }),
           onOrderPlaced: (order) => writeEvent('order', { order }),
         },
       });
-      writeEvent('done', result);
+      writeEvent('done', {
+        ...result,
+        toolTraces: result.toolTraces.map(sanitizeToolTraceForClient),
+      });
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Genie encountered an error.';
-      writeEvent('error', { message });
+      if (streamAbort.signal.aborted) {
+        writeEvent('cancelled', { message: 'Stream cancelled by client.' });
+      } else {
+        const message =
+          err instanceof Error ? err.message : 'Genie encountered an error.';
+        writeEvent('error', { message });
+      }
     } finally {
       if (!reply.raw.writableEnded) {
         reply.raw.end();

@@ -2,6 +2,7 @@ import {
   AppError,
   approveHighValueConfirmation,
   getLatestPendingConfirmation,
+  getUserPreferenceSummary,
   placeOrder,
   viewCart,
   type AuthContext,
@@ -10,7 +11,10 @@ import { prisma, type Prisma } from '@twiggy/database';
 import { recordAuditEvent } from '@twiggy/security';
 import {
   assertAgentTransition,
+  evaluateVoiceTranscriptApproval,
+  extractNormalizedFoodConstraints,
   isAgentState,
+  resolveTargetReplyLanguage,
   type AgentState,
   type CartOutput,
   type OrderOutput,
@@ -19,15 +23,26 @@ import {
 import { stepCountIs, streamText, type ModelMessage } from 'ai';
 import { buildGenieSystemPrompt, type UserOrderMemoryItem } from './prompt.js';
 import { createLanguageModel, estimateCostUsd } from './provider.js';
-import { createGenieTools, type ToolExecutionTrace } from './tools.js';
+import {
+  createGenieTools,
+  sanitizeToolTraceForClient,
+  type ToolExecutionTrace,
+} from './tools.js';
 
 export type GenieUiAction =
   | 'CONFIRM_ORDER'
   | 'APPROVE_HIGH_VALUE'
   | 'CANCEL_PREVIEW';
 
+export interface GeniePhaseEvent {
+  phase: string;
+  label: string;
+}
+
 export interface GenieStreamCallbacks {
+  onPhaseChange?: (phase: GeniePhaseEvent) => void;
   onTextDelta?: (delta: string) => void;
+  onToolStart?: (trace: ToolExecutionTrace) => void;
   onToolTrace?: (trace: ToolExecutionTrace) => void;
   onStateChange?: (state: AgentState) => void;
   onCartUpdate?: (cart: CartOutput) => void;
@@ -52,30 +67,15 @@ export interface GenieTurnResult {
     provider: string;
   };
   latencyMs: number;
+  ttftMs?: number;
 }
 
-const APPROVAL_REGEX =
-  /^(yes|yeah|yep|yup|confirm|confirmed|approve|approved|ok|okay|sure|proceed|place\s*(the\s*)?order|go\s*ahead|do\s*it|haan|ha|theek\s*hai|kar\s*do|order\s*kar\s*do|i\s+approve|i\s+confirm)\b/i;
-
-const NEGATION_OR_EDIT_REGEX =
-  /\b(no|nope|nah|cancel|stop|never\s*mind|reject|don't|do\s*not|not\s+yet|wait|change|swap|remove|instead|different|make\s+it|mat\s*karo|ruko)\b/i;
-
 export function isExplicitApprovalText(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed) {
-    return false;
-  }
-  if (NEGATION_OR_EDIT_REGEX.test(trimmed)) {
-    return false;
-  }
-  return APPROVAL_REGEX.test(trimmed);
+  return evaluateVoiceTranscriptApproval(text).isExplicitApproval;
 }
 
 export function isExplicitRejectionText(text: string): boolean {
-  const trimmed = text.trim();
-  return /^(no|nope|nah|cancel|stop|never\s*mind|reject|don't|do\s*not|mat\s*karo|ruko)\b/i.test(
-    trimmed,
-  );
+  return evaluateVoiceTranscriptApproval(text).isCancellation;
 }
 
 function safeTransition(from: AgentState, to: AgentState): AgentState {
@@ -191,11 +191,14 @@ export async function runGenieTurn(params: {
   message: string;
   conversationId?: string;
   action?: GenieUiAction;
+  idempotencyKey?: string;
+  abortSignal?: AbortSignal;
   callbacks?: GenieStreamCallbacks;
   now?: Date;
 }): Promise<GenieTurnResult> {
   const startMs = Date.now();
-  const { auth, message, conversationId, action, callbacks } = params;
+  const { auth, message, conversationId, action, idempotencyKey, abortSignal, callbacks } =
+    params;
   const now = params.now ?? new Date();
   const trimmedMessage = message.trim();
 
@@ -212,10 +215,66 @@ export async function runGenieTurn(params: {
         : 'Cancel the pending order preview.');
 
   const conversation = await getOrCreateConversation(auth.userId, conversationId);
+
+  // Deduplicate streaming retries with the same idempotencyKey so tools never execute twice
+  if (idempotencyKey) {
+    const existingReply = conversation.messages.find(
+      (m) =>
+        m.role === 'assistant' &&
+        (m.metadata as { idempotencyKey?: string } | null)?.idempotencyKey ===
+          idempotencyKey,
+    );
+    if (existingReply) {
+      const meta = (existingReply.metadata ?? {}) as {
+        toolTraces?: ToolExecutionTrace[];
+        state?: AgentState;
+        usage?: GenieTurnResult['usage'];
+      };
+      const [cartSnapshot, previewSnapshot] = await Promise.all([
+        viewCart(auth),
+        getLatestPendingConfirmation(auth, now),
+      ]);
+      const stateVal = isAgentState(meta.state ?? conversation.state)
+        ? ((meta.state ?? conversation.state) as AgentState)
+        : 'IDLE';
+      callbacks?.onStateChange?.(stateVal);
+      for (const tr of meta.toolTraces ?? []) {
+        callbacks?.onToolTrace?.(sanitizeToolTraceForClient(tr));
+      }
+      callbacks?.onCartUpdate?.(cartSnapshot);
+      callbacks?.onPreviewReady?.(previewSnapshot);
+      callbacks?.onTextDelta?.(existingReply.content);
+
+      return {
+        conversationId: conversation.id,
+        state: stateVal,
+        reply: existingReply.content,
+        toolTraces: (meta.toolTraces ?? []).map(sanitizeToolTraceForClient),
+        cart: cartSnapshot,
+        pendingPreview: previewSnapshot,
+        placedOrder: null,
+        usage: {
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          estimatedCostUsd: 0,
+          model: 'idempotent-replay',
+          provider: 'internal',
+        },
+        latencyMs: Date.now() - startMs,
+        ttftMs: 0,
+      };
+    }
+  }
+
   const initialState: AgentState = isAgentState(conversation.state)
     ? conversation.state
     : 'IDLE';
 
+  callbacks?.onPhaseChange?.({
+    phase: 'thinking',
+    label: 'Understanding dietary requirements & context',
+  });
   let currentState = safeTransition(initialState, 'UNDERSTANDING_REQUEST');
   callbacks?.onStateChange?.(currentState);
 
@@ -280,7 +339,11 @@ export async function runGenieTurn(params: {
           conversationId: conversation.id,
           role: 'assistant',
           content: reply,
-          metadata: { toolTraces, state: currentState } as unknown as Prisma.InputJsonValue,
+          metadata: {
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+            toolTraces: toolTraces.map(sanitizeToolTraceForClient),
+            state: currentState,
+          } as unknown as Prisma.InputJsonValue,
         },
       });
 
@@ -334,7 +397,10 @@ export async function runGenieTurn(params: {
         conversationId: conversation.id,
         role: 'assistant',
         content: reply,
-        metadata: { state: currentState },
+        metadata: {
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          state: currentState,
+        } as unknown as Prisma.InputJsonValue,
       },
     });
 
@@ -425,7 +491,8 @@ export async function runGenieTurn(params: {
           role: 'assistant',
           content: reply,
           metadata: {
-            toolTraces,
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+            toolTraces: toolTraces.map(sanitizeToolTraceForClient),
             state: currentState,
             orderId: order.orderId,
           } as unknown as Prisma.InputJsonValue,
@@ -454,35 +521,74 @@ export async function runGenieTurn(params: {
   }
 
   // LLM Tool-Calling Orchestration
-  const recentOrders = await loadUserPreferenceMemory(auth.userId);
+  const [recentOrders, memorySummary] = await Promise.all([
+    loadUserPreferenceMemory(auth.userId),
+    getUserPreferenceSummary(auth),
+  ]);
+  const normalizedConstraints = extractNormalizedFoodConstraints(effectiveUserText);
+  const targetLanguage = resolveTargetReplyLanguage({
+    preferredLanguage: auth.profile.preferredLanguage,
+    latestMessageText: effectiveUserText,
+  });
   const systemPrompt = buildGenieSystemPrompt({
     auth,
     state: currentState,
     cart: initialCart,
     pendingConfirmation,
     recentOrders,
+    memorySummary,
+    targetLanguage,
+    normalizedConstraints,
     canPlaceOrderThisTurn: false,
   });
 
   const allTools = createGenieTools({
     auth,
     canPlaceOrderThisTurn: false,
+    onToolStart: (trace) => {
+      callbacks?.onPhaseChange?.({
+        phase: trace.toolName,
+        label: trace.phase ?? `Running ${trace.toolName}`,
+      });
+      callbacks?.onToolStart?.(trace);
+    },
     onToolTrace: (trace) => {
       toolTraces.push(trace);
-      callbacks?.onToolTrace?.(trace);
+      callbacks?.onToolTrace?.(sanitizeToolTraceForClient(trace));
+      const toolStateMap: Record<string, AgentState> = {
+        search_restaurants: 'SEARCHING',
+        get_menu: 'SELECTING',
+        add_to_cart: 'CART_EDITING',
+        update_cart_item: 'CART_EDITING',
+        clear_cart: 'CART_EDITING',
+        preview_order: 'PREVIEW_READY',
+        track_order: 'TRACKING',
+        cancel_order: 'TRACKING',
+      };
+      const mapped = toolStateMap[trace.toolName];
+      if (mapped && trace.status === 'success') {
+        currentState = safeTransition(currentState, mapped);
+        callbacks?.onStateChange?.(currentState);
+      }
     },
   });
 
   // Never even expose place_order to the LLM during non-confirmation turns
   const { place_order: _omittedPlaceOrder, ...activeTools } = allTools;
 
-  const historyMessages: ModelMessage[] = conversation.messages.map((m) => ({
-    role: m.role === 'assistant' ? 'assistant' : 'user',
-    content: m.content,
-  }));
+  const historyMessages: ModelMessage[] = conversation.messages
+    .slice(-14)
+    .map((m) => ({
+      role: m.role === 'assistant' ? 'assistant' : 'user',
+      content: m.content,
+    }));
   historyMessages.push({ role: 'user', content: effectiveUserText });
 
   const { model, config } = createLanguageModel();
+  const timeoutSignal = AbortSignal.timeout(45_000);
+  const combinedSignal = abortSignal
+    ? AbortSignal.any([timeoutSignal, abortSignal])
+    : timeoutSignal;
 
   const streamResult = streamText({
     model,
@@ -491,12 +597,20 @@ export async function runGenieTurn(params: {
     tools: activeTools,
     stopWhen: stepCountIs(8),
     temperature: 0.2,
-    abortSignal: AbortSignal.timeout(45_000),
+    abortSignal: combinedSignal,
   });
 
   let replyText = '';
+  let ttftMs: number | undefined;
   for await (const part of streamResult.fullStream) {
     if (part.type === 'text-delta') {
+      if (ttftMs === undefined) {
+        ttftMs = Date.now() - startMs;
+        callbacks?.onPhaseChange?.({
+          phase: 'responding',
+          label: 'Streaming response',
+        });
+      }
       replyText += part.text;
       callbacks?.onTextDelta?.(part.text);
     } else if (part.type === 'error') {
@@ -544,14 +658,18 @@ export async function runGenieTurn(params: {
     },
   });
 
+  const sanitizedStoredTraces = toolTraces.map(sanitizeToolTraceForClient);
+
   await prisma.conversationMessage.create({
     data: {
       conversationId: conversation.id,
       role: 'assistant',
       content: replyText,
       metadata: {
-        toolTraces,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+        toolTraces: sanitizedStoredTraces,
         state: currentState,
+        ttftMs,
         usage: {
           promptTokens,
           completionTokens,
@@ -581,5 +699,6 @@ export async function runGenieTurn(params: {
       provider: config.provider,
     },
     latencyMs: Date.now() - startMs,
+    ttftMs,
   };
 }

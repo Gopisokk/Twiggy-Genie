@@ -9,6 +9,8 @@ import { registerMcpRoutes } from './mcp/transport.js';
 import { registerAgentRoutes } from './routes/agent.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerCommerceRoutes } from './routes/commerce.js';
+import { registerFeatureRoutes } from './routes/features.js';
+import { registerGroupOrderRoutes } from './routes/group-orders.js';
 
 export async function buildServer(): Promise<FastifyInstance> {
   const app = Fastify({
@@ -64,6 +66,8 @@ export async function buildServer(): Promise<FastifyInstance> {
       'Mcp-Session-Id',
       'Last-Event-ID',
       'X-Request-Id',
+      'X-Group-Participant-Token',
+      'Idempotency-Key',
     ],
     exposedHeaders: ['Mcp-Session-Id', 'X-Request-Id'],
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -116,6 +120,8 @@ export async function buildServer(): Promise<FastifyInstance> {
 
   await registerAuthRoutes(app);
   await registerCommerceRoutes(app);
+  await registerFeatureRoutes(app);
+  await registerGroupOrderRoutes(app);
   await registerAgentRoutes(app);
   await registerMcpRoutes(app);
 

@@ -4,6 +4,7 @@ import {
   cancelOrder,
   clearCart,
   getLatestPendingConfirmation,
+  getMissedOrderEvents,
   getRestaurantMenu,
   orderEvents,
   placeOrder,
@@ -20,6 +21,7 @@ import {
   PlaceOrderInputSchema,
   PreviewOrderInputSchema,
   SearchRestaurantsInputSchema,
+  TERMINAL_ORDER_STATUSES,
   UpdateCartItemInputSchema,
   type OrderOutput,
 } from '@twiggy/shared';
@@ -190,9 +192,42 @@ export async function registerCommerceRoutes(app: FastifyInstance): Promise<void
     return trackOrder(auth, {});
   });
 
-  // SSE Live Order Tracking (G3)
+  // SSE Live Order Tracking (G3): authenticated, ownership-verified, sequence-deduped,
+  // with Last-Event-ID / sinceSeq missed-event recovery and graceful terminal completion.
   app.get('/api/orders/stream', async (request, reply) => {
     const auth = await requireAuth(request);
+    const query = z
+      .object({
+        orderId: z.string().trim().min(1).optional(),
+        sinceSeq: z.coerce.number().int().nonnegative().optional(),
+        closeWhenTerminal: z
+          .union([z.literal('true'), z.literal('false'), z.boolean()])
+          .optional()
+          .transform((v) => v === true || v === 'true'),
+      })
+      .parse(request.query ?? {});
+
+    // Verify order ownership BEFORE establishing subscription when orderId is scoped
+    const initial = await trackOrder(
+      auth,
+      query.orderId ? { orderId: query.orderId } : {},
+    );
+
+    const lastEventHeader = request.headers['last-event-id'];
+    const parsedHeaderSeq =
+      typeof lastEventHeader === 'string' && /^\d+$/.test(lastEventHeader.trim())
+        ? Number(lastEventHeader.trim())
+        : null;
+    const sinceSeq = query.sinceSeq ?? parsedHeaderSeq;
+
+    const latestSeqInOrders = (ordersList: OrderOutput[]) =>
+      ordersList.reduce((maxSeq, ord) => {
+        const ordMax = ord.history.reduce(
+          (m, evt) => Math.max(m, evt.seq ?? 0),
+          0,
+        );
+        return Math.max(maxSeq, ordMax);
+      }, 0);
 
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -202,32 +237,114 @@ export async function registerCommerceRoutes(app: FastifyInstance): Promise<void
     });
     reply.hijack();
 
-    const writeEvent = (event: string, data: unknown) => {
-      if (!reply.raw.writableEnded) {
-        reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-      }
+    const lastSeqByOrder = new Map<string, number>();
+    let globalSeq = 0;
+
+    const writeEvent = (event: string, data: unknown, eventId?: number) => {
+      if (reply.raw.writableEnded) return;
+      const id = eventId ?? ++globalSeq;
+      if (id > globalSeq) globalSeq = id;
+      reply.raw.write(
+        `id: ${id}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`,
+      );
     };
 
-    const initial = await trackOrder(auth, {});
-    writeEvent('snapshot', initial);
+    const recordOrderSnapshotSeq = (ord: OrderOutput) => {
+      const seq = ord.history.reduce((m, e) => Math.max(m, e.seq ?? 0), 0);
+      if (seq > (lastSeqByOrder.get(ord.orderId) ?? 0)) {
+        lastSeqByOrder.set(ord.orderId, seq);
+      }
+      return seq;
+    };
+
+    const snapshotSeq = latestSeqInOrders(initial.orders);
+    for (const ord of initial.orders) {
+      recordOrderSnapshotSeq(ord);
+    }
+    writeEvent('snapshot', initial, snapshotSeq || undefined);
+
+    // Missed-event recovery if client provided Last-Event-ID or sinceSeq
+    if (sinceSeq !== null) {
+      const missed = await getMissedOrderEvents(auth, sinceSeq, query.orderId);
+      for (const item of missed) {
+        const prev = lastSeqByOrder.get(item.order.orderId) ?? 0;
+        if (item.seq > prev) {
+          lastSeqByOrder.set(item.order.orderId, item.seq);
+          writeEvent('order_update', { order: item.order, seq: item.seq }, item.seq);
+        }
+      }
+    }
+
+    const shouldCloseForOrders = (ordersList: OrderOutput[]) => {
+      if (query.orderId) {
+        const target = ordersList.find((o) => o.orderId === query.orderId);
+        return Boolean(target && TERMINAL_ORDER_STATUSES.has(target.status));
+      }
+      if (query.closeWhenTerminal && ordersList.length > 0) {
+        return ordersList.every((o) => TERMINAL_ORDER_STATUSES.has(o.status));
+      }
+      return false;
+    };
+
+    if (shouldCloseForOrders(initial.orders)) {
+      writeEvent('complete', {
+        reason: 'All tracked orders are in terminal state.',
+        orderId: query.orderId ?? null,
+      });
+      reply.raw.end();
+      return;
+    }
+
+    let closed = false;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (heartbeat) clearInterval(heartbeat);
+      orderEvents.off(channel, onUpdate);
+    };
 
     const onUpdate = (order: OrderOutput) => {
-      writeEvent('order_update', { order });
+      if (closed || reply.raw.writableEnded) return;
+      if (query.orderId && order.orderId !== query.orderId) return;
+
+      const evtSeq = order.history.reduce((m, e) => Math.max(m, e.seq ?? 0), 0);
+      const prevSeq = lastSeqByOrder.get(order.orderId) ?? 0;
+      if (evtSeq > 0 && evtSeq <= prevSeq) {
+        return;
+      }
+      if (evtSeq > 0) {
+        lastSeqByOrder.set(order.orderId, evtSeq);
+      }
+
+      writeEvent(
+        'order_update',
+        { order, seq: evtSeq || undefined },
+        evtSeq || undefined,
+      );
+
+      if (query.orderId && TERMINAL_ORDER_STATUSES.has(order.status)) {
+        writeEvent('complete', {
+          reason: `Order ${order.orderId} reached terminal status ${order.status}.`,
+          orderId: order.orderId,
+          status: order.status,
+        });
+        cleanup();
+        reply.raw.end();
+      }
     };
 
     const channel = `user:${auth.userId}`;
     orderEvents.on(channel, onUpdate);
 
-    const heartbeat = setInterval(() => {
+    heartbeat = setInterval(() => {
       if (!reply.raw.writableEnded) {
         reply.raw.write(': keepalive\n\n');
       }
     }, 15000);
 
-    request.raw.on('close', () => {
-      clearInterval(heartbeat);
-      orderEvents.off(channel, onUpdate);
-    });
+    request.raw.on('close', cleanup);
   });
 
   app.get('/api/orders/:id', async (request) => {
