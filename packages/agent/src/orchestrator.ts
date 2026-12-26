@@ -1,0 +1,553 @@
+import {
+  AppError,
+  approveHighValueConfirmation,
+  getLatestPendingConfirmation,
+  placeOrder,
+  viewCart,
+  type AuthContext,
+} from '@twiggy/commerce';
+import { prisma, type Prisma } from '@twiggy/database';
+import { recordAuditEvent } from '@twiggy/security';
+import {
+  assertAgentTransition,
+  isAgentState,
+  type AgentState,
+  type CartOutput,
+  type OrderOutput,
+  type PreviewOrderOutput,
+} from '@twiggy/shared';
+import { streamText, type CoreMessage } from 'ai';
+import { buildGenieSystemPrompt, type UserOrderMemoryItem } from './prompt.js';
+import { createLanguageModel, estimateCostUsd } from './provider.js';
+import { createGenieTools, type ToolExecutionTrace } from './tools.js';
+
+export type GenieUiAction =
+  | 'CONFIRM_ORDER'
+  | 'APPROVE_HIGH_VALUE'
+  | 'CANCEL_PREVIEW';
+
+export interface GenieStreamCallbacks {
+  onTextDelta?: (delta: string) => void;
+  onToolTrace?: (trace: ToolExecutionTrace) => void;
+  onStateChange?: (state: AgentState) => void;
+  onCartUpdate?: (cart: CartOutput) => void;
+  onPreviewReady?: (preview: PreviewOrderOutput | null) => void;
+  onOrderPlaced?: (order: OrderOutput) => void;
+}
+
+export interface GenieTurnResult {
+  conversationId: string;
+  state: AgentState;
+  reply: string;
+  toolTraces: ToolExecutionTrace[];
+  cart: CartOutput;
+  pendingPreview: PreviewOrderOutput | null;
+  placedOrder: OrderOutput | null;
+  usage: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number | null;
+    model: string;
+    provider: string;
+  };
+  latencyMs: number;
+}
+
+const APPROVAL_REGEX =
+  /^(yes|yeah|yep|yup|confirm|confirmed|approve|approved|ok|okay|sure|proceed|place\s*(the\s*)?order|go\s*ahead|do\s*it|haan|ha|theek\s*hai|kar\s*do|order\s*kar\s*do|i\s+approve|i\s+confirm)\b/i;
+
+const NEGATION_OR_EDIT_REGEX =
+  /\b(no|nope|nah|cancel|stop|never\s*mind|reject|don't|do\s*not|not\s+yet|wait|change|swap|remove|instead|different|make\s+it|mat\s*karo|ruko)\b/i;
+
+export function isExplicitApprovalText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return false;
+  }
+  if (NEGATION_OR_EDIT_REGEX.test(trimmed)) {
+    return false;
+  }
+  return APPROVAL_REGEX.test(trimmed);
+}
+
+export function isExplicitRejectionText(text: string): boolean {
+  const trimmed = text.trim();
+  return /^(no|nope|nah|cancel|stop|never\s*mind|reject|don't|do\s*not|mat\s*karo|ruko)\b/i.test(
+    trimmed,
+  );
+}
+
+function safeTransition(from: AgentState, to: AgentState): AgentState {
+  if (from === to) {
+    return to;
+  }
+  try {
+    return assertAgentTransition(from, to);
+  } catch {
+    // Route safely via UNDERSTANDING_REQUEST if jumping across conversational phases
+    const mid = assertAgentTransition(from, 'UNDERSTANDING_REQUEST');
+    return assertAgentTransition(mid, to);
+  }
+}
+
+async function loadUserPreferenceMemory(
+  userId: string,
+): Promise<UserOrderMemoryItem[]> {
+  const recent = await prisma.order.findMany({
+    where: { userId, status: { not: 'CANCELLED' } },
+    orderBy: { createdAt: 'desc' },
+    take: 3,
+    include: {
+      restaurant: true,
+      items: true,
+    },
+  });
+
+  return recent.map((order) => ({
+    restaurantId: order.restaurant.originalId,
+    restaurantName: order.restaurant.name,
+    dishes: order.items.map((i) => `${i.quantity}x ${i.dishName}`),
+    subtotal: order.subtotal,
+    createdAt: order.createdAt.toISOString(),
+  }));
+}
+
+async function getOrCreateConversation(
+  userId: string,
+  conversationId?: string,
+) {
+  if (conversationId) {
+    const existing = await prisma.conversation.findFirst({
+      where: { id: conversationId, userId },
+      include: {
+        messages: {
+          orderBy: { createdAt: 'asc' },
+          take: 30,
+        },
+      },
+    });
+    if (!existing) {
+      throw new AppError(
+        'CONVERSATION_NOT_FOUND',
+        404,
+        'Conversation not found for this user.',
+      );
+    }
+    return existing;
+  }
+
+  return prisma.conversation.create({
+    data: {
+      userId,
+      title: 'Genie Food Order',
+      state: 'IDLE',
+      context: {},
+    },
+    include: {
+      messages: true,
+    },
+  });
+}
+
+export async function runGenieTurn(params: {
+  auth: AuthContext;
+  message: string;
+  conversationId?: string;
+  action?: GenieUiAction;
+  callbacks?: GenieStreamCallbacks;
+}): Promise<GenieTurnResult> {
+  const startMs = Date.now();
+  const { auth, message, conversationId, action, callbacks } = params;
+  const trimmedMessage = message.trim();
+
+  if (!trimmedMessage && !action) {
+    throw new AppError('EMPTY_MESSAGE', 400, 'Message cannot be empty.');
+  }
+
+  const effectiveUserText =
+    trimmedMessage ||
+    (action === 'APPROVE_HIGH_VALUE'
+      ? 'I explicitly approve this high-value order above ₹2,000.'
+      : action === 'CONFIRM_ORDER'
+        ? 'Yes, I confirm and want to place this order.'
+        : 'Cancel the pending order preview.');
+
+  const conversation = await getOrCreateConversation(auth.userId, conversationId);
+  const initialState: AgentState = isAgentState(conversation.state)
+    ? conversation.state
+    : 'IDLE';
+
+  let currentState = safeTransition(initialState, 'UNDERSTANDING_REQUEST');
+  callbacks?.onStateChange?.(currentState);
+
+  const initialCart = await viewCart(auth);
+  const pendingConfirmation = await getLatestPendingConfirmation(auth);
+  const toolTraces: ToolExecutionTrace[] = [];
+
+  // Persist user message immediately
+  await prisma.conversationMessage.create({
+    data: {
+      conversationId: conversation.id,
+      role: 'user',
+      content: effectiveUserText,
+      metadata: action ? { uiAction: action } : undefined,
+    },
+  });
+
+  // Deterministic Stage 1: High-value (> ₹2,000) secondary approval gate
+  if (
+    pendingConfirmation &&
+    pendingConfirmation.requiresHighValueApproval &&
+    !pendingConfirmation.highValueApproved &&
+    (initialState === 'AWAITING_HIGH_VALUE_APPROVAL' || action === 'APPROVE_HIGH_VALUE')
+  ) {
+    if (action === 'APPROVE_HIGH_VALUE' || isExplicitApprovalText(effectiveUserText)) {
+      const startTool = Date.now();
+      const approval = await approveHighValueConfirmation(
+        auth,
+        pendingConfirmation.confirmationId,
+        action === 'APPROVE_HIGH_VALUE'
+          ? 'EXPLICIT_USER_BUTTON'
+          : 'EXPLICIT_USER_MESSAGE',
+      );
+      const trace: ToolExecutionTrace = {
+        toolCallId: `hv_${Date.now()}`,
+        toolName: 'approve_high_value_order',
+        args: { confirmationId: pendingConfirmation.confirmationId },
+        status: 'success',
+        durationMs: Date.now() - startTool,
+        summary: `High-value approval recorded (${approval.approvalLevel})`,
+        result: approval,
+      };
+      toolTraces.push(trace);
+      callbacks?.onToolTrace?.(trace);
+
+      currentState = safeTransition(currentState, 'AWAITING_CONFIRMATION');
+      callbacks?.onStateChange?.(currentState);
+
+      const updatedPreview = await getLatestPendingConfirmation(auth);
+      callbacks?.onPreviewReady?.(updatedPreview);
+
+      const reply = `High-value approval recorded for your ₹${pendingConfirmation.subtotal} order at ${pendingConfirmation.restaurantName}. Please confirm final placement to submit the order now.`;
+      callbacks?.onTextDelta?.(reply);
+
+      await prisma.conversation.update({
+        where: { id: conversation.id },
+        data: { state: currentState },
+      });
+      await prisma.conversationMessage.create({
+        data: {
+          conversationId: conversation.id,
+          role: 'assistant',
+          content: reply,
+          metadata: { toolTraces, state: currentState } as unknown as Prisma.InputJsonValue,
+        },
+      });
+
+      return {
+        conversationId: conversation.id,
+        state: currentState,
+        reply,
+        toolTraces,
+        cart: initialCart,
+        pendingPreview: updatedPreview,
+        placedOrder: null,
+        usage: {
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          estimatedCostUsd: 0,
+          model: 'deterministic-policy-gate',
+          provider: 'internal',
+        },
+        latencyMs: Date.now() - startMs,
+      };
+    }
+  }
+
+  // Deterministic Stage 2: Cancellation of active preview
+  if (
+    pendingConfirmation &&
+    (action === 'CANCEL_PREVIEW' ||
+      ((initialState === 'AWAITING_CONFIRMATION' ||
+        initialState === 'AWAITING_HIGH_VALUE_APPROVAL') &&
+        isExplicitRejectionText(effectiveUserText)))
+  ) {
+    await prisma.orderConfirmation.updateMany({
+      where: { id: pendingConfirmation.confirmationId, userId: auth.userId },
+      data: { expiresAt: new Date(0) },
+    });
+    currentState = safeTransition(currentState, 'CART_EDITING');
+    callbacks?.onStateChange?.(currentState);
+    callbacks?.onPreviewReady?.(null);
+
+    const reply =
+      'Okay, I did not place the order. Your cart items are still saved—let me know if you want to modify quantities, switch dishes, or clear the cart.';
+    callbacks?.onTextDelta?.(reply);
+
+    await prisma.conversation.update({
+      where: { id: conversation.id },
+      data: { state: currentState },
+    });
+    await prisma.conversationMessage.create({
+      data: {
+        conversationId: conversation.id,
+        role: 'assistant',
+        content: reply,
+        metadata: { state: currentState },
+      },
+    });
+
+    return {
+      conversationId: conversation.id,
+      state: currentState,
+      reply,
+      toolTraces,
+      cart: initialCart,
+      pendingPreview: null,
+      placedOrder: null,
+      usage: {
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        model: 'deterministic-policy-gate',
+        provider: 'internal',
+      },
+      latencyMs: Date.now() - startMs,
+    };
+  }
+
+  // Deterministic Stage 3: Explicit final confirmation button or explicit approval message
+  const canPlaceOrderThisTurn = Boolean(
+    pendingConfirmation &&
+      (initialState === 'AWAITING_CONFIRMATION' || action === 'CONFIRM_ORDER') &&
+      (!pendingConfirmation.requiresHighValueApproval ||
+        pendingConfirmation.highValueApproved) &&
+      (action === 'CONFIRM_ORDER' || isExplicitApprovalText(effectiveUserText)),
+  );
+
+  if (canPlaceOrderThisTurn && pendingConfirmation) {
+    const startTool = Date.now();
+    let placedOrderResult: OrderOutput | null = null;
+    try {
+      placedOrderResult = await placeOrder(auth, {
+        confirmationId: pendingConfirmation.confirmationId,
+      });
+    } catch (err) {
+      await recordAuditEvent({
+        userId: auth.userId,
+        action: 'AGENT_DETERMINISTIC_PLACE_FAILED',
+        resourceId: pendingConfirmation.confirmationId,
+        outcome: 'BLOCKED',
+        details: { message: err instanceof Error ? err.message : 'unknown' },
+      });
+      // Fall through to LLM so user gets an accurate explanation of why placement failed
+    }
+
+    if (placedOrderResult) {
+      const order = placedOrderResult;
+      const trace: ToolExecutionTrace = {
+        toolCallId: `place_${Date.now()}`,
+        toolName: 'place_order',
+        args: { confirmationId: pendingConfirmation.confirmationId },
+        status: 'success',
+        durationMs: Date.now() - startTool,
+        summary: `Order ${order.orderId} placed (₹${order.subtotal})`,
+        result: order,
+      };
+      toolTraces.push(trace);
+      callbacks?.onToolTrace?.(trace);
+
+      const nextCart = await viewCart(auth);
+      callbacks?.onCartUpdate?.(nextCart);
+      callbacks?.onPreviewReady?.(null);
+      callbacks?.onOrderPlaced?.(order);
+
+      currentState = safeTransition(currentState, 'AWAITING_CONFIRMATION');
+      currentState = assertAgentTransition(currentState, 'ORDER_PLACED');
+      callbacks?.onStateChange?.(currentState);
+
+      const reply = `Your order **${order.orderId}** from **${order.restaurantName}** is confirmed!\n\n- **Total**: ₹${order.subtotal}\n- **Estimated delivery**: ${order.estimatedEtaMinutes} minutes\n- **Status**: ${order.status}\n\nYou can track live updates or cancel while it is still PLACED or ACCEPTED.`;
+      callbacks?.onTextDelta?.(reply);
+
+      await prisma.conversation.update({
+        where: { id: conversation.id },
+        data: { state: currentState },
+      });
+      await prisma.conversationMessage.create({
+        data: {
+          conversationId: conversation.id,
+          role: 'assistant',
+          content: reply,
+          metadata: {
+            toolTraces,
+            state: currentState,
+            orderId: order.orderId,
+          } as unknown as Prisma.InputJsonValue,
+        },
+      });
+
+      return {
+        conversationId: conversation.id,
+        state: currentState,
+        reply,
+        toolTraces,
+        cart: nextCart,
+        pendingPreview: null,
+        placedOrder: order,
+        usage: {
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          estimatedCostUsd: 0,
+          model: 'deterministic-policy-gate',
+          provider: 'internal',
+        },
+        latencyMs: Date.now() - startMs,
+      };
+    }
+  }
+
+  // LLM Tool-Calling Orchestration
+  const recentOrders = await loadUserPreferenceMemory(auth.userId);
+  const systemPrompt = buildGenieSystemPrompt({
+    auth,
+    state: currentState,
+    cart: initialCart,
+    pendingConfirmation,
+    recentOrders,
+    canPlaceOrderThisTurn: false,
+  });
+
+  const allTools = createGenieTools({
+    auth,
+    canPlaceOrderThisTurn: false,
+    onToolTrace: (trace) => {
+      toolTraces.push(trace);
+      callbacks?.onToolTrace?.(trace);
+    },
+  });
+
+  // Never even expose place_order to the LLM during non-confirmation turns
+  const { place_order: _omittedPlaceOrder, ...activeTools } = allTools;
+
+  const historyMessages: CoreMessage[] = conversation.messages.map((m) => ({
+    role: m.role === 'assistant' ? 'assistant' : 'user',
+    content: m.content,
+  }));
+  historyMessages.push({ role: 'user', content: effectiveUserText });
+
+  const { model, config } = createLanguageModel();
+
+  const streamResult = streamText({
+    model,
+    system: systemPrompt,
+    messages: historyMessages,
+    tools: activeTools,
+    maxSteps: 8,
+    temperature: 0.2,
+  });
+
+  let replyText = '';
+  for await (const part of streamResult.fullStream) {
+    if (part.type === 'text-delta') {
+      replyText += part.textDelta;
+      callbacks?.onTextDelta?.(part.textDelta);
+    }
+  }
+
+  const finalUsage = await streamResult.usage;
+  const promptTokens = finalUsage?.promptTokens ?? 0;
+  const completionTokens = finalUsage?.completionTokens ?? 0;
+  const totalTokens = finalUsage?.totalTokens ?? promptTokens + completionTokens;
+  const estimatedCostUsd = estimateCostUsd(promptTokens, completionTokens, config);
+
+  const finalCart = await viewCart(auth);
+  const finalPreview = await getLatestPendingConfirmation(auth);
+  callbacks?.onCartUpdate?.(finalCart);
+  callbacks?.onPreviewReady?.(finalPreview);
+
+  // Determine post-turn explicit state machine transition from real tool traces
+  let targetState: AgentState = currentState;
+  const succeededTools = toolTraces.filter((t) => t.status === 'success').map((t) => t.toolName);
+
+  if (finalPreview) {
+    targetState = finalPreview.requiresHighValueApproval
+      ? 'AWAITING_HIGH_VALUE_APPROVAL'
+      : 'AWAITING_CONFIRMATION';
+  } else if (succeededTools.includes('track_order') || succeededTools.includes('cancel_order')) {
+    targetState = 'TRACKING';
+  } else if (
+    succeededTools.includes('add_to_cart') ||
+    succeededTools.includes('update_cart_item') ||
+    succeededTools.includes('clear_cart')
+  ) {
+    targetState = 'CART_EDITING';
+  } else if (
+    succeededTools.includes('search_restaurants') ||
+    succeededTools.includes('get_menu')
+  ) {
+    targetState = replyText.trim().endsWith('?') ? 'CLARIFYING' : 'SELECTING';
+  } else if (replyText.trim().endsWith('?')) {
+    targetState = 'CLARIFYING';
+  } else {
+    targetState = 'IDLE';
+  }
+
+  currentState = safeTransition(currentState, targetState);
+  callbacks?.onStateChange?.(currentState);
+
+  const titleUpdate =
+    conversation.messages.length === 0
+      ? effectiveUserText.slice(0, 60)
+      : conversation.title;
+
+  await prisma.conversation.update({
+    where: { id: conversation.id },
+    data: {
+      state: currentState,
+      title: titleUpdate,
+    },
+  });
+
+  await prisma.conversationMessage.create({
+    data: {
+      conversationId: conversation.id,
+      role: 'assistant',
+      content: replyText,
+      metadata: {
+        toolTraces,
+        state: currentState,
+        usage: {
+          promptTokens,
+          completionTokens,
+          totalTokens,
+          estimatedCostUsd,
+          model: config.modelName,
+          provider: config.provider,
+        },
+      } as unknown as Prisma.InputJsonValue,
+    },
+  });
+
+  return {
+    conversationId: conversation.id,
+    state: currentState,
+    reply: replyText,
+    toolTraces,
+    cart: finalCart,
+    pendingPreview: finalPreview,
+    placedOrder: null,
+    usage: {
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      estimatedCostUsd,
+      model: config.modelName,
+      provider: config.provider,
+    },
+    latencyMs: Date.now() - startMs,
+  };
+}
