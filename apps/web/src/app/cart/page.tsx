@@ -240,11 +240,32 @@ export default function CartPage() {
               ))}
             </div>
 
-            <div className="mt-4 border-t border-stone-200 pt-4">
-              <div className="flex items-center justify-between text-lg font-extrabold">
+            <div className="mt-4 space-y-1.5 border-t border-stone-200 pt-4 text-sm text-ink-600">
+              <div className="flex items-center justify-between">
                 <span>Authoritative Subtotal</span>
                 <span>₹{cart.subtotal}</span>
               </div>
+              <div className="flex items-center justify-between">
+                <span>Delivery fee</span>
+                <span>₹{cart.deliveryFee ?? 0}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span>GST ({cart.taxRatePercent ?? 5}%)</span>
+                <span>₹{cart.taxAmount ?? 0}</span>
+              </div>
+              <div className="flex items-center justify-between border-t border-stone-100 pt-2 text-lg font-extrabold text-ink-900">
+                <span>Total payable</span>
+                <span>
+                  ₹
+                  {cart.totalPayable ??
+                    cart.subtotal + (cart.deliveryFee ?? 0) + (cart.taxAmount ?? 0)}
+                </span>
+              </div>
+              {cart.exceedsBudget && (
+                <p className="text-xs font-semibold text-rose-700">
+                  Total payable exceeds your profile budget of ₹{cart.budgetLimit}.
+                </p>
+              )}
               {!activePreview && (
                 <Button
                   size="lg"
@@ -260,61 +281,89 @@ export default function CartPage() {
 
           <div className="lg:col-span-5">
             {activePreview ? (
-              <Card className="border-2 border-brand-500 p-6">
-                <div className="flex items-center gap-2 text-brand-700">
-                  <ShieldCheck className="h-5 w-5" />
-                  <h2 className="text-lg font-extrabold">Order Preview Ready</h2>
-                </div>
-                <div className="mt-4 space-y-2 text-sm text-ink-700">
-                  <p>
-                    <strong>Total:</strong> ₹{activePreview.subtotal}
-                  </p>
-                  <p>
-                    <strong>ETA:</strong> {activePreview.estimatedEtaMinutes} min
-                  </p>
-                  <p>
-                    <strong>Delivery:</strong>{' '}
-                    {activePreview.deliveryAddress ??
-                      `${activePreview.deliveryCity} (city-centre fallback)`}
-                  </p>
-                  <p className="font-mono text-xs text-ink-500">
-                    ID: {activePreview.confirmationId}
-                  </p>
-                  <p className="text-xs text-ink-500">
-                    Expires: {new Date(activePreview.expiresAt).toLocaleTimeString()}
-                  </p>
-                </div>
+              (() => {
+                const previewDeliveryFee = activePreview.deliveryFee ?? 0;
+                const previewTaxRate = activePreview.taxRatePercent ?? 5;
+                const previewTaxAmount = activePreview.taxAmount ?? 0;
+                const previewTotalPayable =
+                  activePreview.totalPayable ??
+                  activePreview.subtotal + previewDeliveryFee + previewTaxAmount;
 
-                {activePreview.requiresHighValueApproval &&
-                !activePreview.highValueApproved ? (
-                  <div className="mt-5 space-y-3 rounded-xl border border-rose-200 bg-rose-50 p-4">
-                    <p className="flex items-center gap-1.5 text-xs font-bold text-rose-800">
-                      <AlertTriangle className="h-4 w-4 shrink-0" />
-                      Order exceeds ₹{activePreview.highValueThresholdInr}
-                    </p>
-                    <Button
-                      variant="danger"
-                      className="w-full"
-                      disabled={busy}
-                      onClick={() =>
-                        handleApproveHighValue(activePreview.confirmationId)
-                      }
-                    >
-                      Step 1: Approve High-Value Order
-                    </Button>
-                  </div>
-                ) : (
-                  <Button
-                    variant="emerald"
-                    size="lg"
-                    className="mt-5 w-full"
-                    disabled={busy}
-                    onClick={() => handlePlaceOrder(activePreview.confirmationId)}
-                  >
-                    Confirm &amp; Place Order (₹{activePreview.subtotal})
-                  </Button>
-                )}
-              </Card>
+                return (
+                  <Card className="border-2 border-brand-500 p-6">
+                    <div className="flex items-center gap-2 text-brand-700">
+                      <ShieldCheck className="h-5 w-5" />
+                      <h2 className="text-lg font-extrabold">Order Preview Ready</h2>
+                    </div>
+                    <div className="mt-4 space-y-2 text-sm text-ink-700">
+                      <div className="space-y-1 rounded-xl border border-stone-200 bg-stone-50 p-3">
+                        <div className="flex items-center justify-between">
+                          <span>Subtotal</span>
+                          <span>₹{activePreview.subtotal}</span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span>Delivery fee</span>
+                          <span>₹{previewDeliveryFee}</span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span>GST ({previewTaxRate}%)</span>
+                          <span>₹{previewTaxAmount}</span>
+                        </div>
+                        <div className="flex items-center justify-between border-t border-stone-200 pt-1.5 font-extrabold text-ink-900">
+                          <span>Total payable</span>
+                          <span>₹{previewTotalPayable}</span>
+                        </div>
+                      </div>
+                      <p>
+                        <strong>ETA:</strong> {activePreview.estimatedEtaMinutes} min
+                      </p>
+                      <p>
+                        <strong>Delivery:</strong>{' '}
+                        {activePreview.deliveryAddress ??
+                          `${activePreview.deliveryCity} (city-centre fallback)`}
+                      </p>
+                      <p className="font-mono text-xs text-ink-500">
+                        ID: {activePreview.confirmationId}
+                      </p>
+                      <p className="text-xs text-ink-500">
+                        Expires: {new Date(activePreview.expiresAt).toLocaleTimeString()}
+                      </p>
+                    </div>
+
+                    {activePreview.requiresHighValueApproval &&
+                    !activePreview.highValueApproved ? (
+                      <div className="mt-5 space-y-3 rounded-xl border border-rose-200 bg-rose-50 p-4">
+                        <p className="flex items-center gap-1.5 text-xs font-bold text-rose-800">
+                          <AlertTriangle className="h-4 w-4 shrink-0" />
+                          Order subtotal ₹{activePreview.subtotal} exceeds ₹
+                          {activePreview.highValueThresholdInr} (total payable ₹
+                          {previewTotalPayable})
+                        </p>
+                        <Button
+                          variant="danger"
+                          className="w-full"
+                          disabled={busy}
+                          onClick={() =>
+                            handleApproveHighValue(activePreview.confirmationId)
+                          }
+                        >
+                          Step 1: Approve High-Value Order (₹{previewTotalPayable})
+                        </Button>
+                      </div>
+                    ) : (
+                      <Button
+                        variant="emerald"
+                        size="lg"
+                        className="mt-5 w-full"
+                        disabled={busy}
+                        onClick={() => handlePlaceOrder(activePreview.confirmationId)}
+                      >
+                        Confirm &amp; Place Order (₹{previewTotalPayable})
+                      </Button>
+                    )}
+                  </Card>
+                );
+              })()
             ) : (
               <Card className="p-6 text-sm text-ink-500">
                 Click &ldquo;Preview Order&rdquo; to verify current availability,

@@ -65,6 +65,7 @@ export interface GeniePhaseEvent {
 }
 
 export interface GenieStreamCallbacks {
+  onConversationReady?: (conversationId: string) => void;
   onPhaseChange?: (phase: GeniePhaseEvent) => void;
   onTextDelta?: (delta: string) => void;
   onTextReset?: () => void;
@@ -145,6 +146,7 @@ async function loadUserPreferenceMemory(
 async function getOrCreateConversation(
   userId: string,
   conversationId?: string,
+  idempotencyKey?: string,
 ) {
   if (conversationId) {
     const existing = await prisma.conversation.findFirst({
@@ -164,6 +166,40 @@ async function getOrCreateConversation(
       );
     }
     return existing;
+  }
+
+  if (idempotencyKey && idempotencyKey.trim().length > 0) {
+    const trimmedKey = idempotencyKey.trim();
+    return prisma.$transaction(async (tx) => {
+      const lockKey = `conv_init:${userId}:${trimmedKey}`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+      const existing = await tx.conversation.findFirst({
+        where: {
+          userId,
+          context: { path: ['initialIdempotencyKey'], equals: trimmedKey },
+        },
+        include: {
+          messages: {
+            orderBy: { createdAt: 'asc' },
+            take: 30,
+          },
+        },
+      });
+      if (existing) {
+        return existing;
+      }
+      return tx.conversation.create({
+        data: {
+          userId,
+          title: 'Genie Food Order',
+          state: 'IDLE',
+          context: { initialIdempotencyKey: trimmedKey },
+        },
+        include: {
+          messages: true,
+        },
+      });
+    });
   }
 
   return prisma.conversation.create({
@@ -266,7 +302,7 @@ export function ensureHighValueThresholdNotice(params: {
 }
 
 const PRE_ORDER_PROMISE_REGEX =
-  /\b(i(?:'ll| will| can)\s+(?:pre-?order|schedule|queue|reserve|place\s+(?:this|your|the)\s+order\s+(?:later|when\s+it\s+opens|tomorrow))|scheduled\s+(?:for|to\s+place)|pre-?order(?:ed|ing)?\s+(?:your|this|the)|will\s+automatically\s+order)\b/i;
+  /\b(?:i(?:'ll| will| can)(?:\s+also)?\s+(?:pre-?order|schedule|queue|hold|reserve|(?:place|submit|put\s+in)\s+(?:this|your|the|an?)\s+order\s+(?:for\s+)?(?:later|when\s+(?:it|they)\s+opens?|once\s+(?:it|they)\s+opens?|tomorrow|at\s+\d{1,2}(?::\d{2})?))|we\s+can\s+(?:pre-?order|schedule|queue|place\s+(?:this|your|the|an?)\s+order\s+(?:for\s+)?later)|scheduled\s+(?:for|to\s+place)|pre-?order(?:ed|ing)?\s+(?:your|this|the)|will\s+automatically\s+(?:order|place))\b/i;
 
 /**
  * Deterministic response guard ensuring Genie never promises unsupported
@@ -472,7 +508,13 @@ export async function runGenieTurn(params: {
         ? 'Yes, I confirm and want to place this order.'
         : 'Cancel the pending order preview.');
 
-  const conversation = await getOrCreateConversation(auth.userId, conversationId);
+  const conversation = await getOrCreateConversation(
+    auth.userId,
+    conversationId,
+    idempotencyKey,
+  );
+  // Emit conversation identity immediately before any tool mutation or LLM stream can fail
+  callbacks?.onConversationReady?.(conversation.id);
 
   // Deduplicate streaming retries with the same idempotencyKey so tools never execute twice
   if (idempotencyKey) {
@@ -549,6 +591,28 @@ export async function runGenieTurn(params: {
         })
       : {};
   const normalizedConstraints = extractNormalizedFoodConstraints(effectiveUserText);
+  const isBareBudgetFollowup =
+    /^(?:(?:my|the|new)\s+)?(?:budget|limit|cap|बजट)\s*(?:is|=|:)?\s*(?:₹|rs\.?|inr|rupees)?\s*\d[\d,]*(?:\s*(?:rs\.?|inr|rupees|rupay|rupaye|रुपये|रुपए|तक|रु\.?))?[.!\s]*$/iu.test(
+      effectiveUserText.trim(),
+    );
+  const lastAssistantMessage = [...conversation.messages]
+    .reverse()
+    .find((m) => m.role === 'assistant');
+  const priorDiscussedBudgetRaise =
+    priorContext.pendingClarification?.kind === 'CONSTRAINT_RELAX' ||
+    Boolean(
+      lastAssistantMessage &&
+        /\b(?:budget|limit|cap)\b/i.test(lastAssistantMessage.content) &&
+        /\b(?:rais(?:e|ing|ed)?|increas(?:e|ing|ed)?|higher|adjust(?:ing|ed)?|updat(?:e|ing|ed)?|relax(?:ing|ed)?|new|stretch(?:ing)?|bump(?:ing)?|mismatch|exceed(?:s|ed|ing)?|example|e\.g\.)\b/i.test(
+          lastAssistantMessage.content,
+        ),
+    );
+  const effectiveReplaceBudget =
+    !normalizedConstraints.clearBudget &&
+    normalizedConstraints.maxPriceInr !== null &&
+    (normalizedConstraints.replaceBudget ||
+      (isBareBudgetFollowup && priorDiscussedBudgetRaise));
+
   const currentTurnConstraints: TurnConstraints = {
     ...(normalizedConstraints.vegOnly ? { vegOnly: true } : {}),
     ...(normalizedConstraints.jainFriendly ? { jainFriendly: true } : {}),
@@ -561,7 +625,7 @@ export async function runGenieTurn(params: {
         : null),
     maxPerDishPriceInr: normalizedConstraints.maxPerDishPriceInr,
     requestedQuantity: normalizedConstraints.quantity,
-    ...(normalizedConstraints.replaceBudget && normalizedConstraints.maxPriceInr
+    ...(effectiveReplaceBudget && normalizedConstraints.maxPriceInr
       ? { budgetOverrideInr: normalizedConstraints.maxPriceInr }
       : {}),
   };
@@ -573,7 +637,7 @@ export async function runGenieTurn(params: {
     currentTurnConstraints.maxTotalBudgetInr !== null ||
     currentTurnConstraints.maxPerDishPriceInr !== null ||
     currentTurnConstraints.requestedQuantity !== null ||
-    normalizedConstraints.replaceBudget ||
+    effectiveReplaceBudget ||
     normalizedConstraints.clearBudget;
   // Persist conversation constraints independently of cart contents so empty-cart follow-ups
   // never silently drop user dietary/allergen/budget instructions, while explicit budget updates
@@ -582,21 +646,37 @@ export async function runGenieTurn(params: {
     priorContext.activeConstraints ?? undefined,
     hasNewTurnConstraint ? currentTurnConstraints : undefined,
     {
-      replaceBudget: normalizedConstraints.replaceBudget,
+      replaceBudget: effectiveReplaceBudget,
       clearBudget: normalizedConstraints.clearBudget,
       clearFilters: normalizedConstraints.intentSignals.clearFilters,
     },
   );
 
-  // Persist user message immediately
-  await prisma.conversationMessage.create({
-    data: {
-      conversationId: conversation.id,
-      role: 'user',
-      content: effectiveUserText,
-      metadata: action ? { uiAction: action } : undefined,
-    },
-  });
+  // Persist user message immediately (deduplicated on idempotent retries)
+  const existingUserMessage = idempotencyKey
+    ? conversation.messages.find(
+        (m) =>
+          m.role === 'user' &&
+          (m.metadata as { idempotencyKey?: string } | null)?.idempotencyKey ===
+            idempotencyKey,
+      )
+    : undefined;
+  if (!existingUserMessage) {
+    await prisma.conversationMessage.create({
+      data: {
+        conversationId: conversation.id,
+        role: 'user',
+        content: effectiveUserText,
+        metadata:
+          action || idempotencyKey
+            ? ({
+                ...(action ? { uiAction: action } : {}),
+                ...(idempotencyKey ? { idempotencyKey } : {}),
+              } as unknown as Prisma.InputJsonValue)
+            : undefined,
+      },
+    });
+  }
 
   // Deterministic Stage 1: High-value (> ₹2,000) secondary approval gate
   if (
@@ -633,7 +713,9 @@ export async function runGenieTurn(params: {
       const updatedPreview = await getLatestPendingConfirmation(auth, now);
       callbacks?.onPreviewReady?.(updatedPreview);
 
-      const reply = `High-value approval recorded for your ₹${pendingConfirmation.subtotal} order at ${pendingConfirmation.restaurantName}. Please confirm final placement to submit the order now.`;
+      const approvedTotal =
+        pendingConfirmation.totalPayable ?? pendingConfirmation.subtotal;
+      const reply = `High-value approval recorded for your ₹${approvedTotal} order (subtotal ₹${pendingConfirmation.subtotal}) at ${pendingConfirmation.restaurantName}. Please confirm final placement to submit the order now.`;
       callbacks?.onTextDelta?.(reply);
 
       await prisma.conversation.update({
@@ -784,7 +866,12 @@ export async function runGenieTurn(params: {
       currentState = assertAgentTransition(currentState, 'ORDER_PLACED');
       callbacks?.onStateChange?.(currentState);
 
-      const reply = `Your order **${order.orderId}** from **${order.restaurantName}** is confirmed!\n\n- **Total**: ₹${order.subtotal}\n- **Estimated delivery**: ${order.estimatedEtaMinutes} minutes\n- **Status**: ${order.status}\n\nYou can track live updates or cancel while it is still PLACED or ACCEPTED.`;
+      const orderDeliveryFee = order.deliveryFee ?? 0;
+      const orderTaxAmount = order.taxAmount ?? 0;
+      const orderTaxRate = order.taxRatePercent ?? 5;
+      const orderTotalPayable =
+        order.totalPayable ?? order.subtotal + orderDeliveryFee + orderTaxAmount;
+      const reply = `Your order **${order.orderId}** from **${order.restaurantName}** is confirmed!\n\n- **Subtotal**: ₹${order.subtotal}\n- **Delivery fee**: ₹${orderDeliveryFee}\n- **GST (${orderTaxRate}%)**: ₹${orderTaxAmount}\n- **Total payable**: ₹${orderTotalPayable}\n- **Estimated delivery**: ${order.estimatedEtaMinutes} minutes\n- **Status**: ${order.status}\n\nYou can track live updates or cancel while it is still PLACED or ACCEPTED.`;
       callbacks?.onTextDelta?.(reply);
 
       await prisma.conversation.update({
@@ -1044,6 +1131,7 @@ export async function runGenieTurn(params: {
 
   const historyMessages: ModelMessage[] = conversation.messages
     .slice(-14)
+    .filter((m) => m.id !== existingUserMessage?.id)
     .map((m) => ({
       role: m.role === 'assistant' ? 'assistant' : 'user',
       content: m.content,

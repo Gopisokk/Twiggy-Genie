@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { defineConfig } from 'vitest/config';
 
 const alias = {
+  '@': resolve(__dirname, 'apps/web/src'),
   '@twiggy/shared': resolve(__dirname, 'packages/shared/src/index.ts'),
   '@twiggy/database': resolve(__dirname, 'packages/database/src/index.ts'),
   '@twiggy/security': resolve(__dirname, 'packages/security/src/index.ts'),

@@ -155,6 +155,7 @@ export default function GenieChatPage() {
   const [lastFailedTurn, setLastFailedTurn] = useState<{
     text: string;
     idempotencyKey: string;
+    conversationId?: string;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
@@ -403,7 +404,7 @@ export default function GenieChatPage() {
   const sendMessage = async (
     text: string,
     action?: 'CONFIRM_ORDER' | 'APPROVE_HIGH_VALUE' | 'CANCEL_PREVIEW',
-    options?: { idempotencyKey?: string; fromVoice?: boolean },
+    options?: { idempotencyKey?: string; fromVoice?: boolean; conversationId?: string },
   ) => {
     if ((!text.trim() && !action) || streaming) return;
     setError(null);
@@ -415,6 +416,8 @@ export default function GenieChatPage() {
     const turnIdemKey =
       options?.idempotencyKey ??
       `turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    let streamConversationId: string | undefined =
+      options?.conversationId ?? activeConvId;
 
     const displayUserText =
       text.trim() ||
@@ -455,7 +458,7 @@ export default function GenieChatPage() {
         },
         signal: controller.signal,
         body: JSON.stringify({
-          conversationId: activeConvId,
+          conversationId: streamConversationId,
           message: text.trim(),
           ...(action ? { action } : {}),
           idempotencyKey: turnIdemKey,
@@ -509,7 +512,10 @@ export default function GenieChatPage() {
           if (dataLines.length === 0) continue;
           const payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
 
-          if (eventName === 'phase' && typeof payload.label === 'string') {
+          if (eventName === 'conversation' && typeof payload.conversationId === 'string') {
+            streamConversationId = payload.conversationId;
+            setActiveConvId(payload.conversationId);
+          } else if (eventName === 'phase' && typeof payload.label === 'string') {
             setLivePhase(payload.label);
           } else if (eventName === 'state' && typeof payload.state === 'string') {
             setAgentState(payload.state as AgentState);
@@ -557,6 +563,7 @@ export default function GenieChatPage() {
             );
           } else if (eventName === 'done') {
             if (typeof payload.conversationId === 'string') {
+              streamConversationId = payload.conversationId;
               setActiveConvId(payload.conversationId);
             }
             if (typeof payload.state === 'string') {
@@ -594,7 +601,11 @@ export default function GenieChatPage() {
       if (!aborted) {
         setError(msg);
         if (!action && text.trim()) {
-          setLastFailedTurn({ text: text.trim(), idempotencyKey: turnIdemKey });
+          setLastFailedTurn({
+            text: text.trim(),
+            idempotencyKey: turnIdemKey,
+            conversationId: streamConversationId,
+          });
         }
       }
       setMessages((prev) =>
@@ -799,7 +810,7 @@ export default function GenieChatPage() {
                     </Badge>
                   </div>
                   <p className="mt-0.5 truncate text-[11px] text-ink-600">
-                    {ord.restaurantName} • ₹{ord.subtotal}
+                    {ord.restaurantName} • ₹{ord.totalPayable ?? ord.subtotal}
                   </p>
                 </div>
               ))}
@@ -1207,6 +1218,7 @@ export default function GenieChatPage() {
                   onClick={() =>
                     void sendMessage(lastFailedTurn.text, undefined, {
                       idempotencyKey: lastFailedTurn.idempotencyKey,
+                      conversationId: lastFailedTurn.conversationId,
                     })
                   }
                 >
@@ -1304,11 +1316,7 @@ export default function GenieChatPage() {
                 <button
                   type="button"
                   onClick={() => {
-                    voice.stopListening();
-                    voice.stopServerRecording();
-                    voice.clearVoiceError();
-                    voice.setVoiceModeNotice(null);
-                    voice.setEditableTranscript('');
+                    voice.discardVoice();
                   }}
                   className="shrink-0 text-ink-500 hover:text-ink-800"
                 >
@@ -1506,10 +1514,28 @@ export default function GenieChatPage() {
                   ))}
                 </div>
 
-                <div className="border-t border-stone-200 pt-3">
-                  <div className="flex items-center justify-between text-base font-extrabold text-ink-900">
+                <div className="space-y-1 border-t border-stone-200 pt-3 text-xs text-ink-600">
+                  <div className="flex items-center justify-between">
                     <span>Subtotal</span>
                     <span>₹{localCart.subtotal}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span>Delivery fee</span>
+                    <span>₹{localCart.deliveryFee ?? 0}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span>GST ({localCart.taxRatePercent ?? 5}%)</span>
+                    <span>₹{localCart.taxAmount ?? 0}</span>
+                  </div>
+                  <div className="flex items-center justify-between pt-1 text-base font-extrabold text-ink-900">
+                    <span>Total payable</span>
+                    <span>
+                      ₹
+                      {localCart.totalPayable ??
+                        localCart.subtotal +
+                          (localCart.deliveryFee ?? 0) +
+                          (localCart.taxAmount ?? 0)}
+                    </span>
                   </div>
                   {localCart.exceedsBudget && (
                     <p className="mt-1 text-xs font-semibold text-rose-700">
@@ -1543,75 +1569,107 @@ export default function GenieChatPage() {
                 </span>
               </div>
 
-              <div className="mt-3 space-y-1.5 text-sm text-ink-800">
-                <p className="font-bold">{localPreview.restaurantName}</p>
-                <p className="text-xs text-ink-600">
-                  Deliver to:{' '}
-                  {localPreview.deliveryAddress ??
-                    `${localPreview.deliveryCity} city-centre fallback`}
-                </p>
-                <p className="text-xs text-ink-600">
-                  Subtotal: <strong>₹{localPreview.subtotal}</strong> • ETA:{' '}
-                  <strong>{localPreview.estimatedEtaMinutes} min</strong>
-                </p>
-                <p className="font-mono text-[10px] text-ink-400">
-                  Confirmation ID: {localPreview.confirmationId}
-                </p>
-              </div>
+              {(() => {
+                const previewDeliveryFee = localPreview.deliveryFee ?? 0;
+                const previewTaxRate = localPreview.taxRatePercent ?? 5;
+                const previewTaxAmount = localPreview.taxAmount ?? 0;
+                const previewTotalPayable =
+                  localPreview.totalPayable ??
+                  localPreview.subtotal + previewDeliveryFee + previewTaxAmount;
 
-              <div className="mt-3 rounded-xl bg-amber-50 p-2.5 text-[11px] text-amber-900">
-                <ShieldAlert className="mb-1 inline h-3.5 w-3.5" />{' '}
-                {localPreview.allergenNotice}
-              </div>
+                return (
+                  <>
+                    <div className="mt-3 space-y-1.5 text-sm text-ink-800">
+                      <p className="font-bold">{localPreview.restaurantName}</p>
+                      <p className="text-xs text-ink-600">
+                        Deliver to:{' '}
+                        {localPreview.deliveryAddress ??
+                          `${localPreview.deliveryCity} city-centre fallback`}
+                      </p>
+                      <div className="space-y-1 rounded-xl border border-stone-200 bg-white/80 p-2.5 text-xs text-ink-700">
+                        <div className="flex items-center justify-between">
+                          <span>Subtotal</span>
+                          <span>₹{localPreview.subtotal}</span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span>Delivery fee</span>
+                          <span>₹{previewDeliveryFee}</span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span>GST ({previewTaxRate}%)</span>
+                          <span>₹{previewTaxAmount}</span>
+                        </div>
+                        <div className="flex items-center justify-between border-t border-stone-200 pt-1 font-extrabold text-ink-900">
+                          <span>Total payable</span>
+                          <span>₹{previewTotalPayable}</span>
+                        </div>
+                      </div>
+                      <p className="text-xs text-ink-600">
+                        ETA: <strong>{localPreview.estimatedEtaMinutes} min</strong>
+                      </p>
+                      <p className="font-mono text-[10px] text-ink-400">
+                        Confirmation ID: {localPreview.confirmationId}
+                      </p>
+                    </div>
 
-              {localPreview.requiresHighValueApproval &&
-              !localPreview.highValueApproved ? (
-                <div className="mt-4 space-y-2.5 rounded-xl border border-rose-200 bg-rose-50 p-3">
-                  <p className="flex items-center gap-1.5 text-xs font-bold text-rose-800">
-                    <AlertTriangle className="h-4 w-4 shrink-0" />
-                    High-Value Order Warning (&gt; ₹{localPreview.highValueThresholdInr})
-                  </p>
-                  <p className="text-xs text-rose-700">
-                    This order totals ₹{localPreview.subtotal}. Secondary explicit
-                    approval is required before final placement is unlocked.
-                  </p>
-                  <div className="flex gap-2">
-                    <Button
-                      variant="danger"
-                      className="flex-1"
-                      disabled={streaming}
-                      onClick={() => void sendMessage('', 'APPROVE_HIGH_VALUE')}
-                    >
-                      1. Approve High-Value Order
-                    </Button>
-                    <Button
-                      variant="outline"
-                      disabled={streaming}
-                      onClick={() => void sendMessage('', 'CANCEL_PREVIEW')}
-                    >
-                      Cancel
-                    </Button>
-                  </div>
-                </div>
-              ) : (
-                <div className="mt-4 flex gap-2">
-                  <Button
-                    variant="emerald"
-                    className="flex-1"
-                    disabled={streaming}
-                    onClick={() => void sendMessage('', 'CONFIRM_ORDER')}
-                  >
-                    Confirm &amp; Place Order (₹{localPreview.subtotal})
-                  </Button>
-                  <Button
-                    variant="outline"
-                    disabled={streaming}
-                    onClick={() => void sendMessage('', 'CANCEL_PREVIEW')}
-                  >
-                    Hold
-                  </Button>
-                </div>
-              )}
+                    <div className="mt-3 rounded-xl bg-amber-50 p-2.5 text-[11px] text-amber-900">
+                      <ShieldAlert className="mb-1 inline h-3.5 w-3.5" />{' '}
+                      {localPreview.allergenNotice}
+                    </div>
+
+                    {localPreview.requiresHighValueApproval &&
+                    !localPreview.highValueApproved ? (
+                      <div className="mt-4 space-y-2.5 rounded-xl border border-rose-200 bg-rose-50 p-3">
+                        <p className="flex items-center gap-1.5 text-xs font-bold text-rose-800">
+                          <AlertTriangle className="h-4 w-4 shrink-0" />
+                          High-Value Order Warning (Subtotal &gt; ₹{localPreview.highValueThresholdInr})
+                        </p>
+                        <p className="text-xs text-rose-700">
+                          This order has subtotal ₹{localPreview.subtotal} and total
+                          payable ₹{previewTotalPayable} (incl. ₹{previewDeliveryFee}{' '}
+                          delivery + ₹{previewTaxAmount} GST). Secondary explicit
+                          approval is required before final placement is unlocked.
+                        </p>
+                        <div className="flex gap-2">
+                          <Button
+                            variant="danger"
+                            className="flex-1"
+                            disabled={streaming}
+                            onClick={() => void sendMessage('', 'APPROVE_HIGH_VALUE')}
+                          >
+                            1. Approve High-Value Order (₹{previewTotalPayable})
+                          </Button>
+                          <Button
+                            variant="outline"
+                            disabled={streaming}
+                            onClick={() => void sendMessage('', 'CANCEL_PREVIEW')}
+                          >
+                            Cancel
+                          </Button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="mt-4 flex gap-2">
+                        <Button
+                          variant="emerald"
+                          className="flex-1"
+                          disabled={streaming}
+                          onClick={() => void sendMessage('', 'CONFIRM_ORDER')}
+                        >
+                          Confirm &amp; Place Order (₹{previewTotalPayable})
+                        </Button>
+                        <Button
+                          variant="outline"
+                          disabled={streaming}
+                          onClick={() => void sendMessage('', 'CANCEL_PREVIEW')}
+                        >
+                          Hold
+                        </Button>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
             </Card>
           )}
 
