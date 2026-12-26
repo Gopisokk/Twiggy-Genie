@@ -35,3 +35,9 @@ services:
         value: "15000"
       - key: ORDER_SIM_POLL_MS
         value: "3000"
+      - key: WEATHER_API_BASE_URL
+        value: https://api.open-meteo.com/v1/forecast
+      - key: WEATHER_TIMEOUT_MS
+        value: "4000"
+      - key: WEATHER_CACHE_TTL_MS
+        value: "600000"
