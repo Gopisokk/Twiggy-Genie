@@ -11,8 +11,8 @@ out/
 
 # Environment and secrets
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 
 # Logs and test artifacts
 logs/

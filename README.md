@@ -19,6 +19,7 @@ It spans **6 Indian cities** (Bengaluru, Mumbai, Delhi, Hyderabad, Pune, Chennai
 | Post-Expansion M6 Re-Evaluation (`intents.json`) | **Partial: 5/6 attempted** before Gemini Free Tier `500 RPD` cap (see below) |
 | G1 Streaming, G2 Memory, G3 Live Order SSE & Bonus 1–5 | **Locally verified & production-built** |
 | Next.js Frontend & Fastify Backend Production Builds | **Production-built** (`pnpm typecheck` & `pnpm build` pass) |
+| Security Hardening (`Origin`/`Host` checks, SSE CORS allowlist, route rate limits, session TTL/caps, coordinate provenance, group privacy, redacted reports, CI) | **Locally verified** (`18/18` Vitest files, `81/81` tests) |
 | External Cloud Hosting (Vercel / Render / Neon) | **Not yet deployed** (configs ready in `Dockerfile`, `docker-compose.yml`, `render.yaml`) |
 
 > **Deployment Note**: Public MCP availability requires deploying `apps/server` and PostgreSQL (`DATABASE_URL`) to a live host. The server is verified locally (`http://localhost:4000/mcp`) and is not yet publicly hosted.
@@ -300,7 +301,7 @@ pnpm test
 pnpm typecheck
 pnpm build
 ```
-Latest verified run: **15/15 test files passed, 67/67 tests passed**; `pnpm typecheck` passed across all 8 workspace projects; `pnpm build` succeeded for all 6 packages, `@twiggy/server`, and `@twiggy/web` (Next.js 15.5.31, 12 routes).
+Latest verified run: **18/18 test files passed, 81/81 tests passed** (including `llm-errors.test.ts`, `security-hardening.test.ts`, and `location-and-commerce.test.ts`); `pnpm typecheck` passed across all 8 workspace projects; `pnpm build` succeeded for all 6 packages, `@twiggy/server`, and `@twiggy/web` (Next.js 15.5.31, 12 routes). PostgreSQL-backed GitHub Actions CI is defined in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml).
 
 ### Live M6 Evaluation Commands
 ```bash
@@ -373,7 +374,9 @@ docker compose exec server pnpm db:seed
 - **Simulated Delivery Lifecycle**: Order transitions (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`) are driven by an internal database polling simulator (`ORDER_SIM_STEP_MS`), not a live courier network.
 - **Dataset Gaps**: Some cities intentionally omit cuisines or price bands (e.g., `Mumbai`/`Hyderabad` have no `Desserts` restaurants; `Bengaluru`/`Delhi`/`Pune` have `0` biryani dishes; `Hyderabad` has no veg tree-nut-free dishes under ₹150; `Chinese` veg dishes all list `soy`). `searchHint`'s open-cuisine list is city-wide policy-compatible and is not yet narrowed by active `maxDishPrice`.
 - **External APIs & Browser Voice**: Web Speech `SpeechRecognition` depends on browser support (editable fallback is always provided); Open-Meteo failures/rate limits report `observationType: "unavailable"`; Gemini Free Tier keys cap `gemini-3.5-flash-lite` at `500` requests/day.
-- **Historical Report Artifact**: The pre-expansion `reports/m6-evaluation.json` and `reports/eval-report.json` (`2026-12-26T09:24:04Z`) contain raw tool payloads including expired 300-second eval `conf_*` IDs (no API keys or bearer tokens); newer traces redact `conf_*` and `twg_*` via `sanitizeToolTraceForClient`.
+- **Historical Report Artifacts (Redacted)**: Published `reports/m6-evaluation.json` and `reports/eval-report.json` have been scrubbed of `confirmationId`/`conf_*`, `twg_*`, `deliveryAddress`, and `deliveryCoordinates` values; `sanitizeEvalReportForPublication` applies the same scrubbing on future evaluation runs.
+- **Single-Instance MCP Sessions**: Stateful `Mcp-Session-Id` entries live in memory with configurable idle expiration (`MCP_SESSION_IDLE_TTL_MS`), global cap (`MCP_MAX_SESSIONS`), and per-user cap (`MCP_MAX_SESSIONS_PER_USER`); multi-instance horizontal scaling requires sticky sessions or a shared session store.
+- **Location & Optional Provider Fallbacks**: Street addresses without coordinates (or when `GEOCODER_API_URL` is unset/fails) honestly report `coordinateSource: "CITY_CENTRE_FALLBACK"` (`approximate_city_centre`); server-side STT (`POST /api/voice/transcribe`) returns `503 STT_UNCONFIGURED` unless `STT_API_URL` or `STT_PROVIDER=groq` + `GROQ_API_KEY` is explicitly configured; daily LLM quota exhaustion fails fast with Retry-After guidance and preserves conversation/cart state without blind retries or silent paid-model switching.
 
 ---
 
