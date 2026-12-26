@@ -35,8 +35,44 @@ import {
   ViewCartInputSchema,
   type TurnConstraints,
 } from '@twiggy/shared';
+import { createHash } from 'node:crypto';
 import { tool, type ToolSet } from 'ai';
 import { z } from 'zod';
+
+function canonicalJson(val: unknown): string {
+  if (val === null || val === undefined || typeof val !== 'object') {
+    return JSON.stringify(val);
+  }
+  if (Array.isArray(val)) {
+    return `[${val.map(canonicalJson).join(',')}]`;
+  }
+  const entries = Object.entries(val as Record<string, unknown>).sort(([a], [b]) =>
+    a.localeCompare(b),
+  );
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+}
+
+export function buildToolInvocationKey(
+  toolName: string,
+  args: Record<string, unknown>,
+): string {
+  const digest = createHash('sha256')
+    .update(`${toolName}:${canonicalJson(args)}`)
+    .digest('hex')
+    .slice(0, 16);
+  return `${toolName}:${digest}`;
+}
+
+const IDEMPOTENT_GUARDED_TOOLS = new Set([
+  'add_to_cart',
+  'update_cart_item',
+  'clear_cart',
+  'preview_order',
+  'place_order',
+  'cancel_order',
+  'create_group_order',
+  'update_user_preferences',
+]);
 
 export interface ToolExecutionTrace {
   toolCallId: string;
@@ -47,6 +83,7 @@ export interface ToolExecutionTrace {
   startedAt?: string;
   durationMs: number;
   summary: string;
+  deduplicated?: boolean;
   result?: unknown;
   error?: string;
 }
@@ -120,6 +157,7 @@ export function sanitizeToolTraceForClient(
     ...(trace.startedAt ? { startedAt: trace.startedAt } : {}),
     durationMs: trace.durationMs,
     summary: redactStringSecrets(trace.summary),
+    ...(trace.deduplicated ? { deduplicated: true } : {}),
     ...(trace.error ? { error: redactStringSecrets(trace.error) } : {}),
   };
 }
@@ -128,10 +166,18 @@ export function createGenieTools(params: {
   auth: AuthContext;
   canPlaceOrderThisTurn: boolean;
   turnConstraints?: TurnConstraints;
+  executedLedger?: Map<string, { summary: string; result: unknown; toolCallId: string }>;
   onToolStart?: (trace: ToolExecutionTrace) => void;
   onToolTrace?: (trace: ToolExecutionTrace) => void;
 }): ToolSet {
-  const { auth, canPlaceOrderThisTurn, turnConstraints, onToolStart, onToolTrace } = params;
+  const {
+    auth,
+    canPlaceOrderThisTurn,
+    turnConstraints,
+    executedLedger,
+    onToolStart,
+    onToolTrace,
+  } = params;
 
   async function executeLogged<TArgs extends Record<string, unknown>, TResult>(
     toolName: string,
@@ -143,6 +189,29 @@ export function createGenieTools(params: {
     const start = Date.now();
     const startedAt = new Date(start).toISOString();
     const phase = TOOL_PHASE_LABELS[toolName] ?? 'Running commerce tool';
+
+    // CRITICAL FAILOVER IDEMPOTENCY: Never execute a side-effecting tool twice
+    // for identical arguments within the same turn (e.g. after mid-turn LLM failover).
+    const invKey = buildToolInvocationKey(toolName, args);
+    if (executedLedger && IDEMPOTENT_GUARDED_TOOLS.has(toolName)) {
+      const prior = executedLedger.get(invKey);
+      if (prior) {
+        const dedupTrace: ToolExecutionTrace = {
+          toolCallId,
+          toolName,
+          args,
+          status: 'success',
+          phase,
+          startedAt,
+          durationMs: 0,
+          deduplicated: true,
+          summary: `${prior.summary} (reused from earlier step; skipped duplicate execution)`,
+          result: prior.result,
+        };
+        onToolTrace?.(dedupTrace);
+        return prior.result as TResult;
+      }
+    }
 
     onToolStart?.(
       sanitizeToolTraceForClient({
@@ -159,6 +228,10 @@ export function createGenieTools(params: {
 
     try {
       const result = await fn();
+      const summary = summarize(result);
+      if (executedLedger && IDEMPOTENT_GUARDED_TOOLS.has(toolName)) {
+        executedLedger.set(invKey, { summary, result, toolCallId });
+      }
       const trace: ToolExecutionTrace = {
         toolCallId,
         toolName,
@@ -167,7 +240,7 @@ export function createGenieTools(params: {
         phase,
         startedAt,
         durationMs: Date.now() - start,
-        summary: summarize(result),
+        summary,
         result,
       };
       onToolTrace?.(trace);

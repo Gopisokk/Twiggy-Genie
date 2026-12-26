@@ -113,7 +113,7 @@ twiggy_genie_v1/           Supplied challenge dataset (restaurants, dishes, inte
 - **Monorepo**: `pnpm@10` workspaces, TypeScript 5.7, Node.js >= 20 LTS
 - **Backend**: Fastify 5, Zod, `@modelcontextprotocol/sdk` (`StreamableHTTPServerTransport`)
 - **Database**: PostgreSQL 16 + Prisma ORM (`@prisma/client` v6)
-- **AI Agent**: Vercel AI SDK (`ai@^7.1.20`, `@ai-sdk/google@^4.0.149`), configurable for Gemini / OpenAI / Groq / OpenRouter
+- **AI Agent**: Vercel AI SDK (`ai@^7.1.20`, `@ai-sdk/google@^4.0.149`, `@ai-sdk/openai@^4.0.144`), with a **5-provider free-tier failover engine** (`gemini → groq → cloudflare → sambanova → openrouter`, configurable via `LLM_PROVIDER_ORDER`, persisted cooldowns, zero paid fallbacks, and per-turn tool idempotency guard)
 - **Frontend**: Next.js 15.5, React 19, Tailwind CSS
 - **Security**: Argon2id (`@noble/hashes/argon2`), SHA-256 hashed 256-bit opaque bearer tokens, row-level locking (`SELECT ... FOR UPDATE`)
 - **Testing**: Vitest 3.2 (unit + integration projects)
@@ -238,6 +238,24 @@ Set `DATABASE_URL` and `GEMINI_API_KEY` (or optional `GROQ_API_KEY` / `OPENROUTE
 | `WEATHER_CACHE_TTL_MS` | `600000` | City-only non-sensitive cache TTL (ms) |
 | `LLM_INPUT_COST_PER_1M` | unset | Optional USD per 1M input tokens (`unknown` if unset) |
 | `LLM_OUTPUT_COST_PER_1M` | unset | Optional USD per 1M output tokens (`unknown` if unset) |
+
+### Multi-Provider Free LLM Failover Setup
+
+Configure any subset of these five independent free-tier providers in `.env` (never commit `.env`). Order is controlled via `LLM_PROVIDER_ORDER=gemini,groq,cloudflare,sambanova,openrouter`:
+
+| Provider | Env Credentials | Default Free Model | Base URL / SDK | Free-Tier Caveats |
+| --- | --- | --- | --- | --- |
+| **Google Gemini** | `GEMINI_API_KEY`, `GEMINI_MODEL` | `gemini-3.5-flash-lite` | `@ai-sdk/google` | Free-tier daily request cap (e.g., `500 RPD`); remaining quota not exposed via headers |
+| **Groq Cloud** | `GROQ_API_KEY`, `GROQ_MODEL` | `openai/gpt-oss-120b` | `https://api.groq.com/openai/v1` (`.chat()`) | Shared key powers `whisper-large-v3-turbo` STT; org-level RPM/RPD/TPD vary by model |
+| **Cloudflare Workers AI** | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_MODEL` | `@cf/google/gemma-4-26b-a4b-it` | `.../accounts/{ID}/ai/v1` (`.chat()`) | Metered in **10,000 Neurons/day** (not fixed request count) |
+| **SambaNova Cloud** | `SAMBANOVA_API_KEY`, `SAMBANOVA_MODEL` | `gpt-oss-120b` | `https://api.sambanova.ai/v1` (`.chat()`) | Free tier (no card) has tight limits (e.g. `~20 RPD / 200k TPD` documented on `gpt-oss-120b`) |
+| **OpenRouter** | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` | `openrouter/free` | `https://openrouter.ai/api/v1` (`.chat()`) | Hard-blocked to `openrouter/free` or `*:free` routes only; paid routes never run |
+
+Evaluate an individual provider without modifying `.env`:
+```bash
+pnpm tsx scripts/eval.ts --provider=groq --model=openai/gpt-oss-120b --ids=1,6
+```
+View redacted live provider health, cooldowns, and failover history at `/profile` (`GET /api/llm/status`).
 
 ### 2. Validate Dataset, Migrate Database & Seed
 ```bash

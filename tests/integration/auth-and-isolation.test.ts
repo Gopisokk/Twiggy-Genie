@@ -10,7 +10,7 @@ describe('Authentication, /api/eval/token contract, and per-user data isolation'
   let app: FastifyInstance;
 
   beforeAll(async () => {
-    // Pin JS Date to 13:30 IST so daytime restaurants (10:00-23:00 IST) are deterministic 24/7
+    // Pin JS Date to 13:30 IST so seeded R001 (10:00-23:00 IST) is deterministically open at any wall-clock hour
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-12-26T08:00:00.000Z'));
     app = await buildServer();

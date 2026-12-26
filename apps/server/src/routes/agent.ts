@@ -1,6 +1,8 @@
 import {
   LlmQuotaError,
   classifyLlmError,
+  getSafeProviderDiagnostics,
+  getSharedQuotaManager,
   runGenieTurn,
   sanitizeToolTraceForClient,
   type GenieUiAction,
@@ -23,6 +25,12 @@ const ChatRequestSchema = z.object({
 });
 
 export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
+  // Redacted safe provider diagnostics (NEVER returns API keys, account IDs, or upstream raw error bodies)
+  app.get('/api/llm/status', async (request) => {
+    await requireAuth(request);
+    return getSafeProviderDiagnostics(getSharedQuotaManager());
+  });
+
   app.get('/api/conversations', async (request) => {
     const auth = await requireAuth(request);
     const conversations = await prisma.conversation.findMany({
@@ -134,6 +142,8 @@ export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
           onPhaseChange: (phase) => writeEvent('phase', phase),
           onStateChange: (state) => writeEvent('state', { state }),
           onTextDelta: (delta) => writeEvent('text_delta', { delta }),
+          onTextReset: () => writeEvent('text_reset', {}),
+          onProviderSwitch: (ev) => writeEvent('provider_switch', ev),
           onToolStart: (trace) =>
             writeEvent('tool_start', { trace: sanitizeToolTraceForClient(trace) }),
           onToolTrace: (trace) =>

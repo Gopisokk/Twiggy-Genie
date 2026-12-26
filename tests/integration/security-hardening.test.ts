@@ -214,6 +214,28 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
       city: 'Bengaluru',
     });
 
+    // Authenticated /api/llm/status returns redacted diagnostics with zero keys/account IDs
+    const llmStatusRes = await fetch(`${baseUrl}/api/llm/status`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(llmStatusRes.status).toBe(200);
+    const llmStatusJson = (await llmStatusRes.json()) as {
+      paidFallbackAllowed: boolean;
+      providers: Array<{ providerId: string }>;
+    };
+    expect(llmStatusJson.paidFallbackAllowed).toBe(false);
+    expect(llmStatusJson.providers.map((p) => p.providerId).sort()).toEqual([
+      'cloudflare',
+      'gemini',
+      'groq',
+      'openrouter',
+      'sambanova',
+    ]);
+    const serializedStatus = JSON.stringify(llmStatusJson);
+    if (process.env.GEMINI_API_KEY) {
+      expect(serializedStatus).not.toContain(process.env.GEMINI_API_KEY);
+    }
+
     // Reject arbitrary userId on /api/eval/token
     const hijackEval = await fetch(`${baseUrl}/api/eval/token`, {
       method: 'POST',

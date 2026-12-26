@@ -87,7 +87,7 @@ describe('LLM Quota Error Classification & Opt-In Fallback Policy', () => {
     process.env.GROQ_API_KEY = 'test-key-placeholder';
     const fb = resolveFallbackLlmConfig(primary);
     expect(fb?.provider).toBe('groq');
-    expect(fb?.modelName).toBe('llama-3.3-70b-versatile');
+    expect(fb?.modelName).toBe('openai/gpt-oss-120b');
   });
 });
 
