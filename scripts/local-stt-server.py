@@ -32,10 +32,17 @@ PORT = int(os.environ.get("LOCAL_STT_PORT", "8787"))
 MODEL_NAME = os.environ.get("WHISPER_MODEL", "small")
 CPU_THREADS = int(os.environ.get("WHISPER_THREADS", "4"))
 
+MAX_DURATION_SECONDS = float(os.environ.get("MAX_STT_DURATION_SECONDS", "60"))
+
 INITIAL_PROMPT_EN = (
-    "Twiggy Genie food order in English or Hinglish. "
+    "Twiggy Genie food order in English. "
     "Common words: paneer, biryani, masala dosa, idli, vada, chaat, "
-    "vegetarian, jain, egg, chicken, peanut, dairy, soy, rupees, order."
+    "vegetarian, jain, egg, chicken, peanut, dairy, soy, gluten, rupees, order."
+)
+INITIAL_PROMPT_HINGLISH = (
+    "Twiggy Genie mixed Hindi-English Hinglish food order. "
+    "Examples: mujhe spicy paneer चाहिए under 300 rupees, bina moongfali, "
+    "do masala dosa, veg biryani, jain thali, dairy free, 30 min mein."
 )
 INITIAL_PROMPT_HI = (
     "ट्विगी जीनी फूड ऑर्डर। पनीर, बिरयानी, मसाला डोसा, इडली, वड़ा, चाट, "
@@ -135,7 +142,11 @@ class SttRequestHandler(BaseHTTPRequestHandler):
         raw_lang = fields.get("language", "").strip().lower()
         language = raw_lang if raw_lang in ("en", "hi") else None
         prompt = fields.get("prompt") or (
-            INITIAL_PROMPT_HI if language == "hi" else INITIAL_PROMPT_EN
+            INITIAL_PROMPT_HI
+            if language == "hi"
+            else INITIAL_PROMPT_EN
+            if language == "en"
+            else INITIAL_PROMPT_HINGLISH
         )
 
         ext = os.path.splitext(filename)[1] or ".webm"
@@ -150,10 +161,23 @@ class SttRequestHandler(BaseHTTPRequestHandler):
                     tmp_path,
                     language=language,
                     task="transcribe",  # Preserve Hindi Devanagari verbatim; never translate
-                    beam_size=1,
+                    beam_size=2,
+                    condition_on_previous_text=False,
+                    no_speech_threshold=0.6,
+                    repetition_penalty=1.05,
                     vad_filter=True,
                     initial_prompt=prompt,
                 )
+                duration_s = float(getattr(info, "duration", 0.0) or 0.0)
+                if duration_s > MAX_DURATION_SECONDS:
+                    self._send_json(
+                        400,
+                        {
+                            "error": "duration_exceeded",
+                            "message": f"Audio duration ({round(duration_s, 1)}s) exceeds max {int(MAX_DURATION_SECONDS)}s.",
+                        },
+                    )
+                    return
                 text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
 
             self._send_json(
@@ -162,6 +186,7 @@ class SttRequestHandler(BaseHTTPRequestHandler):
                     "text": text,
                     "language": info.language,
                     "language_probability": round(float(info.language_probability), 3),
+                    "duration_seconds": round(duration_s, 2),
                 },
             )
         except Exception as exc:  # noqa: BLE001

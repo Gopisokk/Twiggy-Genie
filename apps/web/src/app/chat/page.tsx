@@ -1156,55 +1156,73 @@ export default function GenieChatPage() {
             <div ref={messagesEndRef} />
           </div>
 
-          {/* Errors + Idempotent Retry + Voice Fallback Controls */}
-          {(error || voice.voiceError) && (
+          {/* Separate Banners: Genie LLM Chat Error vs. Voice Transcription (STT) Error */}
+          {error && (
             <div className="mx-3 mb-2 flex min-w-0 flex-col gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 sm:flex-row sm:items-start sm:justify-between">
-              <span className="min-w-0 break-words leading-relaxed">
-                {error ?? voice.voiceError}
-              </span>
+              <div className="min-w-0 break-words leading-relaxed">
+                <strong className="mr-1.5 font-bold uppercase tracking-wide text-[10px]">
+                  Genie Chat Error:
+                </strong>
+                {error}
+              </div>
+              {lastFailedTurn && !streaming && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() =>
+                    void sendMessage(lastFailedTurn.text, undefined, {
+                      idempotencyKey: lastFailedTurn.idempotencyKey,
+                    })
+                  }
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Retry safely
+                </Button>
+              )}
+            </div>
+          )}
+
+          {voice.voiceError && (
+            <div className="mx-3 mb-2 flex min-w-0 flex-col gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 sm:flex-row sm:items-start sm:justify-between">
+              <div className="min-w-0 break-words leading-relaxed">
+                <strong className="mr-1.5 font-bold uppercase tracking-wide text-[10px]">
+                  Voice Transcription Error:
+                </strong>
+                {voice.voiceError}
+              </div>
               <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                {voice.voiceError && !error && (
-                  <>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void voice.startListening()}
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Retry mic
+                </Button>
+                {voice.recognitionSupported &&
+                  voice.serverSttAvailable &&
+                  voice.voiceErrorCode !== 'network' && (
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={() => void voice.startListening()}
+                      onClick={() => void voice.startBrowserDictation()}
                     >
-                      <RefreshCw className="h-3 w-3" />
-                      Retry mic
+                      <Mic className="h-3 w-3" />
+                      Browser Dictation
                     </Button>
-                    {voice.mediaRecorderSupported &&
-                      (voice.voiceErrorCode === 'network' ||
-                        voice.voiceErrorCode === 'unsupported') && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() =>
-                            voice.serverRecording
-                              ? voice.stopServerRecording()
-                              : void voice.startServerRecording()
-                          }
-                        >
-                          <Mic className="h-3 w-3" />
-                          {voice.serverRecording ? 'Stop clip' : 'Server STT'}
-                        </Button>
-                      )}
-                  </>
-                )}
-                {lastFailedTurn && !streaming && error && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() =>
-                      void sendMessage(lastFailedTurn.text, undefined, {
-                        idempotencyKey: lastFailedTurn.idempotencyKey,
-                      })
-                    }
-                  >
-                    <RefreshCw className="h-3 w-3" />
-                    Retry safely
-                  </Button>
-                )}
+                  )}
+                {voice.mediaRecorderSupported &&
+                  voice.voiceErrorCode === 'network' &&
+                  voice.serverSttAvailable && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void voice.startServerRecording()}
+                    >
+                      <Mic className="h-3 w-3" />
+                      Server STT
+                    </Button>
+                  )}
               </div>
             </div>
           )}
@@ -1213,27 +1231,39 @@ export default function GenieChatPage() {
           {(voice.listening ||
             voice.serverRecording ||
             voice.transcribingServer ||
-            voice.editableTranscript) && (
+            voice.editableTranscript ||
+            voice.voiceModeNotice) && (
             <div className="mx-3 mb-2 min-w-0 rounded-xl border border-brand-200 bg-brand-50/70 p-2.5">
-              <div className="flex items-center justify-between text-[11px] font-semibold text-brand-800">
-                <span className="inline-flex items-center gap-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-brand-800">
+                <span className="inline-flex min-w-0 items-center gap-1.5">
                   {voice.listening ? (
                     <>
-                      <span className="h-2 w-2 animate-ping rounded-full bg-rose-600" />
-                      Listening ({speechLocale}) — review transcript before sending
+                      <span className="h-2 w-2 shrink-0 animate-ping rounded-full bg-rose-600" />
+                      <span className="truncate">
+                        Browser listening ({speechLocale}) — review before sending
+                      </span>
                     </>
                   ) : voice.serverRecording ? (
                     <>
-                      <span className="h-2 w-2 animate-ping rounded-full bg-amber-600" />
-                      Recording clip for server STT ({speechLocale})...
+                      <span className="h-2 w-2 shrink-0 animate-ping rounded-full bg-amber-600" />
+                      <span className="truncate">
+                        Recording ({Math.floor(voice.recordingSeconds / 60)}:
+                        {String(voice.recordingSeconds % 60).padStart(2, '0')} /{' '}
+                        {Math.floor(voice.maxDurationSeconds / 60)}:
+                        {String(voice.maxDurationSeconds % 60).padStart(2, '0')}) •{' '}
+                        {voice.serverSttProvider ?? 'server STT'} ({speechLocale})
+                      </span>
                     </>
                   ) : voice.transcribingServer ? (
                     <>
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                      Transcribing audio via server STT...
+                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                      Transcribing audio via {voice.serverSttProvider ?? 'free server STT'}...
                     </>
                   ) : (
-                    'Edit voice transcript before sending'
+                    <span className="truncate">
+                      Edit voice transcript before sending
+                      {voice.lastUsedProvider ? ` • ${voice.lastUsedProvider}` : ''}
+                    </span>
                   )}
                 </span>
                 <button
@@ -1242,9 +1272,10 @@ export default function GenieChatPage() {
                     voice.stopListening();
                     voice.stopServerRecording();
                     voice.clearVoiceError();
+                    voice.setVoiceModeNotice(null);
                     voice.setEditableTranscript('');
                   }}
-                  className="text-ink-500 hover:text-ink-800"
+                  className="shrink-0 text-ink-500 hover:text-ink-800"
                 >
                   Discard
                 </button>
@@ -1289,7 +1320,7 @@ export default function GenieChatPage() {
                 </Button>
               </div>
               <p className="mt-1 text-[10px] text-ink-500">
-                Voice recognition requires explicit confirmation words and never bypasses order preview or ₹2,000 rules.
+                Free STT only (Groq → Faster-Whisper → Browser). Voice never bypasses order preview or ₹2,000 rules.
               </p>
             </div>
           )}
@@ -1320,9 +1351,9 @@ export default function GenieChatPage() {
                   : voice.listening
                     ? 'Stop recording'
                     : voice.serverSttAvailable
-                      ? `Voice ordering (auto-uses backend ${voice.serverSttProvider ?? 'Whisper'} STT if browser fails)`
+                      ? `Voice ordering (${voice.serverSttProvider ?? 'free server STT'}${voice.serverFallbackAvailable ? ' → local fallback' : ''})`
                       : voice.recognitionSupported
-                        ? 'Voice ordering (mic)'
+                        ? 'Voice ordering (Browser Web Speech fallback)'
                         : 'Voice status & fallback'
               }
             >

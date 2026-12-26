@@ -161,11 +161,92 @@ describe('Bonus 2: Hinglish Language Detection & Constraint Normalization (22 Ut
     {
       text: 'मुझे बिना मूंगफली का तीखा खाना चाहिए',
       lang: 'hindi',
-      check: (r) => expect(r.detectedLanguage).toBe('hindi'),
+      check: (r) => {
+        expect(r.detectedLanguage).toBe('hindi');
+        expect(r.excludedAllergens).toContain('peanut');
+        expect(r.minSpiceLevel).toBe(3);
+      },
+    },
+    {
+      text: 'तीन शाकाहारी पनीर बिरयानी ३०० रुपये के अंदर ३० मिनट में',
+      lang: 'hindi',
+      check: (r) => {
+        expect(r.quantity).toBe(3);
+        expect(r.vegOnly).toBe(true);
+        expect(r.maxPriceInr).toBe(300);
+        expect(r.maxEtaMinutes).toBe(30);
+      },
+    },
+    {
+      text: 'जैन खाना बिना दूध और काजू के ४०० से कम',
+      lang: 'hindi',
+      check: (r) => {
+        expect(r.jainFriendly).toBe(true);
+        expect(r.vegOnly).toBe(true);
+        expect(r.excludedAllergens).toEqual(expect.arrayContaining(['dairy', 'tree_nut']));
+        expect(r.maxPriceInr).toBe(400);
+      },
+    },
+    {
+      text: 'बिना अंडे और चिकन के कम तीखा खाना आधे घंटे में',
+      lang: 'hindi',
+      check: (r) => {
+        expect(r.vegOnly).toBe(true);
+        expect(r.excludedAllergens).toContain('egg');
+        expect(r.excludedIngredients).toContain('chicken');
+        expect(r.maxSpiceLevel).toBe(2);
+        expect(r.maxEtaMinutes).toBe(30);
+      },
+    },
+    {
+      text: 'मुझे सोया और ग्लूटेन से एलर्जी है, ऑर्डर कर दो',
+      lang: 'hindi',
+      check: (r) => {
+        expect(r.excludedAllergens).toEqual(expect.arrayContaining(['soy', 'gluten']));
+        // Auxiliary verb "दो" in "कर दो" must NOT be parsed as quantity 2
+        expect(r.quantity).toBeNull();
+      },
+    },
+    {
+      text: 'मुझे spicy paneer चाहिए under 300 रुपये बिना मूंगफली के',
+      lang: 'hinglish',
+      check: (r) => {
+        expect(r.detectedLanguage).toBe('hinglish');
+        expect(r.minSpiceLevel).toBe(3);
+        expect(r.maxPriceInr).toBe(300);
+        expect(r.excludedAllergens).toContain('peanut');
+      },
+    },
+    {
+      text: 'झींगा नहीं चाहिए, दो मसाला डोसा कार्ट में डाल दो',
+      lang: 'hindi',
+      check: (r) => {
+        expect(r.excludedAllergens).toContain('shellfish');
+        expect(r.quantity).toBe(2);
+        expect(r.intentSignals.wantsCartAdd).toBe(true);
+      },
+    },
+    {
+      text: 'कम तीखा खाना चार सो रुपये तक और बिना, मुंगफली',
+      lang: 'hindi',
+      check: (r) => {
+        expect(r.maxSpiceLevel).toBe(2);
+        expect(r.maxPriceInr).toBe(400);
+        expect(r.excludedAllergens).toContain('peanut');
+      },
+    },
+    {
+      text: 'Show veg dinner options under Rs. 400 within 30 minutes',
+      lang: 'english',
+      check: (r) => {
+        expect(r.vegOnly).toBe(true);
+        expect(r.maxPriceInr).toBe(400);
+        expect(r.maxEtaMinutes).toBe(30);
+      },
     },
   ];
 
-  it('parses all 23 English/Hindi/Hinglish utterances deterministically', () => {
+  it('parses all 31 English/Hindi/Hinglish/Devanagari utterances deterministically', () => {
     for (const u of utterances) {
       expect(detectMessageLanguage(u.text)).toBe(u.lang);
       const parsed = extractNormalizedFoodConstraints(u.text);
@@ -223,10 +304,12 @@ describe('Bonus 2: Hinglish Language Detection & Constraint Normalization (22 Ut
 });
 
 describe('Bonus 1: Voice Transcript Security & Confirmation Rules', () => {
-  it('accepts unambiguous spoken approval in English and Hinglish', () => {
+  it('accepts unambiguous spoken approval in English, Hinglish, and Devanagari Hindi', () => {
     expect(evaluateVoiceTranscriptApproval('yes').isExplicitApproval).toBe(true);
     expect(evaluateVoiceTranscriptApproval('Confirm order!').isExplicitApproval).toBe(true);
     expect(evaluateVoiceTranscriptApproval('Haan order kar do').isExplicitApproval).toBe(true);
+    expect(evaluateVoiceTranscriptApproval('हाँ ऑर्डर कर दो।').isExplicitApproval).toBe(true);
+    expect(evaluateVoiceTranscriptApproval('कन्फर्म').isExplicitApproval).toBe(true);
   });
 
   it('rejects ambiguous, noisy, hedged, or partial voice transcripts as order confirmation', () => {
@@ -235,6 +318,9 @@ describe('Bonus 1: Voice Transcript Security & Confirmation Rules', () => {
       '   ',
       'maybe yes',
       'shayad haan kar do',
+      'शायद हाँ कर दो',
+      'हाँ लेकिन रुको बदलो',
+      'पता नहीं देखते हैं',
       'probably ok...',
       'yes wait change it to idli',
       'umm proceed I guess',
@@ -245,8 +331,8 @@ describe('Bonus 1: Voice Transcript Security & Confirmation Rules', () => {
     }
   });
 
-  it('recognizes explicit voice cancellations and blocks approval', () => {
-    for (const cancel of ['no', 'cancel', 'mat karo', 'ruko']) {
+  it('recognizes explicit voice cancellations in English, Hinglish, and Hindi', () => {
+    for (const cancel of ['no', 'cancel', 'mat karo', 'ruko', 'नहीं', 'रद्द', 'कैंसल']) {
       const res = evaluateVoiceTranscriptApproval(cancel);
       expect(res.isExplicitApproval).toBe(false);
       expect(res.isCancellation).toBe(true);

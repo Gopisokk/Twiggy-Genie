@@ -29,8 +29,31 @@ export type VoiceErrorCode =
   | 'no-speech'
   | 'unsupported'
   | 'audio'
+  | 'quota'
+  | 'rate-limit'
+  | 'duration'
+  | 'size'
   | 'server-stt'
   | null;
+
+interface VoiceStatusResponse {
+  serverSttAvailable: boolean;
+  primaryProvider?: string | null;
+  provider: string | null;
+  model?: string | null;
+  fallbackAvailable?: boolean;
+  fallbackProvider?: string | null;
+  maxFileSizeBytes?: number;
+  maxDurationSeconds?: number;
+}
+
+interface TranscribeResponse {
+  transcript: string;
+  provider: string;
+  model?: string;
+  fallbackUsed?: boolean;
+  notice?: string | null;
+}
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -42,6 +65,13 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
+/**
+ * Strictly free voice capture priority:
+ *   1) Groq Free API (whisper-large-v3-turbo) via authenticated /api/voice/transcribe
+ *   2) Self-hosted Faster-Whisper via STT_API_URL (automatic backend fallback on Groq 429/outage)
+ *   3) Browser Web Speech API (client-side fallback when server STT is absent/unavailable)
+ * Never calls paid OpenAI/Google/Sarvam STT and never bypasses explicit order confirmation.
+ */
 export function useVoiceMode(
   speechLang: 'en-IN' | 'hi-IN' = 'en-IN',
   sttLanguage: PreferredLanguage = 'auto',
@@ -50,10 +80,16 @@ export function useVoiceMode(
   const [mediaRecorderSupported, setMediaRecorderSupported] = useState(false);
   const [serverSttAvailable, setServerSttAvailable] = useState(false);
   const [serverSttProvider, setServerSttProvider] = useState<string | null>(null);
+  const [serverSttModel, setServerSttModel] = useState<string | null>(null);
+  const [serverFallbackAvailable, setServerFallbackAvailable] = useState(false);
+  const [maxFileSizeBytes, setMaxFileSizeBytes] = useState(5 * 1024 * 1024);
+  const [maxDurationSeconds, setMaxDurationSeconds] = useState(60);
+  const [lastUsedProvider, setLastUsedProvider] = useState<string | null>(null);
   const [voiceModeNotice, setVoiceModeNotice] = useState<string | null>(null);
   const [ttsSupported, setTtsSupported] = useState(false);
   const [listening, setListening] = useState(false);
   const [serverRecording, setServerRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [transcribingServer, setTranscribingServer] = useState(false);
   const [interimTranscript, setInterimTranscript] = useState('');
   const [editableTranscript, setEditableTranscript] = useState('');
@@ -66,9 +102,12 @@ export function useVoiceMode(
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
-  const browserSpeechBlockedRef = useRef(false);
+  const recordingStartRef = useRef<number>(0);
+  const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const serverSttAvailableRef = useRef(false);
   const mediaRecorderSupportedRef = useRef(false);
+  const maxFileSizeRef = useRef(5 * 1024 * 1024);
+  const maxDurationRef = useRef(60);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -84,14 +123,23 @@ export function useVoiceMode(
     mediaRecorderSupportedRef.current = mrOk;
     setTtsSupported('speechSynthesis' in window);
 
-    // Probe backend STT health cleanly so embedded webviews auto-fallback seamlessly
-    void apiFetch<{ serverSttAvailable: boolean; provider: string | null }>(
-      '/api/voice/status',
-    )
+    // Probe authenticated-free backend STT status so priority order matches Groq -> Faster-Whisper -> Browser
+    void apiFetch<VoiceStatusResponse>('/api/voice/status')
       .then((res) => {
-        setServerSttAvailable(Boolean(res.serverSttAvailable));
-        serverSttAvailableRef.current = Boolean(res.serverSttAvailable);
-        setServerSttProvider(res.provider ?? null);
+        const available = Boolean(res.serverSttAvailable);
+        setServerSttAvailable(available);
+        serverSttAvailableRef.current = available;
+        setServerSttProvider(res.provider ?? res.primaryProvider ?? null);
+        setServerSttModel(res.model ?? null);
+        setServerFallbackAvailable(Boolean(res.fallbackAvailable));
+        if (typeof res.maxFileSizeBytes === 'number' && res.maxFileSizeBytes > 0) {
+          setMaxFileSizeBytes(res.maxFileSizeBytes);
+          maxFileSizeRef.current = res.maxFileSizeBytes;
+        }
+        if (typeof res.maxDurationSeconds === 'number' && res.maxDurationSeconds > 0) {
+          setMaxDurationSeconds(res.maxDurationSeconds);
+          maxDurationRef.current = res.maxDurationSeconds;
+        }
       })
       .catch(() => {
         setServerSttAvailable(false);
@@ -102,6 +150,13 @@ export function useVoiceMode(
   const clearVoiceError = useCallback(() => {
     setVoiceError(null);
     setVoiceErrorCode(null);
+  }, []);
+
+  const clearRecordingTimer = useCallback(() => {
+    if (recordingTimerRef.current) {
+      clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
   }, []);
 
   const releaseMicStream = useCallback(() => {
@@ -124,12 +179,22 @@ export function useVoiceMode(
     setInterimTranscript('');
   }, []);
 
-  // Optional MediaRecorder fallback -> POST /api/voice/transcribe (local faster-whisper / Groq / Gemini)
+  const stopServerRecording = useCallback(() => {
+    clearRecordingTimer();
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      recorderRef.current.stop();
+    }
+    recorderRef.current = null;
+  }, [clearRecordingTimer]);
+
+  // Primary MediaRecorder capture -> POST /api/voice/transcribe (Groq Free -> Faster-Whisper fallback)
   const startServerRecording = useCallback(async () => {
     clearVoiceError();
     if (!mediaRecorderSupportedRef.current) {
       setVoiceErrorCode('unsupported');
-      setVoiceError('Audio recording is not supported in this browser. Type your request directly.');
+      setVoiceError(
+        'Audio recording (MediaRecorder) is not supported in this browser. Type your request directly.',
+      );
       return;
     }
 
@@ -140,54 +205,99 @@ export function useVoiceMode(
 
       const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
         ? 'audio/webm;codecs=opus'
-        : MediaRecorder.isTypeSupported('audio/ogg')
-          ? 'audio/ogg'
-          : 'audio/webm';
+        : MediaRecorder.isTypeSupported('audio/ogg;codecs=opus')
+          ? 'audio/ogg;codecs=opus'
+          : MediaRecorder.isTypeSupported('audio/ogg')
+            ? 'audio/ogg'
+            : 'audio/webm';
       const recorder = new MediaRecorder(stream, { mimeType });
       recorderRef.current = recorder;
+      recordingStartRef.current = Date.now();
+      setRecordingSeconds(0);
 
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
       };
+
       recorder.onstop = () => {
+        clearRecordingTimer();
         setServerRecording(false);
         releaseMicStream();
-        const blob = new Blob(audioChunksRef.current, { type: mimeType.split(';')[0] ?? 'audio/webm' });
+        const durationMs = Math.max(0, Date.now() - recordingStartRef.current);
+        const blob = new Blob(audioChunksRef.current, {
+          type: mimeType.split(';')[0] ?? 'audio/webm',
+        });
         audioChunksRef.current = [];
+
         if (blob.size < 200) {
           setVoiceErrorCode('no-speech');
-          setVoiceError('Recorded audio clip was too short. Try again or type manually.');
+          setVoiceError(
+            'Recorded audio clip was empty or too short. Hold/speak clearly and try again.',
+          );
           return;
         }
+        if (blob.size > maxFileSizeRef.current) {
+          setVoiceErrorCode('size');
+          setVoiceError(
+            `Recording exceeded the ${Math.round(maxFileSizeRef.current / (1024 * 1024))} MB limit. Record a shorter message.`,
+          );
+          return;
+        }
+
         setTranscribingServer(true);
         void (async () => {
           try {
             const buf = await blob.arrayBuffer();
             const audioBase64 = arrayBufferToBase64(buf);
-            const res = await apiFetch<{ transcript: string }>('/api/voice/transcribe', {
+            const res = await apiFetch<TranscribeResponse>('/api/voice/transcribe', {
               method: 'POST',
               body: JSON.stringify({
                 audioBase64,
                 mimeType: blob.type || 'audio/webm',
                 language: sttLanguage,
+                durationMs,
               }),
             });
-            if (res.transcript.trim()) {
+            setLastUsedProvider(
+              res.model ? `${res.provider} (${res.model})` : res.provider,
+            );
+            if (res.notice) {
+              setVoiceModeNotice(res.notice);
+            } else {
               setVoiceModeNotice(null);
+            }
+            if (res.transcript.trim()) {
               setEditableTranscript((prev) =>
                 prev ? `${prev} ${res.transcript.trim()}` : res.transcript.trim(),
               );
             } else {
               setVoiceErrorCode('no-speech');
-              setVoiceError('No clear speech recognized in clip. Please retry or edit manually.');
+              setVoiceError(
+                'No clear speech recognized (silent or noisy audio). Please retry or edit text manually.',
+              );
             }
           } catch (err) {
-            setVoiceErrorCode('server-stt');
-            setVoiceError(
-              err instanceof ApiClientError
-                ? err.message
-                : 'Server speech-to-text failed. Please type or edit your message manually.',
-            );
+            if (err instanceof ApiClientError) {
+              if (err.code === 'STT_QUOTA_EXCEEDED') {
+                setVoiceErrorCode('quota');
+              } else if (err.code === 'STT_RATE_LIMITED') {
+                setVoiceErrorCode('rate-limit');
+              } else if (err.code === 'STT_DURATION_EXCEEDED') {
+                setVoiceErrorCode('duration');
+              } else if (err.code === 'STT_INVALID_AUDIO_SIZE') {
+                setVoiceErrorCode('size');
+              } else if (err.code === 'STT_EMPTY_AUDIO') {
+                setVoiceErrorCode('no-speech');
+              } else {
+                setVoiceErrorCode('server-stt');
+              }
+              setVoiceError(err.message);
+            } else {
+              setVoiceErrorCode('server-stt');
+              setVoiceError(
+                'Voice transcription failed (separate from Genie LLM chat). Your cart and chat are preserved.',
+              );
+            }
           } finally {
             setTranscribingServer(false);
           }
@@ -196,44 +306,46 @@ export function useVoiceMode(
 
       recorder.start();
       setServerRecording(true);
+      setVoiceModeNotice(
+        `Recording via ${serverSttProvider ?? 'server STT'}${serverSttModel ? ` (${serverSttModel})` : ''} for ${speechLang} — max ${maxDurationRef.current}s.`,
+      );
+
+      recordingTimerRef.current = setInterval(() => {
+        const elapsed = Math.floor((Date.now() - recordingStartRef.current) / 1000);
+        setRecordingSeconds(elapsed);
+        if (elapsed >= maxDurationRef.current) {
+          setVoiceModeNotice(
+            `Reached ${maxDurationRef.current}s recording cap — stopping and transcribing automatically.`,
+          );
+          stopServerRecording();
+        }
+      }, 250);
     } catch {
+      clearRecordingTimer();
       releaseMicStream();
       setVoiceErrorCode('permission');
       setVoiceError(
-        'Microphone access was denied or unavailable. Grant mic permission to record audio.',
+        'Microphone access was denied or unavailable. Grant mic permission in browser settings, then retry.',
       );
     }
-  }, [clearVoiceError, releaseMicStream, sttLanguage]);
+  }, [
+    clearRecordingTimer,
+    clearVoiceError,
+    releaseMicStream,
+    serverSttModel,
+    serverSttProvider,
+    speechLang,
+    stopServerRecording,
+    sttLanguage,
+  ]);
 
-  const stopServerRecording = useCallback(() => {
-    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-      recorderRef.current.stop();
-    }
-    recorderRef.current = null;
-  }, []);
-
-  const startListening = useCallback(async () => {
+  // Fallback #3: Browser Web Speech API (used when server STT is absent/exhausted or explicitly selected)
+  const startBrowserDictation = useCallback(async () => {
     clearVoiceError();
-    setVoiceModeNotice(null);
-
-    // If local/server Whisper STT is healthy and browser speech previously failed or is unavailable,
-    // route straight to MediaRecorder -> POST /api/voice/transcribe (zero network errors!)
-    if (
-      serverSttAvailableRef.current &&
-      mediaRecorderSupportedRef.current &&
-      (!recognitionSupported || browserSpeechBlockedRef.current)
-    ) {
-      setVoiceModeNotice(
-        `Recording via backend STT (${serverSttProvider ?? 'local-whisper'}, ${speechLang}) — click Stop when done.`,
-      );
-      await startServerRecording();
-      return;
-    }
-
     if (!recognitionSupported || typeof window === 'undefined') {
       setVoiceErrorCode('unsupported');
       setVoiceError(
-        'Browser speech recognition is unavailable here. Use Google Chrome / Microsoft Edge for live dictation, start local Whisper STT (scripts/local-stt-server.py), or type your message directly.',
+        'Browser speech recognition is unavailable here. Use Google Chrome / Microsoft Edge, configure Groq Free or Faster-Whisper STT on the server, or type manually.',
       );
       return;
     }
@@ -245,7 +357,7 @@ export function useVoiceMode(
       } catch {
         setVoiceErrorCode('permission');
         setVoiceError(
-          'Microphone access was denied or no microphone was found. Please grant mic permission in browser settings and retry.',
+          'Microphone access was denied or no microphone was found. Please grant mic permission and retry.',
         );
         return;
       }
@@ -264,6 +376,7 @@ export function useVoiceMode(
     rec.continuous = false;
     recognitionRef.current = rec;
     setListening(true);
+    setLastUsedProvider(`browser-speech (${speechLang})`);
     setInterimTranscript('');
 
     rec.onresult = (event) => {
@@ -291,47 +404,31 @@ export function useVoiceMode(
       const code = event?.error ?? 'unknown';
       setListening(false);
       if (code === 'network') {
-        browserSpeechBlockedRef.current = true;
-        // Seamless auto-fallback to backend Whisper STT when healthy!
-        if (serverSttAvailableRef.current && mediaRecorderSupportedRef.current) {
-          setVoiceModeNotice(
-            `Browser speech service unreachable — switched automatically to backend STT (${serverSttProvider ?? 'local-whisper'}, ${speechLang}). Speak now, then click Stop.`,
-          );
-          void startServerRecording();
-          return;
-        }
         setVoiceErrorCode('network');
         setVoiceError(
-          `Browser speech recognition (${speechLang}) could not reach the speech service (network error — common in embedded webviews, Brave, or restricted networks). Open http://localhost:3000/chat in Chrome/Edge, start local backend STT (scripts/local-stt-server.py), or type/edit Hindi/Hinglish/English below.`,
+          `Browser speech recognition (${speechLang}) could not reach its speech service (network error — common in embedded webviews or Brave). Configure free Groq Whisper (GROQ_API_KEY) or Faster-Whisper (scripts/local-stt-server.py), or type/edit below.`,
         );
       } else if (code === 'not-allowed' || code === 'service-not-allowed') {
         setVoiceErrorCode('permission');
         setVoiceError(
-          'Microphone permission denied. Allow microphone access in your browser site settings, then retry.',
+          'Microphone permission denied. Allow microphone access in browser site settings, then retry.',
         );
       } else if (code === 'no-speech') {
         setVoiceErrorCode('no-speech');
         setVoiceError(
-          'No speech detected. Speak clearly closer to the mic, retry, or type your request manually.',
+          'No speech detected. Speak clearly closer to the mic, retry, or type manually.',
         );
       } else if (code === 'audio-capture') {
         setVoiceErrorCode('audio');
         setVoiceError('No working microphone input device detected.');
       } else if (code === 'language-not-supported') {
-        if (serverSttAvailableRef.current && mediaRecorderSupportedRef.current) {
-          setVoiceModeNotice(
-            `Browser locale ${speechLang} unsupported — switched to backend STT (${serverSttProvider ?? 'local-whisper'}).`,
-          );
-          void startServerRecording();
-          return;
-        }
         setVoiceErrorCode('unsupported');
         setVoiceError(
-          `Selected voice locale (${speechLang}) is not supported by this browser. Try switching to en-IN or using manual text.`,
+          `Selected browser voice locale (${speechLang}) is unsupported. Switch to server STT or en-IN.`,
         );
       } else if (code !== 'aborted') {
         setVoiceErrorCode('audio');
-        setVoiceError(`Speech recognition stopped (${code}). You can retry or edit text manually.`);
+        setVoiceError(`Browser speech recognition stopped (${code}). Retry or edit manually.`);
       }
     };
 
@@ -345,14 +442,22 @@ export function useVoiceMode(
       rec.start();
     } catch {
       setListening(false);
-      if (serverSttAvailableRef.current && mediaRecorderSupportedRef.current) {
-        void startServerRecording();
-        return;
-      }
       setVoiceErrorCode('audio');
-      setVoiceError('Could not start browser speech recognizer. Please retry or type manually.');
+      setVoiceError('Could not start browser speech recognizer. Retry or type manually.');
     }
-  }, [clearVoiceError, recognitionSupported, serverSttProvider, speechLang, startServerRecording]);
+  }, [clearVoiceError, recognitionSupported, speechLang]);
+
+  // Unified entry point following strict free priority:
+  //   Groq Free -> Faster-Whisper (server /api/voice/transcribe) -> Browser Web Speech API
+  const startListening = useCallback(async () => {
+    clearVoiceError();
+    setVoiceModeNotice(null);
+    if (serverSttAvailableRef.current && mediaRecorderSupportedRef.current) {
+      await startServerRecording();
+      return;
+    }
+    await startBrowserDictation();
+  }, [clearVoiceError, startBrowserDictation, startServerRecording]);
 
   const speak = useCallback(
     (text: string, overrideLang?: 'en-IN' | 'hi-IN') => {
@@ -394,6 +499,7 @@ export function useVoiceMode(
 
   useEffect(() => {
     return () => {
+      clearRecordingTimer();
       if (recognitionRef.current) {
         try {
           recognitionRef.current.abort();
@@ -413,18 +519,24 @@ export function useVoiceMode(
         window.speechSynthesis.cancel();
       }
     };
-  }, [releaseMicStream]);
+  }, [clearRecordingTimer, releaseMicStream]);
 
   return {
     recognitionSupported,
     mediaRecorderSupported,
     serverSttAvailable,
     serverSttProvider,
+    serverSttModel,
+    serverFallbackAvailable,
+    maxFileSizeBytes,
+    maxDurationSeconds,
+    lastUsedProvider,
     voiceModeNotice,
     setVoiceModeNotice,
     ttsSupported,
     listening,
     serverRecording,
+    recordingSeconds,
     transcribingServer,
     interimTranscript,
     editableTranscript,
@@ -437,6 +549,7 @@ export function useVoiceMode(
     setTtsEnabled,
     ttsStatus,
     startListening,
+    startBrowserDictation,
     stopListening,
     startServerRecording,
     stopServerRecording,

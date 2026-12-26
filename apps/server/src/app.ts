@@ -107,6 +107,13 @@ export async function buildServer(): Promise<FastifyInstance> {
         requestId: request.id,
       });
     }
+    if (fastifyErr.code === 'FST_ERR_CTP_BODY_TOO_LARGE' || fastifyErr.statusCode === 413) {
+      return reply.status(413).send({
+        error: 'STT_INVALID_AUDIO_SIZE',
+        message: 'Uploaded payload exceeds the maximum allowed size.',
+        requestId: request.id,
+      });
+    }
 
     const safe = toSafeErrorPayload(error);
     if (safe.statusCode >= 500) {

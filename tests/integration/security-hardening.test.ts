@@ -255,12 +255,15 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
 
     // Unconfigured server-side STT returns honest false on /api/voice/status & 503 STT_UNCONFIGURED on transcribe
     delete process.env.STT_API_URL;
-    delete process.env.STT_PROVIDER;
+    delete process.env.GROQ_API_KEY;
+    delete process.env.GROQ_STT_API_URL;
+    delete process.env.STT_RATE_LIMIT;
     const statusUnconfigured = await fetch(`${baseUrl}/api/voice/status`);
     expect(statusUnconfigured.status).toBe(200);
     expect((await statusUnconfigured.json()) as { serverSttAvailable: boolean }).toMatchObject({
       serverSttAvailable: false,
       provider: null,
+      paidProvidersDisabled: true,
     });
 
     const sttRes = await fetch(`${baseUrl}/api/voice/transcribe`, {
@@ -270,7 +273,7 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({
-        audioBase64: Buffer.from('fake-webm-audio-bytes-for-unconfigured-check').toString('base64'),
+        audioBase64: Buffer.alloc(300, 1).toString('base64'),
         mimeType: 'audio/webm',
         language: 'hindi',
       }),
@@ -278,6 +281,53 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
     expect(sttRes.status).toBe(503);
     const sttJson = (await sttRes.json()) as { error?: string };
     expect(sttJson.error).toBe('STT_UNCONFIGURED');
+
+    // Empty audio -> 400 STT_EMPTY_AUDIO
+    const emptyRes = await fetch(`${baseUrl}/api/voice/transcribe`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        audioBase64: Buffer.from('tiny').toString('base64'),
+        mimeType: 'audio/webm',
+        language: 'english',
+      }),
+    });
+    expect(emptyRes.status).toBe(400);
+    expect(((await emptyRes.json()) as { error?: string }).error).toBe('STT_EMPTY_AUDIO');
+
+    // Spoofed WAV claiming 65s real header duration despite client durationMs=1000 -> 400 STT_DURATION_EXCEEDED
+    const longWavHeader = Buffer.alloc(244, 0);
+    longWavHeader.write('RIFF', 0, 'ascii');
+    longWavHeader.writeUInt32LE(236, 4);
+    longWavHeader.write('WAVE', 8, 'ascii');
+    longWavHeader.write('fmt ', 12, 'ascii');
+    longWavHeader.writeUInt32LE(16, 16);
+    longWavHeader.writeUInt16LE(1, 20); // PCM
+    longWavHeader.writeUInt16LE(1, 22); // mono
+    longWavHeader.writeUInt32LE(16000, 24); // sampleRate
+    longWavHeader.writeUInt32LE(32000, 28); // byteRate = 32KB/s
+    longWavHeader.writeUInt16LE(2, 32); // blockAlign
+    longWavHeader.writeUInt16LE(16, 34); // bitsPerSample
+    longWavHeader.write('data', 36, 'ascii');
+    longWavHeader.writeUInt32LE(32000 * 65, 40); // 65 seconds
+    const durRes = await fetch(`${baseUrl}/api/voice/transcribe`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        audioBase64: longWavHeader.toString('base64'),
+        mimeType: 'audio/wav',
+        language: 'english',
+        durationMs: 1000,
+      }),
+    });
+    expect(durRes.status).toBe(400);
+    expect(((await durRes.json()) as { error?: string }).error).toBe('STT_DURATION_EXCEEDED');
 
     // Configured but unreachable STT endpoint reports offline honestly and returns 503 STT_UNAVAILABLE
     process.env.STT_API_URL = 'http://127.0.0.1:1/audio/transcriptions';
@@ -295,7 +345,7 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          audioBase64: Buffer.from('mock-audio-bytes-dead-port-check').toString('base64'),
+          audioBase64: Buffer.alloc(300, 2).toString('base64'),
           mimeType: 'audio/webm',
           language: 'english',
         }),
@@ -306,10 +356,11 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
       delete process.env.STT_API_URL;
     }
 
-    // Configured STT server: verifies /api/voice/status health, Hindi Devanagari preservation, Hinglish, English & voice safety gate
+    // Configured STT server + Groq Free primary priority chain test
     const { createServer } = await import('node:http');
     let nextTranscript = 'मुझे बिना मूंगफली का तीखा पनीर खाना चाहिए';
     let lastLanguageField = '';
+    let groqStatus = 200;
     const sttMock = createServer((req, res) => {
       if (req.method === 'GET' && req.url === '/health') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -332,8 +383,22 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
         res.end(JSON.stringify({ text: nextTranscript }));
       });
     });
+    const groqMock = createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        if (groqStatus === 429) {
+          res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '17' });
+          res.end(JSON.stringify({ error: { message: 'rate limit' } }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ text: 'groq primary ok spicy veg under 300' }));
+      });
+    });
     await new Promise<void>((resolve) => sttMock.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => groqMock.listen(0, '127.0.0.1', resolve));
     const sttAddr = sttMock.address() as { port: number };
+    const groqAddr = groqMock.address() as { port: number };
     process.env.STT_API_URL = `http://127.0.0.1:${sttAddr.port}/audio/transcriptions`;
     try {
       const statusOk = await fetch(`${baseUrl}/api/voice/status`);
@@ -351,7 +416,7 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          audioBase64: Buffer.from('mock-hindi-audio-bytes-012345').toString('base64'),
+          audioBase64: Buffer.alloc(300, 3).toString('base64'),
           mimeType: 'audio/webm',
           language: 'hindi',
         }),
@@ -378,7 +443,7 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          audioBase64: Buffer.from('mock-hinglish-audio-bytes-012345').toString('base64'),
+          audioBase64: Buffer.alloc(300, 4).toString('base64'),
           mimeType: 'audio/webm',
           language: 'hinglish',
         }),
@@ -403,7 +468,7 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          audioBase64: Buffer.from('mock-en-audio-bytes-012345').toString('base64'),
+          audioBase64: Buffer.alloc(300, 5).toString('base64'),
           mimeType: 'audio/webm',
           language: 'english',
         }),
@@ -415,9 +480,127 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
       expect(lastLanguageField).toBe('en');
       expect(enJson.detectedLanguage).toBe('english');
       expect(enJson.voiceLocale).toBe('en-IN');
+
+      // Priority 1 Groq Free API + automatic fallback on 429 to Faster-Whisper
+      process.env.GROQ_API_KEY = 'gsk_test_only_never_real';
+      process.env.GROQ_STT_API_URL = `http://127.0.0.1:${groqAddr.port}/audio/transcriptions`;
+      const groqStatusView = await (await fetch(`${baseUrl}/api/voice/status`)).json();
+      expect(groqStatusView).toMatchObject({
+        serverSttAvailable: true,
+        primaryProvider: 'groq',
+        model: 'whisper-large-v3-turbo',
+        fallbackAvailable: true,
+        fallbackProvider: 'local-faster-whisper',
+      });
+
+      const groqPrimaryRes = await fetch(`${baseUrl}/api/voice/transcribe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          audioBase64: Buffer.alloc(300, 6).toString('base64'),
+          mimeType: 'audio/webm',
+          language: 'english',
+        }),
+      });
+      expect(groqPrimaryRes.status).toBe(200);
+      expect(await groqPrimaryRes.json()).toMatchObject({
+        provider: 'groq',
+        fallbackUsed: false,
+      });
+
+      // Groq 429 with local fallback active -> succeeds transparently via local-faster-whisper
+      groqStatus = 429;
+      const fallbackRes = await fetch(`${baseUrl}/api/voice/transcribe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          audioBase64: Buffer.alloc(300, 7).toString('base64'),
+          mimeType: 'audio/webm',
+          language: 'english',
+        }),
+      });
+      expect(fallbackRes.status).toBe(200);
+      expect(await fallbackRes.json()).toMatchObject({
+        provider: 'local-faster-whisper',
+        fallbackUsed: true,
+        primaryProvider: 'groq',
+        primaryErrorCode: 'STT_QUOTA_EXCEEDED',
+      });
+
+      // Groq 429 WITHOUT local fallback -> distinct 429 STT_QUOTA_EXCEEDED (never LLM quota!)
+      delete process.env.STT_API_URL;
+      const quotaOnlyRes = await fetch(`${baseUrl}/api/voice/transcribe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          audioBase64: Buffer.alloc(300, 8).toString('base64'),
+          mimeType: 'audio/webm',
+          language: 'english',
+        }),
+      });
+      expect(quotaOnlyRes.status).toBe(429);
+      expect(quotaOnlyRes.headers.get('retry-after')).toBe('17');
+      expect(await quotaOnlyRes.json()).toMatchObject({
+        error: 'STT_QUOTA_EXCEEDED',
+        source: 'stt',
+        primaryProvider: 'groq',
+      });
+
+      // Per-user STT rate limit strictly keyed by authenticated userId
+      process.env.STT_RATE_LIMIT = '1';
+      const { token: userBToken } = await createEvalUserToken({
+        diet: 'veg',
+        allergens: [],
+        city: 'Bengaluru',
+      });
+      const rlBlocked = await fetch(`${baseUrl}/api/voice/transcribe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          audioBase64: Buffer.alloc(300, 9).toString('base64'),
+          mimeType: 'audio/webm',
+        }),
+      });
+      expect(rlBlocked.status).toBe(429);
+      expect(await rlBlocked.json()).toMatchObject({
+        error: 'STT_RATE_LIMITED',
+        source: 'stt',
+      });
+
+      // Separate user B is unaffected by user A's STT bucket (reaches Groq 429, not 429 STT_RATE_LIMITED)
+      const userBRes = await fetch(`${baseUrl}/api/voice/transcribe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${userBToken}`,
+        },
+        body: JSON.stringify({
+          audioBase64: Buffer.alloc(300, 9).toString('base64'),
+          mimeType: 'audio/webm',
+        }),
+      });
+      expect(await userBRes.json()).toMatchObject({
+        error: 'STT_QUOTA_EXCEEDED',
+      });
     } finally {
       delete process.env.STT_API_URL;
+      delete process.env.GROQ_API_KEY;
+      delete process.env.GROQ_STT_API_URL;
+      delete process.env.STT_RATE_LIMIT;
       await new Promise<void>((resolve) => sttMock.close(() => resolve()));
+      await new Promise<void>((resolve) => groqMock.close(() => resolve()));
     }
   });
 });

@@ -74,7 +74,7 @@ Every SSE event on `POST /api/chat` (`phase`, `tool_start`, `tool_trace`, `delta
 | Streamable HTTP MCP (`/mcp`, 8 Zod-typed tools, Origin/Host checks, session TTL/limits) | **Genuinely integrated** |
 | Argon2id auth, SHA-256 opaque tokens, route rate limits, SSE allowlist | **Genuinely integrated** |
 | Open-Meteo city weather lookup & caching | **Genuinely integrated** (honest `unavailable` fallback) |
-| Geocoding (`GEOCODER_API_URL`) & Server-side STT (`STT_API_URL` / local `scripts/local-stt-server.py` `faster-whisper` / opt-in Groq or Gemini) | **Optional pluggable** (auto-fallback via `GET /api/voice/status`; honest `503 STT_UNCONFIGURED` / `503 STT_UNAVAILABLE` when unset/offline) |
+| Geocoding (`GEOCODER_API_URL`) & Free-Only STT Chain (`GROQ_API_KEY` `whisper-large-v3-turbo` → `STT_API_URL` Faster-Whisper → Browser Web Speech; optional experimental `local-indicconformer-stt-server.py`) | **Free-only pluggable** (no Sarvam/paid OpenAI/paid Google STT; `5 MB` / `60 s` / `20 req/min/user` server limits; honest `503 STT_UNCONFIGURED` / `429 STT_QUOTA_EXCEEDED`) |
 | Delivery rider dispatch & lifecycle (`PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED`) | **Simulated** (`ORDER_SIM_STEP_MS` DB polling loop) |
 | Street-level ETA when coordinates/geocoder absent | **Approximate city-centre fallback** (`coordinateSource: CITY_CENTRE_FALLBACK`) |
 
