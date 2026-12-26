@@ -138,6 +138,8 @@ export default function GenieChatPage() {
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [agentState, setAgentState] = useState<AgentState>('IDLE');
   const [livePhase, setLivePhase] = useState<string | null>(null);
+  const [providerNotice, setProviderNotice] = useState<string | null>(null);
+  const [modelSwitches, setModelSwitches] = useState(0);
   const [localCart, setLocalCart] = useState<CartOutput | null>(null);
   const [localPreview, setLocalPreview] = useState<PreviewOrderOutput | null>(null);
   const [trackedOrders, setTrackedOrders] = useState<OrderOutput[]>([]);
@@ -405,6 +407,7 @@ export default function GenieChatPage() {
   ) => {
     if ((!text.trim() && !action) || streaming) return;
     setError(null);
+    setProviderNotice(null);
     setLastFailedTurn(null);
     setStreaming(true);
     setLivePhase('Understanding your request');
@@ -510,6 +513,18 @@ export default function GenieChatPage() {
             setLivePhase(payload.label);
           } else if (eventName === 'state' && typeof payload.state === 'string') {
             setAgentState(payload.state as AgentState);
+          } else if (eventName === 'text_reset') {
+            accumulatedText = '';
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantMsgId ? { ...m, content: '' } : m)),
+            );
+          } else if (eventName === 'provider_switch') {
+            if (typeof payload.userMessage === 'string') {
+              setProviderNotice(payload.userMessage);
+            }
+            if (typeof payload.switchCount === 'number') {
+              setModelSwitches((prev) => prev + 1);
+            }
           } else if (eventName === 'text_delta' && typeof payload.delta === 'string') {
             accumulatedText += payload.delta;
             setMessages((prev) =>
@@ -546,6 +561,9 @@ export default function GenieChatPage() {
             }
             if (typeof payload.state === 'string') {
               setAgentState(payload.state as AgentState);
+            }
+            if (typeof payload.modelSwitches === 'number') {
+              setModelSwitches(payload.modelSwitches);
             }
             if (typeof payload.reply === 'string' && !accumulatedText) {
               accumulatedText = payload.reply;
@@ -1155,6 +1173,23 @@ export default function GenieChatPage() {
             })}
             <div ref={messagesEndRef} />
           </div>
+
+          {/* Friendly Provider Failover Notice (no raw provider errors/keys shown) */}
+          {providerNotice && (
+            <div className="mx-3 mb-2 flex items-center justify-between gap-2 rounded-xl border border-brand-200 bg-brand-50 px-3 py-2 text-xs text-brand-900">
+              <span>
+                {providerNotice}
+                {modelSwitches > 0 ? ` (${modelSwitches} switch${modelSwitches === 1 ? '' : 'es'} in chat)` : ''}
+              </span>
+              <button
+                type="button"
+                onClick={() => setProviderNotice(null)}
+                className="shrink-0 text-[11px] font-semibold text-brand-700 hover:underline"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
 
           {/* Separate Banners: Genie LLM Chat Error vs. Voice Transcription (STT) Error */}
           {error && (

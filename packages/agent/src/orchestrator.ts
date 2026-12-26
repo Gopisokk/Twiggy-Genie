@@ -24,12 +24,17 @@ import {
 import { stepCountIs, streamText, type ModelMessage } from 'ai';
 import { buildGenieSystemPrompt, type UserOrderMemoryItem } from './prompt.js';
 import {
+  AllProvidersExhaustedError,
+  executeWithProviderFailover,
+  getSharedQuotaManager,
+  type ExecutedToolCheckpoint,
+  type FailoverAttemptSummary,
+  type FailoverSwitchEvent,
+  type LlmProviderId,
+} from './providers/index.js';
+import {
   LlmQuotaError,
-  classifyLlmError,
-  createLanguageModel,
-  createLanguageModelFromConfig,
   estimateCostUsd,
-  resolveFallbackLlmConfig,
   type LlmConfig,
 } from './provider.js';
 import {
@@ -51,6 +56,8 @@ export interface GeniePhaseEvent {
 export interface GenieStreamCallbacks {
   onPhaseChange?: (phase: GeniePhaseEvent) => void;
   onTextDelta?: (delta: string) => void;
+  onTextReset?: () => void;
+  onProviderSwitch?: (event: FailoverSwitchEvent) => void;
   onToolStart?: (trace: ToolExecutionTrace) => void;
   onToolTrace?: (trace: ToolExecutionTrace) => void;
   onStateChange?: (state: AgentState) => void;
@@ -75,6 +82,8 @@ export interface GenieTurnResult {
     model: string;
     provider: string;
   };
+  modelSwitches?: number;
+  attempts?: FailoverAttemptSummary[];
   latencyMs: number;
   ttftMs?: number;
 }
@@ -251,13 +260,24 @@ export async function runGenieTurn(params: {
   conversationId?: string;
   action?: GenieUiAction;
   idempotencyKey?: string;
+  providerOverride?: LlmProviderId;
+  modelOverride?: string;
   abortSignal?: AbortSignal;
   callbacks?: GenieStreamCallbacks;
   now?: Date;
 }): Promise<GenieTurnResult> {
   const startMs = Date.now();
-  const { auth, message, conversationId, action, idempotencyKey, abortSignal, callbacks } =
-    params;
+  const {
+    auth,
+    message,
+    conversationId,
+    action,
+    idempotencyKey,
+    providerOverride,
+    modelOverride,
+    abortSignal,
+    callbacks,
+  } = params;
   const now = params.now ?? new Date();
   const trimmedMessage = message.trim();
 
@@ -601,9 +621,17 @@ export async function runGenieTurn(params: {
     canPlaceOrderThisTurn: false,
   });
 
+  // Per-turn idempotency ledger so mid-turn LLM failover NEVER re-executes a succeeded side effect
+  const executedLedger = new Map<
+    string,
+    { summary: string; result: unknown; toolCallId: string }
+  >();
+  const executedCheckpoints: ExecutedToolCheckpoint[] = [];
+
   const allTools = createGenieTools({
     auth,
     canPlaceOrderThisTurn: false,
+    executedLedger,
     onToolStart: (trace) => {
       callbacks?.onPhaseChange?.({
         phase: trace.toolName,
@@ -613,6 +641,16 @@ export async function runGenieTurn(params: {
     },
     onToolTrace: (trace) => {
       toolTraces.push(trace);
+      if (trace.status === 'success' && !trace.deduplicated) {
+        executedCheckpoints.push({
+          toolCallId: trace.toolCallId,
+          toolName: trace.toolName,
+          args: trace.args,
+          status: trace.status,
+          summary: trace.summary,
+          result: trace.result,
+        });
+      }
       callbacks?.onToolTrace?.(sanitizeToolTraceForClient(trace));
       const toolStateMap: Record<string, AgentState> = {
         search_restaurants: 'SEARCHING',
@@ -643,110 +681,129 @@ export async function runGenieTurn(params: {
     }));
   historyMessages.push({ role: 'user', content: effectiveUserText });
 
-  const { model: primaryModel, config: primaryConfig } = createLanguageModel();
-  const timeoutSignal = AbortSignal.timeout(45_000);
+  const timeoutSignal = AbortSignal.timeout(60_000);
   const combinedSignal = abortSignal
     ? AbortSignal.any([timeoutSignal, abortSignal])
     : timeoutSignal;
 
-  const attemptCandidates: Array<{ model: typeof primaryModel; config: LlmConfig }> = [
-    { model: primaryModel, config: primaryConfig },
-  ];
-  const fallbackConfig = resolveFallbackLlmConfig(primaryConfig);
-  if (fallbackConfig) {
-    attemptCandidates.push(createLanguageModelFromConfig(fallbackConfig));
-  }
-
-  let activeConfig = primaryConfig;
+  const quotaManager = getSharedQuotaManager();
+  let activeConfig: LlmConfig = {
+    provider: providerOverride ?? 'gemini',
+    modelName: modelOverride ?? 'unknown',
+    inputCostPer1M: null,
+    outputCostPer1M: null,
+  };
   let replyText = '';
   let ttftMs: number | undefined;
   let promptTokens = 0;
   let completionTokens = 0;
   let totalTokens = 0;
-  let lastClassified: ReturnType<typeof classifyLlmError> | null = null;
-  let succeeded = false;
+  let turnModelSwitches = 0;
+  let failoverAttempts: FailoverAttemptSummary[] = [];
 
-  for (let i = 0; i < attemptCandidates.length; i += 1) {
-    const candidate = attemptCandidates[i]!;
-    activeConfig = candidate.config;
-    if (i > 0) {
-      callbacks?.onPhaseChange?.({
-        phase: 'fallback',
-        label: `Primary quota unavailable — using configured fallback ${candidate.config.provider}/${candidate.config.modelName}`,
-      });
-    }
-
-    try {
-      const streamResult = streamText({
-        model: candidate.model,
-        system: systemPrompt,
-        messages: historyMessages,
-        tools: activeTools,
-        stopWhen: stepCountIs(8),
-        temperature: 0.2,
-        // Disable blind SDK retries so exhausted daily quotas fail fast and preserve user state
-        maxRetries: 0,
-        abortSignal: combinedSignal,
-      });
-
-      replyText = '';
-      ttftMs = undefined;
-      for await (const part of streamResult.fullStream) {
-        if (part.type === 'text-delta') {
-          if (ttftMs === undefined) {
-            ttftMs = Date.now() - startMs;
-            callbacks?.onPhaseChange?.({
-              phase: 'responding',
-              label: 'Streaming response',
-            });
-          }
-          replyText += part.text;
-          callbacks?.onTextDelta?.(part.text);
-        } else if (part.type === 'error') {
-          throw part.error instanceof Error
-            ? part.error
-            : new Error(`LLM stream error: ${String(part.error)}`);
-        }
-      }
-
-      const finalUsage = await streamResult.totalUsage;
-      promptTokens = finalUsage?.inputTokens ?? 0;
-      completionTokens = finalUsage?.outputTokens ?? 0;
-      totalTokens = finalUsage?.totalTokens ?? promptTokens + completionTokens;
-      succeeded = true;
-      break;
-    } catch (err) {
-      if (abortSignal?.aborted) {
-        throw err;
-      }
-      const classified = classifyLlmError(err, candidate.config);
-      lastClassified = classified;
-
-      const canTryFallback =
-        i + 1 < attemptCandidates.length &&
-        !replyText &&
-        (classified.code === 'LLM_QUOTA_EXCEEDED' ||
-          classified.code === 'LLM_RATE_LIMITED' ||
-          classified.code === 'LLM_UNAVAILABLE');
-      if (canTryFallback) {
-        continue;
-      }
-
-      throw new LlmQuotaError(classified, { cause: err });
-    }
-  }
-
-  if (!succeeded) {
-    throw new LlmQuotaError(
-      lastClassified ?? {
-        code: 'LLM_ERROR',
-        statusCode: 500,
-        isDailyQuota: false,
-        retryable: false,
-        retryAfterSeconds: null,
-        userMessage: 'Genie could not reach the AI provider right now. Your conversation and cart have been preserved.',
+  try {
+    const routed = await executeWithProviderFailover({
+      baseMessages: historyMessages,
+      executedTools: executedCheckpoints,
+      quotaManager,
+      providerOverride,
+      modelOverride,
+      conversationId: conversation.id,
+      abortSignal: combinedSignal,
+      onProviderSwitch: (ev) => {
+        callbacks?.onTextReset?.();
+        callbacks?.onPhaseChange?.({
+          phase: 'failover',
+          label: ev.userMessage,
+        });
+        callbacks?.onProviderSwitch?.(ev);
       },
-    );
+      executeAttempt: async ({ model, messages: attemptMessages }) => {
+        const streamResult = streamText({
+          model,
+          system: systemPrompt,
+          messages: attemptMessages,
+          tools: activeTools,
+          stopWhen: stepCountIs(8),
+          temperature: 0.2,
+          // Disable blind SDK retries; router manages bounded retries & cross-provider failover
+          maxRetries: 0,
+          abortSignal: combinedSignal,
+        });
+
+        let localText = '';
+        let localTtft: number | undefined;
+        try {
+          for await (const part of streamResult.fullStream) {
+            if (part.type === 'text-delta') {
+              if (localTtft === undefined) {
+                localTtft = Date.now() - startMs;
+                callbacks?.onPhaseChange?.({
+                  phase: 'responding',
+                  label: 'Streaming response',
+                });
+              }
+              localText += part.text;
+              callbacks?.onTextDelta?.(part.text);
+            } else if (part.type === 'error') {
+              const streamErr =
+                part.error instanceof Error
+                  ? part.error
+                  : new Error(`LLM stream error: ${String(part.error)}`);
+              (streamErr as { partialText?: string }).partialText = localText;
+              throw streamErr;
+            }
+          }
+          const finalUsage = await streamResult.totalUsage;
+          const pTok = finalUsage?.inputTokens ?? 0;
+          const cTok = finalUsage?.outputTokens ?? 0;
+          return {
+            replyText: localText,
+            promptTokens: pTok,
+            completionTokens: cTok,
+            totalTokens: finalUsage?.totalTokens ?? pTok + cTok,
+            ttftMs: localTtft,
+          };
+        } catch (attemptErr) {
+          if (localText && typeof attemptErr === 'object' && attemptErr !== null) {
+            (attemptErr as { partialText?: string }).partialText = localText;
+          }
+          throw attemptErr;
+        }
+      },
+    });
+
+    activeConfig = {
+      provider: routed.providerId,
+      modelName: routed.modelId,
+      inputCostPer1M: routed.entry.inputCostPer1M,
+      outputCostPer1M: routed.entry.outputCostPer1M,
+    };
+    replyText = routed.replyText;
+    ttftMs = routed.ttftMs;
+    promptTokens = routed.promptTokens;
+    completionTokens = routed.completionTokens;
+    totalTokens = routed.totalTokens;
+    turnModelSwitches = routed.switchCount;
+    failoverAttempts = routed.attempts;
+  } catch (err) {
+    if (abortSignal?.aborted) {
+      throw err;
+    }
+    if (err instanceof AllProvidersExhaustedError) {
+      throw new LlmQuotaError(
+        {
+          code: err.code,
+          statusCode: err.statusCode,
+          isDailyQuota: err.isDailyQuota,
+          retryable: false,
+          retryAfterSeconds: err.retryAfterSeconds,
+          userMessage: err.message,
+        },
+        { cause: err },
+      );
+    }
+    throw err;
   }
 
   const estimatedCostUsd = estimateCostUsd(
@@ -790,11 +847,25 @@ export async function runGenieTurn(params: {
       ? effectiveUserText.slice(0, 60)
       : conversation.title;
 
+  const prevContext =
+    conversation.context && typeof conversation.context === 'object'
+      ? (conversation.context as Record<string, unknown>)
+      : {};
+  const prevSwitches =
+    typeof prevContext.modelSwitches === 'number' ? prevContext.modelSwitches : 0;
+  const totalModelSwitches = prevSwitches + turnModelSwitches;
+
   await prisma.conversation.update({
     where: { id: conversation.id },
     data: {
       state: currentState,
       title: titleUpdate,
+      context: {
+        ...prevContext,
+        modelSwitches: totalModelSwitches,
+        lastProvider: activeConfig.provider,
+        lastModel: activeConfig.modelName,
+      } as unknown as Prisma.InputJsonValue,
     },
   });
 
@@ -810,6 +881,7 @@ export async function runGenieTurn(params: {
         toolTraces: sanitizedStoredTraces,
         state: currentState,
         ttftMs,
+        modelSwitches: turnModelSwitches,
         usage: {
           promptTokens,
           completionTokens,
@@ -838,6 +910,8 @@ export async function runGenieTurn(params: {
       model: activeConfig.modelName,
       provider: activeConfig.provider,
     },
+    modelSwitches: totalModelSwitches,
+    attempts: failoverAttempts,
     latencyMs: Date.now() - startMs,
     ttftMs,
   };

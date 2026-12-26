@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildServer } from '../../apps/server/src/app.js';
 import { prisma } from '../../packages/database/src/index.js';
@@ -11,6 +11,9 @@ describe('Real Streamable HTTP /mcp client E2E & hidden-test resilience', () => 
   let baseUrl: string;
 
   beforeAll(async () => {
+    // Pin JS Date to 13:30 IST so seeded R001 (10:00-23:00 IST) is deterministically open at any wall-clock hour
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-26T08:00:00.000Z'));
     app = await buildServer();
     await app.listen({ port: 0, host: '127.0.0.1' });
     const addr = app.server.address();
@@ -21,6 +24,7 @@ describe('Real Streamable HTTP /mcp client E2E & hidden-test resilience', () => 
   });
 
   afterAll(async () => {
+    vi.useRealTimers();
     await app.close();
     await prisma.$disconnect();
   });

@@ -76,6 +76,7 @@ Every SSE event on `POST /api/chat` (`phase`, `tool_start`, `tool_trace`, `delta
 | Open-Meteo city weather lookup & caching | **Genuinely integrated** (honest `unavailable` fallback) |
 | Geocoding (`GEOCODER_API_URL`) & Free-Only STT Chain (`GROQ_API_KEY` `whisper-large-v3-turbo` → `STT_API_URL` Faster-Whisper → Browser Web Speech; optional experimental `local-indicconformer-stt-server.py`) | **Free-only pluggable** (no Sarvam/paid OpenAI/paid Google STT; `5 MB` / `60 s` / `20 req/min/user` server limits; honest `503 STT_UNCONFIGURED` / `429 STT_QUOTA_EXCEEDED`) |
 | Delivery rider dispatch & lifecycle (`PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED`) | **Simulated** (`ORDER_SIM_STEP_MS` DB polling loop) |
+| Multi-provider Free LLM Failover (`gemini → groq → cloudflare → sambanova → openrouter`) | **Genuinely implemented & mock-verified (18 scenarios)**; live verification requires real keys for Groq/Cloudflare/SambaNova/OpenRouter in `.env` (currently only `GEMINI_API_KEY` is populated) |
 | Street-level ETA when coordinates/geocoder absent | **Approximate city-centre fallback** (`coordinateSource: CITY_CENTRE_FALLBACK`) |
 
 ## 18. Five-Minute Technical Demonstration Script

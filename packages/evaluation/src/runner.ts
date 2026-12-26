@@ -2,8 +2,10 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
   resolveLlmConfig,
+  resolveProviderModel,
   runGenieTurn,
   type GenieTurnResult,
+  type LlmProviderId,
   type ToolExecutionTrace,
 } from '@twiggy/agent';
 import {
@@ -549,6 +551,7 @@ export function evaluateTurnOutcome(input: PureEvalTurnInput): PureEvalChecksOut
 
 async function evaluateSingleIntent(
   rawIntent: ReturnType<typeof IntentDatasetSchema.parse>,
+  providerOptions?: { providerOverride?: LlmProviderId; modelOverride?: string },
 ): Promise<{ result: EvalIntentResult; retryEvents: EvalRetryEvent[] }> {
   const { token } = await createEvalUserToken({
     diet: rawIntent.profile.diet,
@@ -564,6 +567,8 @@ async function evaluateSingleIntent(
       runGenieTurn({
         auth,
         message: rawIntent.text,
+        providerOverride: providerOptions?.providerOverride,
+        modelOverride: providerOptions?.modelOverride,
       }),
     4,
   );
@@ -665,6 +670,8 @@ export async function runLiveEvaluation(options: {
   limit?: number;
   intentIds?: number[];
   delayMsBetweenIntents?: number;
+  providerOverride?: LlmProviderId;
+  modelOverride?: string;
   onProgress?: (index: number, total: number, result: EvalIntentResult) => void;
 } = {}): Promise<EvalSummaryReport> {
   const datasetDir = options.datasetDir ?? resolve(process.cwd(), 'twiggy_genie_v1');
@@ -681,16 +688,29 @@ export async function runLiveEvaluation(options: {
     selectedIntents = parsedIntents.slice(0, options.limit);
   }
 
-  const llmConfig = resolveLlmConfig();
+  const baseConfig = resolveLlmConfig();
+  const llmConfig = options.providerOverride
+    ? {
+        ...baseConfig,
+        provider: options.providerOverride,
+        modelName:
+          options.modelOverride ?? resolveProviderModel(options.providerOverride),
+      }
+    : baseConfig;
   const pricingConfigured =
-    llmConfig.inputCostPer1M !== null && llmConfig.outputCostPer1M !== null;
+    !options.providerOverride &&
+    llmConfig.inputCostPer1M !== null &&
+    llmConfig.outputCostPer1M !== null;
 
   const results: EvalIntentResult[] = [];
   const allRetryEvents: EvalRetryEvent[] = [];
 
   for (let i = 0; i < selectedIntents.length; i += 1) {
     const intent = selectedIntents[i]!;
-    const { result, retryEvents } = await evaluateSingleIntent(intent);
+    const { result, retryEvents } = await evaluateSingleIntent(intent, {
+      providerOverride: options.providerOverride,
+      modelOverride: options.modelOverride,
+    });
     results.push(result);
     allRetryEvents.push(...retryEvents);
     options.onProgress?.(i + 1, selectedIntents.length, result);
