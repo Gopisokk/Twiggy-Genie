@@ -5,6 +5,7 @@ export type ProviderErrorKind =
   | 'RATE_LIMITED'
   | 'TEMP_OUTAGE'
   | 'AUTH_ERROR'
+  | 'PAYMENT_REQUIRED'
   | 'INVALID_MODEL'
   | 'TOOL_INCOMPATIBLE'
   | 'INVALID_REQUEST'
@@ -159,6 +160,29 @@ export function classifyProviderError(
       providerId: meta?.providerId,
       modelId: meta?.modelId,
       userMessage: `Provider ${label} failed authentication and was temporarily disabled.`,
+    };
+  }
+
+  // 1b. Billing / payment method required (strict Free-Tier Only Policy: disable immediately, zero retries)
+  if (
+    statusCode === 402 ||
+    /PAYMENT_METHOD_REQUIRED|payment method is required|balance_units["']?\s*:\s*0|insufficient[_ ]?(credits|balance)|billing[_ ]?required/i.test(
+      text,
+    )
+  ) {
+    return {
+      kind: 'PAYMENT_REQUIRED',
+      code: 'LLM_ERROR',
+      statusCode: 402,
+      isDailyQuota: false,
+      retryableSameProvider: false,
+      shouldFailover: true,
+      disableUntilReset: false,
+      disableConfig: true,
+      retryAfterSeconds: null,
+      providerId: meta?.providerId,
+      modelId: meta?.modelId,
+      userMessage: `Provider ${label} requires billing or a payment method and was disabled under the Free-Tier Only Policy.`,
     };
   }
 

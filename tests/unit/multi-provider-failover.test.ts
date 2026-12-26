@@ -429,4 +429,61 @@ describe('Multi-Provider Free LLM Failover Engine (18 Scenarios)', () => {
     expect(reg.map((r) => r.providerId)).toEqual(['groq', 'cloudflare', 'sambanova', 'openrouter', 'gemini']);
     vi.unstubAllEnvs();
   });
+
+  it('19. HTTP 402 PAYMENT_METHOD_REQUIRED disables provider immediately with zero retries and persists across restarts', async () => {
+    const { qm, path } = makeQuotaManager(true);
+    const calls: string[] = [];
+    const sambaError = new Error(
+      '{"error":{"balance_units":0,"billing_portal_url":"https://cloud.sambanova.ai/plans/billing","code":"PAYMENT_METHOD_REQUIRED","message":"A payment method is required."}}',
+    );
+    (sambaError as { statusCode?: number }).statusCode = 402;
+
+    const classified = classifyProviderError(sambaError, {
+      providerId: 'sambanova',
+      modelId: 'gpt-oss-120b',
+    });
+    expect(classified.kind).toBe('PAYMENT_REQUIRED');
+    expect(classified.disableConfig).toBe(true);
+    expect(classified.retryableSameProvider).toBe(false);
+    expect(classified.shouldFailover).toBe(true);
+    expect(classified.userMessage).not.toContain('billing_portal_url');
+    expect(classified.userMessage).not.toContain('cloud.sambanova.ai');
+
+    const res = await executeWithProviderFailover({
+      baseMessages: [{ role: 'user', content: 'paneer tikka' }],
+      executedTools: [],
+      quotaManager: qm,
+      registry: fullFiveRegistry().slice(3), // sambanova -> openrouter
+      modelFactory: dummyFactory,
+      executeAttempt: async ({ entry }) => {
+        calls.push(entry.providerId);
+        if (entry.providerId === 'sambanova') {
+          throw sambaError;
+        }
+        return {
+          replyText: 'OpenRouter free fallback OK',
+          promptTokens: 15,
+          completionTokens: 8,
+          totalTokens: 23,
+        };
+      },
+    });
+
+    expect(calls).toEqual(['sambanova', 'openrouter']);
+    expect(res.providerId).toBe('openrouter');
+    expect(res.switchCount).toBe(1);
+    expect(qm.getState('sambanova', 'gpt-oss-120b').disabledConfigReason).toBe('PAYMENT_REQUIRED');
+
+    // Simulate backend restart: disabled PAYMENT_REQUIRED config must stay disabled
+    const qmRestarted = new ProviderQuotaManager({ statePath: path, persist: true });
+    const elig = qmRestarted.isEligible('sambanova', 'gpt-oss-120b');
+    expect(elig.eligible).toBe(false);
+    expect(elig.reason).toBe('Disabled (PAYMENT_REQUIRED)');
+
+    // Also verify message-only 402 detection when statusCode is missing
+    const bodyOnlyErr = new Error('balance_units: 0 — PAYMENT_METHOD_REQUIRED');
+    expect(classifyProviderError(bodyOnlyErr, { providerId: 'sambanova', modelId: 'gpt-oss-120b' }).kind).toBe(
+      'PAYMENT_REQUIRED',
+    );
+  });
 });
