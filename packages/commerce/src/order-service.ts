@@ -14,6 +14,7 @@ import {
   HIGH_VALUE_THRESHOLD_INR,
   calculateEtaMinutes,
   checkRestaurantAvailability,
+  computeOrderPricing,
   type CancelOrderInput,
   type CancelOrderOutput,
   type DietType,
@@ -75,6 +76,7 @@ export function formatOrderOutput(order: OrderWithRelations): OrderOutput {
     city?: string;
     address?: string | null;
   };
+  const pricing = computeOrderPricing(order.subtotal);
 
   return {
     orderId: order.id,
@@ -96,6 +98,10 @@ export function formatOrderOutput(order: OrderWithRelations): OrderOutput {
       prepMinutes: item.dish.prepMinutes,
     })),
     subtotal: order.subtotal,
+    deliveryFee: pricing.deliveryFee,
+    taxRatePercent: pricing.taxRatePercent,
+    taxAmount: pricing.taxAmount,
+    totalPayable: pricing.totalPayable,
     estimatedEtaMinutes: order.estimatedEtaMinutes,
     deliveryCity: addrSnapshot.city ?? 'Unknown',
     deliveryAddress: addrSnapshot.address ?? null,
@@ -326,6 +332,7 @@ export async function previewOrder(
     });
   }
 
+  const previewPricing = computeOrderPricing(result.subtotal);
   return {
     confirmationId: result.confirmationId,
     cartId: result.cartId,
@@ -334,6 +341,10 @@ export async function previewOrder(
     restaurantName: result.restaurantName,
     items: result.items,
     subtotal: result.subtotal,
+    deliveryFee: previewPricing.deliveryFee,
+    taxRatePercent: previewPricing.taxRatePercent,
+    taxAmount: previewPricing.taxAmount,
+    totalPayable: previewPricing.totalPayable,
     estimatedEtaMinutes: result.estimatedEtaMinutes,
     deliveryCity: auth.profile.city,
     deliveryAddress: auth.profile.address,
@@ -349,8 +360,8 @@ export async function previewOrder(
     highValueApproved: false,
     expiresAt: result.expiresAt.toISOString(),
     message: result.requiresHighValueApproval
-      ? `Order subtotal ₹${result.subtotal} exceeds ₹${HIGH_VALUE_THRESHOLD_INR}. Explicit secondary user approval is required before placing this order.`
-      : 'Order preview ready. Explicit user confirmation is required to place this order.',
+      ? `Order subtotal ₹${result.subtotal} (total payable ₹${previewPricing.totalPayable} incl. ₹${previewPricing.deliveryFee} delivery + ₹${previewPricing.taxAmount} GST) exceeds ₹${HIGH_VALUE_THRESHOLD_INR}. Explicit secondary user approval is required before placing this order.`
+      : `Order preview ready: subtotal ₹${result.subtotal} + delivery ₹${previewPricing.deliveryFee} + GST (${previewPricing.taxRatePercent}%) ₹${previewPricing.taxAmount} = ₹${previewPricing.totalPayable}. Explicit user confirmation is required to place this order.`,
     allergenNotice: ALLERGEN_LIMITATION_NOTICE,
   };
 }
@@ -1180,6 +1191,7 @@ export async function getLatestPendingConfirmation(
   };
 
   const requiresHighValue = conf.subtotal > HIGH_VALUE_THRESHOLD_INR;
+  const pricing = computeOrderPricing(conf.subtotal);
 
   return {
     confirmationId: conf.id,
@@ -1189,6 +1201,10 @@ export async function getLatestPendingConfirmation(
     restaurantName: snap.restaurantName,
     items: snap.items,
     subtotal: conf.subtotal,
+    deliveryFee: pricing.deliveryFee,
+    taxRatePercent: pricing.taxRatePercent,
+    taxAmount: pricing.taxAmount,
+    totalPayable: pricing.totalPayable,
     estimatedEtaMinutes: conf.estimatedEtaMinutes,
     deliveryCity: snap.deliveryCity,
     deliveryAddress: snap.deliveryAddress,
@@ -1205,8 +1221,8 @@ export async function getLatestPendingConfirmation(
     expiresAt: conf.expiresAt.toISOString(),
     message:
       requiresHighValue && conf.approvalLevel !== 'HIGH_VALUE_APPROVED'
-        ? 'High-value secondary approval required before placing.'
-        : 'Confirmation active and ready to place.',
+        ? `Order subtotal ₹${conf.subtotal} (total payable ₹${pricing.totalPayable} incl. ₹${pricing.deliveryFee} delivery + ₹${pricing.taxAmount} GST) requires high-value secondary approval before placing.`
+        : `Confirmation active (subtotal ₹${conf.subtotal} + ₹${pricing.deliveryFee} delivery + ₹${pricing.taxAmount} GST = ₹${pricing.totalPayable}) and ready to place.`,
     allergenNotice: ALLERGEN_LIMITATION_NOTICE,
   };
 }

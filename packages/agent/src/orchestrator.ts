@@ -3,7 +3,7 @@ import {
   approveHighValueConfirmation,
   getLatestPendingConfirmation,
   getUserPreferenceSummary,
-  mergeTighterTurnConstraints,
+  mergeConversationConstraints,
   placeOrder,
   viewCart,
   type AuthContext,
@@ -21,9 +21,14 @@ import {
   type CartOutput,
   type OrderOutput,
   type PreviewOrderOutput,
+  type TurnConstraints,
 } from '@twiggy/shared';
 import { stepCountIs, streamText, type LanguageModel, type ModelMessage } from 'ai';
-import { buildGenieSystemPrompt, type UserOrderMemoryItem } from './prompt.js';
+import {
+  buildGenieSystemPrompt,
+  type PendingClarificationContext,
+  type UserOrderMemoryItem,
+} from './prompt.js';
 import {
   AllProvidersExhaustedError,
   executeWithProviderFailover,
@@ -260,6 +265,166 @@ export function ensureHighValueThresholdNotice(params: {
   };
 }
 
+const PRE_ORDER_PROMISE_REGEX =
+  /\b(i(?:'ll| will| can)\s+(?:pre-?order|schedule|queue|reserve|place\s+(?:this|your|the)\s+order\s+(?:later|when\s+it\s+opens|tomorrow))|scheduled\s+(?:for|to\s+place)|pre-?order(?:ed|ing)?\s+(?:your|this|the)|will\s+automatically\s+order)\b/i;
+
+/**
+ * Deterministic response guard ensuring Genie never promises unsupported
+ * pre-ordering / scheduling for closed restaurants, and always reports the
+ * next IST opening time (or honestly notes no confirmed reopening time).
+ */
+export function ensureHonestClosedRestaurantNotice(params: {
+  replyText: string;
+  toolTraces: ToolExecutionTrace[];
+}): { text: string; appendedNotice: string | null } {
+  if (!PRE_ORDER_PROMISE_REGEX.test(params.replyText)) {
+    return { text: params.replyText, appendedNotice: null };
+  }
+
+  const closedInfos: Array<{ name: string; id: string; nextOpenTimeIst: string | null }> = [];
+  for (const trace of params.toolTraces) {
+    if (trace.status !== 'success') continue;
+    if (trace.toolName === 'get_menu') {
+      const res = trace.result as
+        | {
+            restaurant?: {
+              id?: string;
+              name?: string;
+              availableNow?: boolean;
+              nextOpenTimeIst?: string | null;
+            };
+          }
+        | undefined;
+      if (res?.restaurant && res.restaurant.availableNow === false && res.restaurant.name) {
+        closedInfos.push({
+          id: res.restaurant.id ?? '',
+          name: res.restaurant.name,
+          nextOpenTimeIst: res.restaurant.nextOpenTimeIst ?? null,
+        });
+      }
+    } else if (trace.toolName === 'search_restaurants') {
+      const res = trace.result as
+        | {
+            emptyReasonBreakdown?: {
+              closedRestaurants?: Array<{
+                id: string;
+                name: string;
+                nextOpenTimeIst: string | null;
+              }>;
+            } | null;
+            restaurants?: Array<{
+              id: string;
+              name: string;
+              availableNow?: boolean;
+              nextOpenTimeIst?: string | null;
+            }>;
+          }
+        | undefined;
+      for (const c of res?.emptyReasonBreakdown?.closedRestaurants ?? []) {
+        if (!closedInfos.some((x) => x.id === c.id)) {
+          closedInfos.push({ id: c.id, name: c.name, nextOpenTimeIst: c.nextOpenTimeIst });
+        }
+      }
+      for (const r of res?.restaurants ?? []) {
+        if (r.availableNow === false && !closedInfos.some((x) => x.id === r.id)) {
+          closedInfos.push({
+            id: r.id,
+            name: r.name,
+            nextOpenTimeIst: r.nextOpenTimeIst ?? null,
+          });
+        }
+      }
+    }
+  }
+
+  if (closedInfos.length === 0) {
+    return { text: params.replyText, appendedNotice: null };
+  }
+
+  const lines = closedInfos.slice(0, 3).map((c) =>
+    c.nextOpenTimeIst
+      ? `${c.name} (${c.id}) next opens at **${c.nextOpenTimeIst}**`
+      : `${c.name} (${c.id}) is currently marked closed with no confirmed reopening time`,
+  );
+  const appendedNotice = `\n\n**Availability correction:** Twiggy Genie does not support pre-ordering, scheduling, or queuing orders for closed restaurants. ${lines.join('; ')}. Please check back once open or pick an open restaurant now.`;
+  return {
+    text: `${params.replyText}${appendedNotice}`,
+    appendedNotice,
+  };
+}
+
+function isBareNegativeReply(text: string): boolean {
+  return /^(?:no|nope|nah|nahi|nahin|na|नहीं|ना)[.!?\s]*$/iu.test(text.trim());
+}
+
+function derivePendingClarification(params: {
+  replyText: string;
+  succeededTools: string[];
+  toolTraces: ToolExecutionTrace[];
+  hasPendingPreview: boolean;
+  now: Date;
+}): PendingClarificationContext | null {
+  const { replyText, succeededTools, toolTraces, hasPendingPreview, now } = params;
+  if (
+    hasPendingPreview ||
+    succeededTools.includes('add_to_cart') ||
+    succeededTools.includes('preview_order') ||
+    succeededTools.includes('place_order') ||
+    succeededTools.includes('cancel_order')
+  ) {
+    return null;
+  }
+  if (!replyText.includes('?')) {
+    return null;
+  }
+
+  const sentences = replyText
+    .split(/(?<=\?)/)
+    .map((s) => s.trim())
+    .filter((s) => s.endsWith('?'));
+  const question = sentences[sentences.length - 1] ?? replyText.trim().slice(-240);
+
+  let kind: PendingClarificationContext['kind'] = 'DISAMBIGUATION';
+  const options: string[] = [];
+
+  const lastSearch = [...toolTraces]
+    .reverse()
+    .find((t) => t.toolName === 'search_restaurants' && t.status === 'success');
+  if (lastSearch) {
+    const res = lastSearch.result as
+      | {
+          totalMatches?: number;
+          restaurants?: Array<{
+            id: string;
+            name: string;
+            matchingDishes?: Array<{ id: string; name: string; price: number }>;
+          }>;
+        }
+      | undefined;
+    if ((res?.totalMatches ?? 0) === 0) {
+      kind = 'CONSTRAINT_RELAX';
+    } else if (res?.restaurants && res.restaurants.length > 0) {
+      kind = 'CHOICE';
+      for (const r of res.restaurants.slice(0, 4)) {
+        const topDish = r.matchingDishes?.[0];
+        if (topDish) {
+          options.push(`${r.name} (${r.id}) — ${topDish.name} [${topDish.id}] ₹${topDish.price}`);
+        } else {
+          options.push(`${r.name} (${r.id})`);
+        }
+      }
+    }
+  }
+
+  return {
+    kind,
+    question: question.slice(0, 260),
+    options,
+    askedCount: 1,
+    updatedAt: now.toISOString(),
+  };
+}
+
 export async function runGenieTurn(params: {
   auth: AuthContext;
   message: string;
@@ -374,6 +539,54 @@ export async function runGenieTurn(params: {
   const initialCart = await viewCart(auth);
   const pendingConfirmation = await getLatestPendingConfirmation(auth, now);
   const toolTraces: ToolExecutionTrace[] = [];
+
+  const priorContext =
+    conversation.context && typeof conversation.context === 'object'
+      ? (conversation.context as {
+          activeConstraints?: TurnConstraints | null;
+          pendingClarification?: PendingClarificationContext | null;
+          modelSwitches?: number;
+        })
+      : {};
+  const normalizedConstraints = extractNormalizedFoodConstraints(effectiveUserText);
+  const currentTurnConstraints: TurnConstraints = {
+    ...(normalizedConstraints.vegOnly ? { vegOnly: true } : {}),
+    ...(normalizedConstraints.jainFriendly ? { jainFriendly: true } : {}),
+    excludedAllergens: normalizedConstraints.excludedAllergens,
+    excludedIngredients: normalizedConstraints.excludedIngredients,
+    maxTotalBudgetInr:
+      normalizedConstraints.maxTotalBudgetInr ??
+      (normalizedConstraints.budgetScope !== 'per_dish'
+        ? normalizedConstraints.maxPriceInr
+        : null),
+    maxPerDishPriceInr: normalizedConstraints.maxPerDishPriceInr,
+    requestedQuantity: normalizedConstraints.quantity,
+    ...(normalizedConstraints.replaceBudget && normalizedConstraints.maxPriceInr
+      ? { budgetOverrideInr: normalizedConstraints.maxPriceInr }
+      : {}),
+  };
+  const hasNewTurnConstraint =
+    Boolean(currentTurnConstraints.vegOnly) ||
+    Boolean(currentTurnConstraints.jainFriendly) ||
+    currentTurnConstraints.excludedAllergens.length > 0 ||
+    currentTurnConstraints.excludedIngredients.length > 0 ||
+    currentTurnConstraints.maxTotalBudgetInr !== null ||
+    currentTurnConstraints.maxPerDishPriceInr !== null ||
+    currentTurnConstraints.requestedQuantity !== null ||
+    normalizedConstraints.replaceBudget ||
+    normalizedConstraints.clearBudget;
+  // Persist conversation constraints independently of cart contents so empty-cart follow-ups
+  // never silently drop user dietary/allergen/budget instructions, while explicit budget updates
+  // replace the prior spending cap cleanly.
+  const activeTurnConstraints = mergeConversationConstraints(
+    priorContext.activeConstraints ?? undefined,
+    hasNewTurnConstraint ? currentTurnConstraints : undefined,
+    {
+      replaceBudget: normalizedConstraints.replaceBudget,
+      clearBudget: normalizedConstraints.clearBudget,
+      clearFilters: normalizedConstraints.intentSignals.clearFilters,
+    },
+  );
 
   // Persist user message immediately
   await prisma.conversationMessage.create({
@@ -613,33 +826,107 @@ export async function runGenieTurn(params: {
     }
   }
 
+  // Deterministic Stage 3.5: Disambiguate bare yes/yeah/ok/no replies during pending clarifications
+  // without repeating the prior question verbatim or invoking duplicate LLM search loops.
+  if (
+    !action &&
+    !pendingConfirmation &&
+    priorContext.pendingClarification &&
+    normalizedConstraints.intentSignals.isAmbiguousBareReply
+  ) {
+    const pending = priorContext.pendingClarification;
+    const rawContext =
+      conversation.context && typeof conversation.context === 'object'
+        ? (conversation.context as Record<string, unknown>)
+        : {};
+    let reply: string;
+    let nextPending: PendingClarificationContext | null;
+
+    if (isBareNegativeReply(effectiveUserText)) {
+      nextPending = null;
+      reply =
+        'Understood — I will skip those options. Tell me the cuisine, dish name, or budget you want instead (for example, "veg dosa under ₹250").';
+    } else {
+      const nextCount = pending.askedCount + 1;
+      nextPending = {
+        ...pending,
+        askedCount: nextCount,
+        updatedAt: now.toISOString(),
+      };
+      if (pending.options.length > 0) {
+        const numbered = pending.options
+          .map((opt, idx) => `${idx + 1}. ${opt}`)
+          .join('\n');
+        reply =
+          nextCount === 2
+            ? `I'm not sure which option you meant by "${effectiveUserText.trim()}". Reply with a number or dish name:\n${numbered}`
+            : `Please pick one specific item by number (for example, "1") or tell me a different cuisine/budget so I can add it safely:\n${numbered}`;
+      } else if (pending.kind === 'CONSTRAINT_RELAX') {
+        reply =
+          nextCount === 2
+            ? `Thanks — to narrow down alternatives after "${effectiveUserText.trim()}", tell me which one change you prefer: raise your budget (e.g. "budget ₹600"), allow a longer ETA, or name a different cuisine.`
+            : 'I still need one concrete detail before searching again — for example a dish name (like "paneer tikka"), a cuisine ("South Indian"), or a target rupee budget ("under ₹400").';
+      } else {
+        reply =
+          nextCount === 2
+            ? `To move forward from "${effectiveUserText.trim()}", please specify one detail: a dish or cuisine you're craving, or your target budget (e.g. "spicy veg noodles under ₹300").`
+            : 'Just give me one concrete preference — dish name, cuisine, spice level, or budget — and I will find matching open options right away.';
+      }
+    }
+
+    currentState = safeTransition(currentState, 'CLARIFYING');
+    callbacks?.onStateChange?.(currentState);
+    callbacks?.onTextDelta?.(reply);
+
+    await prisma.conversation.update({
+      where: { id: conversation.id },
+      data: {
+        state: currentState,
+        context: {
+          ...rawContext,
+          activeConstraints: activeTurnConstraints ?? null,
+          pendingClarification: nextPending,
+        } as unknown as Prisma.InputJsonValue,
+      },
+    });
+    await prisma.conversationMessage.create({
+      data: {
+        conversationId: conversation.id,
+        role: 'assistant',
+        content: reply,
+        metadata: {
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          state: currentState,
+          clarificationDisambiguation: true,
+        } as unknown as Prisma.InputJsonValue,
+      },
+    });
+
+    return {
+      conversationId: conversation.id,
+      state: currentState,
+      reply,
+      toolTraces,
+      cart: initialCart,
+      pendingPreview: null,
+      placedOrder: null,
+      usage: {
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        model: 'deterministic-clarification-guard',
+        provider: 'internal',
+      },
+      latencyMs: Date.now() - startMs,
+    };
+  }
+
   // LLM Tool-Calling Orchestration
   const [recentOrders, memorySummary] = await Promise.all([
     loadUserPreferenceMemory(auth.userId),
     getUserPreferenceSummary(auth),
   ]);
-  const priorContext =
-    conversation.context && typeof conversation.context === 'object'
-      ? (conversation.context as { activeConstraints?: import('@twiggy/shared').TurnConstraints })
-      : {};
-  const normalizedConstraints = extractNormalizedFoodConstraints(effectiveUserText);
-  const currentTurnConstraints = {
-    ...(normalizedConstraints.vegOnly ? { vegOnly: true } : {}),
-    ...(normalizedConstraints.jainFriendly ? { jainFriendly: true } : {}),
-    excludedAllergens: normalizedConstraints.excludedAllergens,
-    excludedIngredients: normalizedConstraints.excludedIngredients,
-    maxTotalBudgetInr: normalizedConstraints.maxPriceInr,
-  };
-  const hasNewTurnConstraint =
-    Boolean(currentTurnConstraints.vegOnly) ||
-    Boolean(currentTurnConstraints.jainFriendly) ||
-    currentTurnConstraints.excludedAllergens.length > 0 ||
-    currentTurnConstraints.excludedIngredients.length > 0 ||
-    currentTurnConstraints.maxTotalBudgetInr !== null;
-  const activeTurnConstraints = mergeTighterTurnConstraints(
-    initialCart.items.length > 0 ? priorContext.activeConstraints : undefined,
-    hasNewTurnConstraint ? currentTurnConstraints : undefined,
-  );
   const targetLanguage = resolveTargetReplyLanguage({
     preferredLanguage: auth.profile.preferredLanguage,
     latestMessageText: effectiveUserText,
@@ -653,6 +940,8 @@ export async function runGenieTurn(params: {
     memorySummary,
     targetLanguage,
     normalizedConstraints,
+    activeConstraints: activeTurnConstraints,
+    pendingClarification: priorContext.pendingClarification ?? null,
     canPlaceOrderThisTurn: false,
   });
 
@@ -709,6 +998,7 @@ export async function runGenieTurn(params: {
     toolExecutionStore,
     isFailoverAttempt: () => inFailoverAttempt,
     getCartVersion: async () => (await viewCart(auth)).version,
+    getNow: () => now,
     executedLedger,
     executedDishAdds,
     onToolStart: (trace) => {
@@ -898,7 +1188,7 @@ export async function runGenieTurn(params: {
   );
 
   const finalCart = await viewCart(auth);
-  const finalPreview = await getLatestPendingConfirmation(auth);
+  const finalPreview = await getLatestPendingConfirmation(auth, now);
   const highValueNoticeCheck = ensureHighValueThresholdNotice({
     replyText,
     requiresHighValuePreview: Boolean(finalPreview?.requiresHighValueApproval),
@@ -909,6 +1199,14 @@ export async function runGenieTurn(params: {
   if (highValueNoticeCheck.appendedNotice) {
     replyText = highValueNoticeCheck.text;
     callbacks?.onTextDelta?.(highValueNoticeCheck.appendedNotice);
+  }
+  const closedNoticeCheck = ensureHonestClosedRestaurantNotice({
+    replyText,
+    toolTraces,
+  });
+  if (closedNoticeCheck.appendedNotice) {
+    replyText = closedNoticeCheck.text;
+    callbacks?.onTextDelta?.(closedNoticeCheck.appendedNotice);
   }
   callbacks?.onCartUpdate?.(finalCart);
   callbacks?.onPreviewReady?.(finalPreview);
@@ -922,6 +1220,14 @@ export async function runGenieTurn(params: {
     hasPendingPreview: Boolean(finalPreview),
     requiresHighValueApproval: Boolean(finalPreview?.requiresHighValueApproval),
     replyText,
+  });
+
+  const nextPendingClarification = derivePendingClarification({
+    replyText,
+    succeededTools,
+    toolTraces,
+    hasPendingPreview: Boolean(finalPreview),
+    now,
   });
 
   currentState = safeTransition(currentState, targetState);
@@ -950,8 +1256,8 @@ export async function runGenieTurn(params: {
         modelSwitches: totalModelSwitches,
         lastProvider: activeConfig.provider,
         lastModel: activeConfig.modelName,
-        activeConstraints:
-          finalCart.items.length > 0 ? (activeTurnConstraints ?? null) : null,
+        activeConstraints: activeTurnConstraints ?? null,
+        pendingClarification: nextPendingClarification,
       } as unknown as Prisma.InputJsonValue,
     },
   });

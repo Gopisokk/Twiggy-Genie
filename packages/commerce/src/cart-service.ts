@@ -4,6 +4,7 @@ import {
   HIGH_VALUE_THRESHOLD_INR,
   calculateEtaMinutes,
   checkRestaurantAvailability,
+  computeOrderPricing,
   normalizeAllergenList,
   type AddToCartInput,
   type CartOutput,
@@ -48,7 +49,14 @@ export function applyTurnConstraintsToProfile(
   ]);
 
   let defaultBudget = profile.defaultBudget;
+  // Explicit user-typed budget update in conversation (e.g. "increase budget to ₹1,000")
+  // may replace the previous spending cap without ever loosening diet or allergen rules.
   if (
+    constraints.budgetOverrideInr !== undefined &&
+    constraints.budgetOverrideInr !== null
+  ) {
+    defaultBudget = constraints.budgetOverrideInr;
+  } else if (
     constraints.maxTotalBudgetInr !== undefined &&
     constraints.maxTotalBudgetInr !== null
   ) {
@@ -59,6 +67,84 @@ export function applyTurnConstraintsToProfile(
   }
 
   return { diet, allergens, defaultBudget };
+}
+
+/**
+ * Merges conversation constraints across turns.
+ * Safety constraints (vegOnly, jainFriendly, excludedAllergens, excludedIngredients)
+ * remain strictly tightening-only unless explicitly cleared via `clearFilters`.
+ * Spending cap allows explicit user budget increases (`replaceBudget: true`) or removals (`clearBudget: true`).
+ */
+export function mergeConversationConstraints(
+  prev: TurnConstraints | undefined,
+  next: TurnConstraints | undefined,
+  options: {
+    replaceBudget?: boolean;
+    clearBudget?: boolean;
+    clearFilters?: boolean;
+  } = {},
+): TurnConstraints | undefined {
+  if (options.clearFilters) return undefined;
+  if (!prev && !next && !options.clearBudget) return undefined;
+
+  let maxTotalBudgetInr: number | null = prev?.maxTotalBudgetInr ?? null;
+  let budgetOverrideInr: number | null = prev?.budgetOverrideInr ?? null;
+
+  if (options.clearBudget) {
+    maxTotalBudgetInr = null;
+    budgetOverrideInr = null;
+  } else if (options.replaceBudget && next?.maxTotalBudgetInr) {
+    maxTotalBudgetInr = next.maxTotalBudgetInr;
+    budgetOverrideInr = next.maxTotalBudgetInr;
+  } else if (next?.maxTotalBudgetInr !== undefined && next.maxTotalBudgetInr !== null) {
+    if (next.budgetOverrideInr !== undefined && next.budgetOverrideInr !== null) {
+      maxTotalBudgetInr = next.budgetOverrideInr;
+      budgetOverrideInr = next.budgetOverrideInr;
+    } else if (maxTotalBudgetInr === null) {
+      maxTotalBudgetInr = next.maxTotalBudgetInr;
+    } else {
+      maxTotalBudgetInr = Math.min(maxTotalBudgetInr, next.maxTotalBudgetInr);
+    }
+  }
+
+  const maxPerDishPriceInr = options.clearBudget
+    ? null
+    : options.replaceBudget && next?.maxPerDishPriceInr !== undefined
+      ? next.maxPerDishPriceInr
+      : next?.maxPerDishPriceInr ?? prev?.maxPerDishPriceInr ?? null;
+
+  const requestedQuantity =
+    next?.requestedQuantity ?? prev?.requestedQuantity ?? null;
+
+  const merged: TurnConstraints = {
+    vegOnly: Boolean(prev?.vegOnly || next?.vegOnly) || undefined,
+    jainFriendly: Boolean(prev?.jainFriendly || next?.jainFriendly) || undefined,
+    excludedAllergens: normalizeAllergenList([
+      ...(prev?.excludedAllergens ?? []),
+      ...(next?.excludedAllergens ?? []),
+    ]),
+    excludedIngredients: [
+      ...new Set([
+        ...(prev?.excludedIngredients ?? []).map((x) => x.trim().toLowerCase()),
+        ...(next?.excludedIngredients ?? []).map((x) => x.trim().toLowerCase()),
+      ]),
+    ].filter(Boolean),
+    maxTotalBudgetInr,
+    maxPerDishPriceInr,
+    requestedQuantity,
+    budgetOverrideInr,
+  };
+
+  const isEmpty =
+    !merged.vegOnly &&
+    !merged.jainFriendly &&
+    merged.excludedAllergens.length === 0 &&
+    merged.excludedIngredients.length === 0 &&
+    !merged.maxTotalBudgetInr &&
+    !merged.maxPerDishPriceInr &&
+    !merged.requestedQuantity &&
+    !merged.budgetOverrideInr;
+  return isEmpty ? undefined : merged;
 }
 
 export function mergeTighterTurnConstraints(
@@ -84,6 +170,10 @@ export function mergeTighterTurnConstraints(
     ].filter(Boolean),
     maxTotalBudgetInr:
       maxBudgetCandidates.length > 0 ? Math.min(...maxBudgetCandidates) : null,
+    maxPerDishPriceInr: next?.maxPerDishPriceInr ?? prev?.maxPerDishPriceInr ?? null,
+    requestedQuantity: next?.requestedQuantity ?? prev?.requestedQuantity ?? null,
+    budgetOverrideInr:
+      next?.budgetOverrideInr ?? prev?.budgetOverrideInr ?? null,
   };
 }
 
@@ -196,6 +286,7 @@ export function formatCartOutput(
       : null;
 
   const budgetLimit = auth.profile.defaultBudget;
+  const pricing = computeOrderPricing(subtotal);
   return {
     cartId: cart.id,
     version: cart.version,
@@ -204,10 +295,14 @@ export function formatCartOutput(
     items: formattedItems,
     itemCount,
     subtotal,
+    deliveryFee: pricing.deliveryFee,
+    taxRatePercent: pricing.taxRatePercent,
+    taxAmount: pricing.taxAmount,
+    totalPayable: pricing.totalPayable,
     estimatedEtaMinutes,
     requiresHighValueApproval: subtotal > HIGH_VALUE_THRESHOLD_INR,
     budgetLimit,
-    exceedsBudget: budgetLimit !== null && subtotal > budgetLimit,
+    exceedsBudget: budgetLimit !== null && pricing.totalPayable > budgetLimit,
     updatedAt: cart.updatedAt.toISOString(),
   };
 }

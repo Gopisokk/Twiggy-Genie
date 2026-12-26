@@ -270,10 +270,28 @@ export const RestaurantSummarySchema = z.object({
   isOpenFlag: z.boolean(),
   availableNow: z.boolean(),
   availabilityReason: z.string(),
+  nextOpenTimeIst: z.string().nullable().optional(),
   priceBand: z.number().int(),
   distanceKm: z.number(),
   estimatedMinEtaMinutes: z.number().int(),
   matchingDishes: z.array(DishSummarySchema),
+});
+
+export const EmptyReasonBreakdownSchema = z.object({
+  closedRestaurants: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      openHours: z.string(),
+      nextOpenTimeIst: z.string().nullable(),
+      reason: z.string(),
+    }),
+  ),
+  policyBlockedCount: z.number().int(),
+  budgetMismatchCount: z.number().int(),
+  lowestBudgetExceededPrice: z.number().int().nullable(),
+  etaMismatchCount: z.number().int(),
+  unavailableDishQuery: z.boolean(),
 });
 
 export const SearchRestaurantsOutputSchema = z.object({
@@ -284,6 +302,7 @@ export const SearchRestaurantsOutputSchema = z.object({
   restaurants: z.array(RestaurantSummarySchema),
   allergenNotice: z.string(),
   searchHint: z.string().nullable().optional(),
+  emptyReasonBreakdown: EmptyReasonBreakdownSchema.nullable().optional(),
 });
 
 export const GetMenuInputSchema = z.object({
@@ -319,6 +338,7 @@ export const GetMenuOutputSchema = z.object({
     isOpenFlag: z.boolean(),
     availableNow: z.boolean(),
     availabilityReason: z.string(),
+    nextOpenTimeIst: z.string().nullable().optional(),
     distanceKm: z.number(),
     priceBand: z.number().int(),
   }),
@@ -370,6 +390,10 @@ export const CartOutputSchema = z.object({
   items: z.array(CartItemOutputSchema),
   itemCount: z.number().int(),
   subtotal: z.number().int(),
+  deliveryFee: z.number().int().optional(),
+  taxRatePercent: z.number().optional(),
+  taxAmount: z.number().int().optional(),
+  totalPayable: z.number().int().optional(),
   estimatedEtaMinutes: z.number().int().nullable(),
   requiresHighValueApproval: z.boolean(),
   budgetLimit: z.number().int().nullable(),
@@ -395,6 +419,10 @@ export const PreviewOrderOutputSchema = z.object({
   restaurantName: z.string(),
   items: z.array(CartItemOutputSchema),
   subtotal: z.number().int(),
+  deliveryFee: z.number().int().optional(),
+  taxRatePercent: z.number().optional(),
+  taxAmount: z.number().int().optional(),
+  totalPayable: z.number().int().optional(),
   estimatedEtaMinutes: z.number().int(),
   deliveryCity: z.string(),
   deliveryAddress: z.string().nullable(),
@@ -437,6 +465,10 @@ export const OrderOutputSchema = z.object({
   restaurantName: z.string(),
   items: z.array(CartItemOutputSchema),
   subtotal: z.number().int(),
+  deliveryFee: z.number().int().optional(),
+  taxRatePercent: z.number().optional(),
+  taxAmount: z.number().int().optional(),
+  totalPayable: z.number().int().optional(),
   estimatedEtaMinutes: z.number().int(),
   deliveryCity: z.string(),
   deliveryAddress: z.string().nullable(),
@@ -561,6 +593,9 @@ export const TurnConstraintsSchema = z.object({
     .optional()
     .default([]),
   maxTotalBudgetInr: z.number().int().positive().max(100000).nullable().optional(),
+  maxPerDishPriceInr: z.number().int().positive().max(100000).nullable().optional(),
+  requestedQuantity: z.number().int().min(1).max(25).nullable().optional(),
+  budgetOverrideInr: z.number().int().positive().max(100000).nullable().optional(),
 });
 
 export type TurnConstraints = z.infer<typeof TurnConstraintsSchema>;

@@ -1,5 +1,6 @@
 import {
   HIGH_VALUE_THRESHOLD_INR,
+  computeOrderPricing,
   normalizeAllergenList,
   type DietType,
   type VegType,
@@ -143,6 +144,10 @@ export interface CartPolicyItem {
 export interface CartPolicyEvaluation {
   allowed: boolean;
   subtotal: number;
+  deliveryFee: number;
+  taxRatePercent: number;
+  taxAmount: number;
+  totalPayable: number;
   requiresHighValueApproval: boolean;
   budgetViolation: boolean;
   budgetReason: string | null;
@@ -185,6 +190,7 @@ export function evaluateCartPolicy(
     }
   }
 
+  const pricing = computeOrderPricing(subtotal);
   const effectiveBudget =
     options.explicitBudget !== undefined
       ? options.explicitBudget
@@ -194,16 +200,21 @@ export function evaluateCartPolicy(
 
   let budgetViolation = false;
   let budgetReason: string | null = null;
-  if (effectiveBudget !== null && subtotal > effectiveBudget) {
+  if (effectiveBudget !== null && pricing.totalPayable > effectiveBudget) {
     budgetViolation = true;
-    budgetReason = `Cart subtotal ₹${subtotal} exceeds spending limit of ₹${effectiveBudget}.`;
+    budgetReason = `Order total ₹${pricing.totalPayable} (subtotal ₹${subtotal} + delivery ₹${pricing.deliveryFee} + GST ${pricing.taxRatePercent}% ₹${pricing.taxAmount}) exceeds spending limit of ₹${effectiveBudget}.`;
   }
 
+  // High-value secondary approval threshold (> ₹2,000) preserves subtotal semantics (₹1,999/₹2,000/₹2,001)
   const requiresHighValueApproval = subtotal > HIGH_VALUE_THRESHOLD_INR;
 
   return {
     allowed: itemViolations.length === 0 && !budgetViolation,
     subtotal,
+    deliveryFee: pricing.deliveryFee,
+    taxRatePercent: pricing.taxRatePercent,
+    taxAmount: pricing.taxAmount,
+    totalPayable: pricing.totalPayable,
     requiresHighValueApproval,
     budgetViolation,
     budgetReason,

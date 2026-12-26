@@ -4,11 +4,13 @@ import type { DetectedLanguage, PreferredLanguage } from './constants.js';
 const DEVANAGARI_REGEX = /[\u0900-\u097F]/;
 const LATIN_WORD_REGEX = /[a-zA-Z]{2,}/;
 
-// Devanagari digits ०-९ -> ASCII 0-9 (internal parsing only; never mutates original transcript)
+// Devanagari digits ०-९ -> ASCII 0-9 & strip Indian/Western thousands commas (e.g. "1,000" -> "1000")
 function normalizeDigitsForParsing(text: string): string {
-  return text.replace(/[\u0966-\u096F]/g, (ch) =>
-    String(ch.charCodeAt(0) - 0x0966),
-  );
+  return text
+    .replace(/[\u0966-\u096F]/g, (ch) =>
+      String(ch.charCodeAt(0) - 0x0966),
+    )
+    .replace(/(\d),(?=\d{3}(?!\d))/g, '$1');
 }
 
 // Unicode-safe token boundary helper (JS \b fails on Devanagari combining marks)
@@ -124,7 +126,13 @@ export function getVoiceRecognitionLocale(
 export interface NormalizedFoodConstraints {
   detectedLanguage: DetectedLanguage;
   quantity: number | null;
+  estimatedPartySize: number | null;
   maxPriceInr: number | null;
+  budgetScope: 'per_dish' | 'total_order' | 'unspecified';
+  maxPerDishPriceInr: number | null;
+  maxTotalBudgetInr: number | null;
+  replaceBudget: boolean;
+  clearBudget: boolean;
   maxEtaMinutes: number | null;
   vegOnly: boolean | null;
   jainFriendly: boolean | null;
@@ -140,6 +148,8 @@ export interface NormalizedFoodConstraints {
     wantsSwap: boolean;
     wantsCancel: boolean;
     isAmbiguousApproval: boolean;
+    isAmbiguousBareReply: boolean;
+    clearFilters: boolean;
   };
 }
 
@@ -176,13 +186,14 @@ export function extractNormalizedFoodConstraints(
   const normalizedDigits = normalizeDigitsForParsing(text);
   const lower = normalizedDigits.toLowerCase();
 
-  // Budget parsing: English ("under Rs. 400"), Romanized Hinglish, Devanagari digits & spoken Hindi hundreds
+  // Budget parsing: English ("under Rs. 400", "₹1,000"), Romanized Hinglish, Devanagari digits & spoken Hindi hundreds
   let maxPriceInr: number | null = null;
   const pricePatterns = [
-    /(?:under|below|within|less\s+than|max|budget(?:\s+of)?|upto|up\s+to|अंडर|अधिकतम|बजट)\s*(?:₹|rs\.?|inr|rupees)?\s*(\d{2,5})/iu,
-    /₹?\s*(\d{2,5})\s*(?:rs\.?|inr|rupees|rupay|rupaye|रुपये|रुपए|रूपये|रुपया|रु\.?)?\s*(?:ke\s+andar|tak|se\s+kam|mein|me|budget|or\s+less|के\s+अंदर|से\s+कम|तक|में|अंदर)/iu,
-    /(\d{2,5})\s*(?:रुपये|रुपए|रूपये|रुपया|रु\.?)(?:\s|$|[,.!?])/iu,
-    /₹\s*(\d{2,5})\b/,
+    /(?:increase|raise|bump|change|update|set|make|allow|new|my|the)?\s*(?:budget|limit|cap|बजट)\s*(?:is\s+now|to|of|at|=|badha\s*kar|kar\s*do|रखो|कर\s*दो)?\s*(?:₹|rs\.?|inr|rupees)?\s*(\d{2,6})/iu,
+    /(?:under|below|within|less\s+than|max|upto|up\s+to|actually\s+up\s+to|okay\s+up\s+to|अंडर|अधिकतम|बजट)\s*(?:₹|rs\.?|inr|rupees)?\s*(\d{2,6})/iu,
+    /₹?\s*(\d{2,6})\s*(?:rs\.?|inr|rupees|rupay|rupaye|रुपये|रुपए|रूपये|रुपया|रु\.?)?\s*(?:ke\s+andar|tak|se\s+kam|mein|me|budget|or\s+less|each|per\s+(?:dish|plate|person|item|head)|total|altogether|all\s+together|combined|overall|for\s+(?:both|two|three|four|\d+)|के\s+अंदर|से\s+कम|तक|में|अंदर|कुल)/iu,
+    /(\d{2,6})\s*(?:रुपये|रुपए|रूपये|रुपया|रु\.?)(?:\s|$|[,.!?])/iu,
+    /₹\s*(\d{2,6})\b/,
   ];
   for (const pat of pricePatterns) {
     const m = pat.exec(lower);
@@ -206,6 +217,26 @@ export function extractNormalizedFoodConstraints(
       maxPriceInr = 1000;
     }
   }
+
+  const clearBudget =
+    /\b(no\s+budget(?:\s+limit)?|remove\s+(?:my\s+|the\s+)?budget|any\s+budget|without\s+(?:a\s+)?budget|unlimited\s+budget|budget\s+(?:hata|remove|clear))\b/i.test(
+      lower,
+    ) || /बजट\s*(?:हटा|नहीं|सीमा\s+नहीं)/iu.test(lower);
+
+  const replaceBudget =
+    !clearBudget &&
+    maxPriceInr !== null &&
+    (/\b(?:increase|raise|bump|extend|stretch|lift|change|update|set|make|new)\b.*\b(?:budget|limit|cap|₹|rs\.?|rupees|\d{2,6})\b/i.test(
+      lower,
+    ) ||
+      /\b(?:budget|limit|cap)\s*(?:is\s+now|to|badha|badhao|badha\s*kar|kar\s*do)\b/i.test(
+        lower,
+      ) ||
+      /\b(?:actually|instead|now)\b.*\b(?:₹|rs\.?|rupees)\s*\d{2,6}/i.test(lower) ||
+      /\b(?:up\s+to|upto)\s*(?:₹|rs\.?|rupees)?\s*\d{2,6}\s*(?:instead|is\s+fine|is\s+ok|works)\b/i.test(
+        lower,
+      ) ||
+      /बजट\s*(?:बढ़ा|बढ़ा|बदल|कर\s*दो)/iu.test(lower));
 
   // ETA parsing: English, Hinglish, and Devanagari ("30 मिनट में", "आधे घंटे में")
   let maxEtaMinutes: number | null = null;
@@ -232,6 +263,38 @@ export function extractNormalizedFoodConstraints(
     maxEtaMinutes = 60;
   }
 
+  // Party size extraction ("for two", "for 2 people", "2 logon ke liye", "दो लोगों के लिए")
+  let estimatedPartySize: number | null = null;
+  const partyDigitMatch =
+    /\b(?:for|split\s+between)\s+(\d{1,2})\s*(?:people|persons?|pax|friends?|guests?|folks?|adults?|log|logon|of\s+us)?\b/i.exec(
+      lower,
+    );
+  const partyWordMatch =
+    /\b(?:for|split\s+between)\s+(both|two|three|four|five|six|seven|eight|nine|ten|do|teen|char|chaar|paanch|panch)(?:\s+(?:people|persons?|pax|friends?|guests?|folks?|adults?|of\s+us|log|logon))?\b/i.exec(
+      lower,
+    );
+  const hinglishPartyMatch =
+    /\b(\d{1,2}|do|teen|char|chaar|paanch|panch)\s+(?:log|logon|logo)\s+(?:ke\s+liye|ka)\b/i.exec(
+      lower,
+    );
+  const devPartyMatch =
+    /(?:^|[\s,])(\d{1,2}|दो|तीन|चार|पांच|पाँच|छह|सात|आठ)\s*(?:लोगों\s+के\s+लिए|लोग|व्यक्ति)/iu.exec(
+      lower,
+    );
+  if (partyDigitMatch?.[1]) {
+    const n = Number(partyDigitMatch[1]);
+    if (n >= 1 && n <= 25 && n !== maxPriceInr && n !== maxEtaMinutes) estimatedPartySize = n;
+  } else if (partyWordMatch?.[1]) {
+    estimatedPartySize =
+      partyWordMatch[1] === 'both' ? 2 : (NUMBER_WORD_MAP[partyWordMatch[1]] ?? null);
+  } else if (hinglishPartyMatch?.[1]) {
+    const tok = hinglishPartyMatch[1];
+    estimatedPartySize = /^\d+$/.test(tok) ? Number(tok) : (NUMBER_WORD_MAP[tok] ?? null);
+  } else if (devPartyMatch?.[1]) {
+    const tok = devPartyMatch[1];
+    estimatedPartySize = /^\d+$/.test(tok) ? Number(tok) : (NUMBER_WORD_MAP[tok] ?? null);
+  }
+
   // Quantity extraction: avoid mistaking Hindi auxiliary verb "kar do" / "कर दो" for quantity 2
   let quantity: number | null = null;
   const digitQtyMatch =
@@ -244,11 +307,15 @@ export function extractNormalizedFoodConstraints(
       lower,
     );
   const leadingQtyWord =
-    /^(?:yaar\s+|please\s+|mujhe\s+|give\s+me\s+|order\s+|add\s+|मुझे\s+|कृपया\s+|यार\s+)?(one|two|three|four|five|six|seven|eight|nine|ten|ek|do|teen|char|chaar|paanch|panch|das|एक|दो|तीन|चार|पांच|पाँच|छह|छः|छे|सात|आठ|नौ|दस)\s+(?!(?:aur|se|ke|ki|mein|tak|rupay|din|और|से|के|की|में|तक|रुपये|रुपए|घंटा|घंटे|मिनट|दिन|प्लेट\s+नहीं)\b)[a-z\u0900-\u097F]/iu.exec(
+    /^(?:yaar\s+|please\s+|mujhe\s+|give\s+me\s+|order\s+|add\s+|मुझे\s+|कृपया\s+|यार\s+)?(one|two|three|four|five|six|seven|eight|nine|ten|ek|do|teen|char|chaar|paanch|panch|das|एक|दो|तीन|चार|पांच|पाँच|छह|छः|छे|सात|आठ|नौ|दस)\s+(?!(?:aur|se|ke|ki|mein|tak|rupay|din|sau|so|और|से|के|की|में|तक|रुपये|रुपए|सौ|सो|हजार|हज़ार|घंटा|घंटे|मिनट|दिन|प्लेट\s+नहीं)\b)[a-z\u0900-\u097F]/iu.exec(
       lower.trim(),
     );
   const devanagariQtyBeforeNoun =
     /(?:^|[\s,])(एक|दो|तीन|चार|पांच|पाँच|छह|छः|छे|सात|आठ|नौ|दस)\s+(?:(?:मसाला|वेज|शाकाहारी|नॉनवेज|जैन|तीखा|पनीर|तंदूरी|स्पेशल|गरम|ठंडा)\s+)?(प्लेट्स?|प्लेट|बिरयानी|डोसा|इडली|वड़ा|समोसा|रोटी|नान|पनीर|थाली|डिश|आइटम|बॉक्स|veg|paneer|masala|dosa|idli|biryani|plates?|items?)/iu.exec(
+      lower,
+    );
+  const wordQtyAfterVerb =
+    /\b(?:order|add|get|give\s+me|send|want|bring)\s+(one|two|three|four|five|six|seven|eight|nine|ten)\s+(?!(?:hundred|thousand|people|persons?|mins?|minutes?|hours?)\b)[a-z]/i.exec(
       lower,
     );
 
@@ -266,11 +333,52 @@ export function extractNormalizedFoodConstraints(
     ) {
       quantity = candidate;
     }
+  } else if (wordQtyAfterVerb?.[1]) {
+    quantity = NUMBER_WORD_MAP[wordQtyAfterVerb[1]] ?? null;
   } else if (digitQtyMatch?.[1]) {
     const n = Number(digitQtyMatch[1]);
     // Ignore numbers that matched price or ETA values
     if (n >= 1 && n <= 25 && n !== maxPriceInr && n !== maxEtaMinutes) {
       quantity = n;
+    }
+  }
+
+  // If user specified "dinner for two" without an explicit dish count, propagate party size as requested quantity
+  if (quantity === null && estimatedPartySize !== null && estimatedPartySize >= 1) {
+    quantity = estimatedPartySize;
+  }
+
+  // Distinguish per-dish budget vs total order budget (including multi-person / multi-quantity requests)
+  let budgetScope: NormalizedFoodConstraints['budgetScope'] = 'unspecified';
+  let maxPerDishPriceInr: number | null = null;
+  let maxTotalBudgetInr: number | null = null;
+  if (maxPriceInr !== null && !clearBudget) {
+    const explicitPerDish =
+      /\b(?:each|per\s+(?:dish|plate|item|meal|bowl|person|head|serving|box)|a\s+dish|a\s+plate|har\s+(?:dish|plate|item))\b/i.test(
+        lower,
+      ) || /(?:प्रत्येक|प्रति\s+(?:डिश|प्लेट|व्यक्ति)|हर\s+(?:डिश|प्लेट))/iu.test(lower);
+    const explicitTotal =
+      /\b(?:total|altogether|all\s+together|combined|overall|in\s+all|together|for\s+(?:both|all|two|three|four|\d+)|dono|kul|milakar|including\s+(?:delivery|fees?|tax(?:es)?|gst))\b/i.test(
+        lower,
+      ) || /(?:कुल|मिलाकर|दोनों|सब\s+मिला)/iu.test(lower);
+
+    if (explicitPerDish && !explicitTotal) {
+      budgetScope = 'per_dish';
+      maxPerDishPriceInr = maxPriceInr;
+      maxTotalBudgetInr = null;
+    } else if (
+      explicitTotal ||
+      (quantity !== null && quantity >= 2) ||
+      (estimatedPartySize !== null && estimatedPartySize >= 2)
+    ) {
+      budgetScope = 'total_order';
+      maxTotalBudgetInr = maxPriceInr;
+      maxPerDishPriceInr = null;
+    } else {
+      // Single-dish / unspecified request: enforce as total order budget as well as per-dish upper bound
+      budgetScope = 'unspecified';
+      maxTotalBudgetInr = maxPriceInr;
+      maxPerDishPriceInr = maxPriceInr;
     }
   }
 
@@ -409,10 +517,26 @@ export function extractNormalizedFoodConstraints(
     ) ||
     /(?:शायद|पता\s+नहीं|देखते\s+हैं|सोचता\s+हूँ|सोचती\s+हूँ)/iu.test(lower);
 
+  const isAmbiguousBareReply =
+    /^(?:yes|yeah|yep|yup|ya|ok|okay|k|sure|fine|alright|haan|ha|han|ji|theek\s*hai|no|nope|nah|nahi|nahin|na|हाँ|हां|हा|जी|ठीक\s*है|नहीं|ना)[.!?\s]*$/iu.test(
+      text.trim(),
+    );
+
+  const clearFilters =
+    /\b(reset|clear)\s+(?:all\s+)?(?:filters?|constraints?|preferences?|search)\b|\bstart\s+over\b/i.test(
+      lower,
+    );
+
   return {
     detectedLanguage,
     quantity,
+    estimatedPartySize,
     maxPriceInr,
+    budgetScope,
+    maxPerDishPriceInr,
+    maxTotalBudgetInr,
+    replaceBudget,
+    clearBudget,
     maxEtaMinutes,
     vegOnly,
     jainFriendly,
@@ -428,6 +552,8 @@ export function extractNormalizedFoodConstraints(
       wantsSwap,
       wantsCancel,
       isAmbiguousApproval,
+      isAmbiguousBareReply,
+      clearFilters,
     },
   };
 }

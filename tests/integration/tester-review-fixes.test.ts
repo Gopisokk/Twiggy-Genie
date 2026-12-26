@@ -169,23 +169,30 @@ describe('Independent Tester Review — All 6 Findings Regression Suite', () => 
     });
     expect(freshProfile.allergens).toEqual([]);
 
-    // maxTotalBudgetInr blocks adding items whose subtotal exceeds ₹300 (D0005 ₹286 x 2 = ₹572)
+    // maxTotalBudgetInr blocks adding items whose total payable (incl. delivery + GST) exceeds ₹300
+    // (D0005 is ₹286: qty 1 -> ₹286 + ₹30 + ₹14 = ₹330 > ₹300; qty 2 -> ₹572 + ₹30 + ₹29 = ₹631 > ₹300)
     await expect(
       addToCart(auth, { dishId: 'D0005', quantity: 2 }, DAYTIME_IST, {
         constraints: { maxTotalBudgetInr: 300 },
       }),
     ).rejects.toMatchObject({ code: 'BUDGET_EXCEEDED' });
+    await expect(
+      addToCart(auth, { dishId: 'D0005', quantity: 1 }, DAYTIME_IST, {
+        constraints: { maxTotalBudgetInr: 300 },
+      }),
+    ).rejects.toMatchObject({ code: 'BUDGET_EXCEEDED' });
 
-    // Preview binds constraints into confirmation snapshot; placeOrder enforces them too
+    // Preview binds constraints into confirmation snapshot; placeOrder enforces tighter constraints too
     await addToCart(auth, { dishId: 'D0005', quantity: 1 }, DAYTIME_IST, {
-      constraints: { maxTotalBudgetInr: 300 },
+      constraints: { maxTotalBudgetInr: 350 },
     });
     const prev = await previewOrder(auth, { enforceBudget: true }, DAYTIME_IST, {
-      constraints: { maxTotalBudgetInr: 300 },
+      constraints: { maxTotalBudgetInr: 350 },
     });
+    expect(prev.totalPayable).toBe(330);
     await expect(
       placeOrder(auth, { confirmationId: prev.confirmationId }, DAYTIME_IST, {
-        constraints: { maxTotalBudgetInr: 200 },
+        constraints: { maxTotalBudgetInr: 300 },
       }),
     ).rejects.toMatchObject({ code: 'BUDGET_EXCEEDED' });
   });
