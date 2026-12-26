@@ -410,6 +410,7 @@ model ProviderQuotaState {
   healthState               String    @default("CLOSED") @map("health_state")
   consecutiveFailures       Int       @default(0) @map("consecutive_failures")
   disabledConfigReason      String?   @map("disabled_config_reason")
+  failureEpoch              Int       @default(0) @map("failure_epoch")
   updatedAt                 DateTime  @updatedAt @map("updated_at")
 
   @@index([providerId])

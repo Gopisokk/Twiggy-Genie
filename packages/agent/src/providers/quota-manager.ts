@@ -31,6 +31,7 @@ export interface ProviderModelQuotaState {
   healthState: HealthState;
   consecutiveFailures: number;
   disabledConfigReason: DisabledConfigReason;
+  failureEpoch: number;
 }
 
 export interface FailoverEventRecord {
@@ -43,6 +44,11 @@ export interface FailoverEventRecord {
   conversationId?: string;
 }
 
+export interface ProviderQuotaSuccessOptions {
+  usage?: { promptTokens?: number; completionTokens?: number };
+  expectedFailureEpoch?: number;
+}
+
 export interface ProviderQuotaStore {
   readonly kind: 'postgres' | 'file' | 'memory';
   readonly durable: boolean;
@@ -50,9 +56,69 @@ export interface ProviderQuotaStore {
     models: ProviderModelQuotaState[];
     lastFailoverEvent: FailoverEventRecord | null;
   }>;
-  upsertModel(state: ProviderModelQuotaState): Promise<void>;
+  upsertModel(state: ProviderModelQuotaState): Promise<ProviderModelQuotaState | void>;
+  recordFailureAtomic?(state: ProviderModelQuotaState): Promise<ProviderModelQuotaState>;
+  recordSuccessAtomic?(
+    state: ProviderModelQuotaState,
+    expectedFailureEpoch: number,
+  ): Promise<ProviderModelQuotaState>;
   appendFailoverEvent(event: FailoverEventRecord): Promise<void>;
   clearAll?(): Promise<void>;
+}
+
+interface RawQuotaRow {
+  key: string;
+  provider_id: string;
+  model_id: string;
+  requests_made: number;
+  daily_requests_date: string;
+  daily_requests_count: number;
+  rate_limit_responses: number;
+  daily_quota_exhausted: boolean;
+  cooldown_until: Date | string | null;
+  last_retry_after_seconds: number | null;
+  last_reset_source: string | null;
+  last_success_at: Date | string | null;
+  last_failure_at: Date | string | null;
+  last_failure_code: string | null;
+  estimated_prompt_tokens: number;
+  estimated_completion_tokens: number;
+  health_state: string;
+  consecutive_failures: number;
+  disabled_config_reason: string | null;
+  failure_epoch: number;
+}
+
+function toIso(val: Date | string | null | undefined): string | null {
+  if (!val) return null;
+  if (val instanceof Date) return val.toISOString();
+  const parsed = Date.parse(val);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+}
+
+function mapRawRow(row: RawQuotaRow): ProviderModelQuotaState {
+  return {
+    key: row.key,
+    providerId: row.provider_id as LlmProviderId,
+    modelId: row.model_id,
+    requestsMade: Number(row.requests_made),
+    dailyRequestsDate: row.daily_requests_date,
+    dailyRequestsCount: Number(row.daily_requests_count),
+    rateLimitResponses: Number(row.rate_limit_responses),
+    dailyQuotaExhausted: Boolean(row.daily_quota_exhausted),
+    cooldownUntil: toIso(row.cooldown_until),
+    lastRetryAfterSeconds: row.last_retry_after_seconds,
+    lastResetSource: (row.last_reset_source as QuotaResetSource | null) ?? null,
+    lastSuccessAt: toIso(row.last_success_at),
+    lastFailureAt: toIso(row.last_failure_at),
+    lastFailureCode: (row.last_failure_code as ProviderErrorKind | null) ?? null,
+    estimatedPromptTokens: Number(row.estimated_prompt_tokens),
+    estimatedCompletionTokens: Number(row.estimated_completion_tokens),
+    healthState: row.health_state as HealthState,
+    consecutiveFailures: Number(row.consecutive_failures),
+    disabledConfigReason: (row.disabled_config_reason as DisabledConfigReason) ?? null,
+    failureEpoch: Number(row.failure_epoch ?? 0),
+  };
 }
 
 interface PersistedQuotaFile {
@@ -108,13 +174,19 @@ function createEmptyEntry(
     healthState: 'CLOSED',
     consecutiveFailures: 0,
     disabledConfigReason: null,
+    failureEpoch: 0,
   };
 }
 
 /**
  * Shared durable PostgreSQL store for multi-container and restart-safe cooldowns.
- * Uses monotonic cooldown merging on upsert so concurrent containers never shorten
- * another instance's active cooldown or erase disabled config reasons.
+ * Uses single-statement atomic `INSERT ... ON CONFLICT (key) DO UPDATE SET ... RETURNING *`
+ * with monotonic `failure_epoch` fencing:
+ * - Zero TOCTOU races and zero avoidable P2002 errors on concurrent cold inserts.
+ * - Longer cooldowns can never be overwritten by shorter cooldowns.
+ * - `last_retry_after_seconds` and `last_reset_source` stay coupled to the winning cooldown.
+ * - Active `OPEN` / disabled states never revert to `CLOSED` on transient failures.
+ * - Stale in-flight successes (`expectedFailureEpoch < failure_epoch`) cannot clear newer failures.
  */
 export class PostgresProviderQuotaStore implements ProviderQuotaStore {
   public readonly kind = 'postgres' as const;
@@ -151,6 +223,7 @@ export class PostgresProviderQuotaStore implements ProviderQuotaStore {
       healthState: row.healthState as HealthState,
       consecutiveFailures: row.consecutiveFailures,
       disabledConfigReason: row.disabledConfigReason as DisabledConfigReason,
+      failureEpoch: row.failureEpoch,
     }));
 
     const lastFailoverEvent: FailoverEventRecord | null = latestEvent
@@ -170,113 +243,233 @@ export class PostgresProviderQuotaStore implements ProviderQuotaStore {
     return { models, lastFailoverEvent };
   }
 
-  public async upsertModel(state: ProviderModelQuotaState): Promise<void> {
-    const cdDate = state.cooldownUntil ? new Date(state.cooldownUntil) : null;
-    const succDate = state.lastSuccessAt ? new Date(state.lastSuccessAt) : null;
-    const failDate = state.lastFailureAt ? new Date(state.lastFailureAt) : null;
+  public async recordFailureAtomic(
+    state: ProviderModelQuotaState,
+  ): Promise<ProviderModelQuotaState> {
+    const cdIso = state.cooldownUntil;
+    const failIso = state.lastFailureAt ?? new Date().toISOString();
+    const rateLimitDelta =
+      state.lastFailureCode === 'RATE_LIMITED' ||
+      state.lastFailureCode === 'DAILY_QUOTA_EXCEEDED'
+        ? 1
+        : 0;
 
-    await prisma.$transaction(async (tx) => {
-      const existing = await tx.providerQuotaState.findUnique({
-        where: { key: state.key },
-      });
+    const rows = await prisma.$queryRaw<RawQuotaRow[]>`
+      INSERT INTO "provider_quota_states" (
+        "key",
+        "provider_id",
+        "model_id",
+        "requests_made",
+        "daily_requests_date",
+        "daily_requests_count",
+        "rate_limit_responses",
+        "daily_quota_exhausted",
+        "cooldown_until",
+        "last_retry_after_seconds",
+        "last_reset_source",
+        "last_success_at",
+        "last_failure_at",
+        "last_failure_code",
+        "estimated_prompt_tokens",
+        "estimated_completion_tokens",
+        "health_state",
+        "consecutive_failures",
+        "disabled_config_reason",
+        "failure_epoch",
+        "updated_at"
+      ) VALUES (
+        ${state.key},
+        ${state.providerId},
+        ${state.modelId},
+        1,
+        ${state.dailyRequestsDate},
+        1,
+        ${rateLimitDelta},
+        ${state.dailyQuotaExhausted},
+        CASE WHEN ${cdIso}::text IS NULL THEN NULL ELSE (CAST(${cdIso} AS timestamptz) AT TIME ZONE 'UTC')::timestamp(3) END,
+        ${state.lastRetryAfterSeconds},
+        ${state.lastResetSource},
+        NULL,
+        (CAST(${failIso} AS timestamptz) AT TIME ZONE 'UTC')::timestamp(3),
+        ${state.lastFailureCode},
+        0,
+        0,
+        ${state.healthState},
+        1,
+        ${state.disabledConfigReason},
+        1,
+        CURRENT_TIMESTAMP
+      )
+      ON CONFLICT ("key") DO UPDATE SET
+        "requests_made" = "provider_quota_states"."requests_made" + 1,
+        "daily_requests_date" = CASE
+          WHEN EXCLUDED."daily_requests_date" >= "provider_quota_states"."daily_requests_date"
+            THEN EXCLUDED."daily_requests_date"
+          ELSE "provider_quota_states"."daily_requests_date"
+        END,
+        "daily_requests_count" = CASE
+          WHEN EXCLUDED."daily_requests_date" > "provider_quota_states"."daily_requests_date"
+            THEN 1
+          WHEN EXCLUDED."daily_requests_date" = "provider_quota_states"."daily_requests_date"
+            THEN "provider_quota_states"."daily_requests_count" + 1
+          ELSE "provider_quota_states"."daily_requests_count"
+        END,
+        "rate_limit_responses" = "provider_quota_states"."rate_limit_responses" + EXCLUDED."rate_limit_responses",
+        "daily_quota_exhausted" = "provider_quota_states"."daily_quota_exhausted" OR EXCLUDED."daily_quota_exhausted",
+        "last_retry_after_seconds" = CASE
+          WHEN EXCLUDED."cooldown_until" IS NOT NULL
+            AND ("provider_quota_states"."cooldown_until" IS NULL OR EXCLUDED."cooldown_until" > "provider_quota_states"."cooldown_until")
+            THEN EXCLUDED."last_retry_after_seconds"
+          WHEN "provider_quota_states"."cooldown_until" IS NOT NULL
+            THEN "provider_quota_states"."last_retry_after_seconds"
+          ELSE COALESCE(EXCLUDED."last_retry_after_seconds", "provider_quota_states"."last_retry_after_seconds")
+        END,
+        "last_reset_source" = CASE
+          WHEN EXCLUDED."cooldown_until" IS NOT NULL
+            AND ("provider_quota_states"."cooldown_until" IS NULL OR EXCLUDED."cooldown_until" > "provider_quota_states"."cooldown_until")
+            THEN EXCLUDED."last_reset_source"
+          WHEN "provider_quota_states"."cooldown_until" IS NOT NULL
+            THEN "provider_quota_states"."last_reset_source"
+          ELSE COALESCE(EXCLUDED."last_reset_source", "provider_quota_states"."last_reset_source")
+        END,
+        "cooldown_until" = CASE
+          WHEN "provider_quota_states"."cooldown_until" IS NULL THEN EXCLUDED."cooldown_until"
+          WHEN EXCLUDED."cooldown_until" IS NULL THEN "provider_quota_states"."cooldown_until"
+          WHEN EXCLUDED."cooldown_until" > "provider_quota_states"."cooldown_until" THEN EXCLUDED."cooldown_until"
+          ELSE "provider_quota_states"."cooldown_until"
+        END,
+        "disabled_config_reason" = COALESCE("provider_quota_states"."disabled_config_reason", EXCLUDED."disabled_config_reason"),
+        "consecutive_failures" = "provider_quota_states"."consecutive_failures" + 1,
+        "health_state" = CASE
+          WHEN COALESCE("provider_quota_states"."disabled_config_reason", EXCLUDED."disabled_config_reason") IS NOT NULL THEN 'OPEN'
+          WHEN GREATEST("provider_quota_states"."cooldown_until", EXCLUDED."cooldown_until") > EXCLUDED."last_failure_at" THEN 'OPEN'
+          WHEN "provider_quota_states"."health_state" = 'OPEN' THEN 'OPEN'
+          WHEN EXCLUDED."health_state" = 'OPEN' THEN 'OPEN'
+          ELSE EXCLUDED."health_state"
+        END,
+        "last_failure_at" = GREATEST("provider_quota_states"."last_failure_at", EXCLUDED."last_failure_at"),
+        "last_failure_code" = CASE
+          WHEN EXCLUDED."last_failure_at" >= COALESCE("provider_quota_states"."last_failure_at", EXCLUDED."last_failure_at")
+            THEN EXCLUDED."last_failure_code"
+          ELSE "provider_quota_states"."last_failure_code"
+        END,
+        "failure_epoch" = "provider_quota_states"."failure_epoch" + 1,
+        "updated_at" = CURRENT_TIMESTAMP
+      RETURNING *
+    `;
 
-      if (!existing) {
-        await tx.providerQuotaState.create({
-          data: {
-            key: state.key,
-            providerId: state.providerId,
-            modelId: state.modelId,
-            requestsMade: state.requestsMade,
-            dailyRequestsDate: state.dailyRequestsDate,
-            dailyRequestsCount: state.dailyRequestsCount,
-            rateLimitResponses: state.rateLimitResponses,
-            dailyQuotaExhausted: state.dailyQuotaExhausted,
-            cooldownUntil: cdDate,
-            lastRetryAfterSeconds: state.lastRetryAfterSeconds,
-            lastResetSource: state.lastResetSource,
-            lastSuccessAt: succDate,
-            lastFailureAt: failDate,
-            lastFailureCode: state.lastFailureCode,
-            estimatedPromptTokens: state.estimatedPromptTokens,
-            estimatedCompletionTokens: state.estimatedCompletionTokens,
-            healthState: state.healthState,
-            consecutiveFailures: state.consecutiveFailures,
-            disabledConfigReason: state.disabledConfigReason,
-          },
-        });
-        return;
-      }
+    return mapRawRow(rows[0]!);
+  }
 
-      // Monotonic safety: keep the furthest future cooldown unless this write is a fresh success clearing it
-      const isFreshSuccess =
-        state.healthState === 'CLOSED' &&
-        !state.disabledConfigReason &&
-        state.lastSuccessAt !== null &&
-        (!existing.lastFailureAt ||
-          new Date(state.lastSuccessAt).getTime() >= existing.lastFailureAt.getTime());
+  public async recordSuccessAtomic(
+    state: ProviderModelQuotaState,
+    expectedFailureEpoch: number,
+  ): Promise<ProviderModelQuotaState> {
+    const succIso = state.lastSuccessAt ?? new Date().toISOString();
+    const promptDelta = Math.max(0, state.estimatedPromptTokens);
+    const compDelta = Math.max(0, state.estimatedCompletionTokens);
 
-      const mergedCooldown = isFreshSuccess
-        ? null
-        : existing.cooldownUntil && cdDate
-          ? existing.cooldownUntil.getTime() > cdDate.getTime()
-            ? existing.cooldownUntil
-            : cdDate
-          : cdDate ?? existing.cooldownUntil;
+    const rows = await prisma.$queryRaw<RawQuotaRow[]>`
+      INSERT INTO "provider_quota_states" (
+        "key",
+        "provider_id",
+        "model_id",
+        "requests_made",
+        "daily_requests_date",
+        "daily_requests_count",
+        "rate_limit_responses",
+        "daily_quota_exhausted",
+        "cooldown_until",
+        "last_retry_after_seconds",
+        "last_reset_source",
+        "last_success_at",
+        "last_failure_at",
+        "last_failure_code",
+        "estimated_prompt_tokens",
+        "estimated_completion_tokens",
+        "health_state",
+        "consecutive_failures",
+        "disabled_config_reason",
+        "failure_epoch",
+        "updated_at"
+      ) VALUES (
+        ${state.key},
+        ${state.providerId},
+        ${state.modelId},
+        1,
+        ${state.dailyRequestsDate},
+        1,
+        0,
+        false,
+        NULL,
+        NULL,
+        NULL,
+        (CAST(${succIso} AS timestamptz) AT TIME ZONE 'UTC')::timestamp(3),
+        NULL,
+        NULL,
+        ${promptDelta},
+        ${compDelta},
+        'CLOSED',
+        0,
+        NULL,
+        0,
+        CURRENT_TIMESTAMP
+      )
+      ON CONFLICT ("key") DO UPDATE SET
+        "requests_made" = "provider_quota_states"."requests_made" + 1,
+        "daily_requests_date" = CASE
+          WHEN EXCLUDED."daily_requests_date" >= "provider_quota_states"."daily_requests_date"
+            THEN EXCLUDED."daily_requests_date"
+          ELSE "provider_quota_states"."daily_requests_date"
+        END,
+        "daily_requests_count" = CASE
+          WHEN EXCLUDED."daily_requests_date" > "provider_quota_states"."daily_requests_date"
+            THEN 1
+          WHEN EXCLUDED."daily_requests_date" = "provider_quota_states"."daily_requests_date"
+            THEN "provider_quota_states"."daily_requests_count" + 1
+          ELSE "provider_quota_states"."daily_requests_count"
+        END,
+        "estimated_prompt_tokens" = "provider_quota_states"."estimated_prompt_tokens" + EXCLUDED."estimated_prompt_tokens",
+        "estimated_completion_tokens" = "provider_quota_states"."estimated_completion_tokens" + EXCLUDED."estimated_completion_tokens",
+        "last_success_at" = GREATEST("provider_quota_states"."last_success_at", EXCLUDED."last_success_at"),
+        -- Fence stale in-flight successes: ONLY clear cooldown/exhaustion when expectedFailureEpoch
+        -- matches or exceeds the current DB failure_epoch AND config is not disabled.
+        "daily_quota_exhausted" = CASE
+          WHEN ${expectedFailureEpoch} >= "provider_quota_states"."failure_epoch"
+            AND "provider_quota_states"."disabled_config_reason" IS NULL
+            THEN false
+          ELSE "provider_quota_states"."daily_quota_exhausted"
+        END,
+        "cooldown_until" = CASE
+          WHEN ${expectedFailureEpoch} >= "provider_quota_states"."failure_epoch"
+            AND "provider_quota_states"."disabled_config_reason" IS NULL
+            THEN NULL
+          ELSE "provider_quota_states"."cooldown_until"
+        END,
+        "consecutive_failures" = CASE
+          WHEN ${expectedFailureEpoch} >= "provider_quota_states"."failure_epoch"
+            AND "provider_quota_states"."disabled_config_reason" IS NULL
+            THEN 0
+          ELSE "provider_quota_states"."consecutive_failures"
+        END,
+        "health_state" = CASE
+          WHEN ${expectedFailureEpoch} >= "provider_quota_states"."failure_epoch"
+            AND "provider_quota_states"."disabled_config_reason" IS NULL
+            THEN 'CLOSED'
+          ELSE "provider_quota_states"."health_state"
+        END,
+        "updated_at" = CURRENT_TIMESTAMP
+      RETURNING *
+    `;
 
-      const mergedDisabled = isFreshSuccess
-        ? null
-        : state.disabledConfigReason ?? existing.disabledConfigReason;
+    return mapRawRow(rows[0]!);
+  }
 
-      await tx.providerQuotaState.update({
-        where: { key: state.key },
-        data: {
-          requestsMade: Math.max(existing.requestsMade, state.requestsMade),
-          dailyRequestsDate:
-            state.dailyRequestsDate >= existing.dailyRequestsDate
-              ? state.dailyRequestsDate
-              : existing.dailyRequestsDate,
-          dailyRequestsCount:
-            state.dailyRequestsDate > existing.dailyRequestsDate
-              ? state.dailyRequestsCount
-              : state.dailyRequestsDate === existing.dailyRequestsDate
-                ? Math.max(existing.dailyRequestsCount, state.dailyRequestsCount)
-                : existing.dailyRequestsCount,
-          rateLimitResponses: Math.max(existing.rateLimitResponses, state.rateLimitResponses),
-          dailyQuotaExhausted: isFreshSuccess
-            ? false
-            : state.dailyQuotaExhausted || existing.dailyQuotaExhausted,
-          cooldownUntil: mergedCooldown,
-          lastRetryAfterSeconds: state.lastRetryAfterSeconds ?? existing.lastRetryAfterSeconds,
-          lastResetSource: state.lastResetSource ?? existing.lastResetSource,
-          lastSuccessAt:
-            succDate && (!existing.lastSuccessAt || succDate > existing.lastSuccessAt)
-              ? succDate
-              : existing.lastSuccessAt,
-          lastFailureAt:
-            failDate && (!existing.lastFailureAt || failDate > existing.lastFailureAt)
-              ? failDate
-              : existing.lastFailureAt,
-          lastFailureCode: state.lastFailureCode ?? existing.lastFailureCode,
-          estimatedPromptTokens: Math.max(
-            existing.estimatedPromptTokens,
-            state.estimatedPromptTokens,
-          ),
-          estimatedCompletionTokens: Math.max(
-            existing.estimatedCompletionTokens,
-            state.estimatedCompletionTokens,
-          ),
-          healthState: isFreshSuccess
-            ? 'CLOSED'
-            : mergedDisabled
-              ? 'OPEN'
-              : state.healthState,
-          consecutiveFailures: isFreshSuccess
-            ? 0
-            : Math.max(existing.consecutiveFailures, state.consecutiveFailures),
-          disabledConfigReason: mergedDisabled,
-        },
-      });
-    });
+  public async upsertModel(state: ProviderModelQuotaState): Promise<ProviderModelQuotaState> {
+    if (state.lastFailureAt && (!state.lastSuccessAt || state.lastFailureAt >= state.lastSuccessAt)) {
+      return this.recordFailureAtomic(state);
+    }
+    return this.recordSuccessAtomic(state, state.failureEpoch);
   }
 
   public async appendFailoverEvent(event: FailoverEventRecord): Promise<void> {
@@ -321,7 +514,11 @@ export class FileProviderQuotaStore implements ProviderQuotaStore {
       if (parsed.models && typeof parsed.models === 'object') {
         for (const [key, entry] of Object.entries(parsed.models)) {
           if (entry && typeof entry === 'object' && entry.providerId && entry.modelId) {
-            this.cacheModels.set(key, entry);
+            this.cacheModels.set(key, {
+              ...entry,
+              lastResetSource: entry.lastResetSource ?? null,
+              failureEpoch: typeof entry.failureEpoch === 'number' ? entry.failureEpoch : 0,
+            });
           }
         }
       }
@@ -441,7 +638,7 @@ export function resolveQuotaStoreConfig(): {
 
 /**
  * Tracks non-secret usage, cooldowns, provider reset windows, circuit-breaker health,
- * and failover events per (providerId, modelId).
+ * failure epochs, and failover events per (providerId, modelId).
  *
  * Production uses PostgreSQL (`PostgresProviderQuotaStore`) so cooldowns survive
  * restarts, container replacements, and multi-replica deployments.
@@ -493,6 +690,7 @@ export class ProviderQuotaManager {
             this.models.set(key, {
               ...entry,
               lastResetSource: entry.lastResetSource ?? null,
+              failureEpoch: typeof entry.failureEpoch === 'number' ? entry.failureEpoch : 0,
             });
           }
         }
@@ -518,17 +716,16 @@ export class ProviderQuotaManager {
     if (!this.store || !this.persistEnabled) return;
     try {
       const loaded = await this.store.loadAll();
-      // Merge durable rows carefully: remote store is authoritative across container replacements
       const seenKeys = new Set<string>();
       for (const remote of loaded.models) {
         seenKeys.add(remote.key);
         this.models.set(remote.key, {
           ...remote,
           lastResetSource: remote.lastResetSource ?? null,
+          failureEpoch: typeof remote.failureEpoch === 'number' ? remote.failureEpoch : 0,
         });
       }
       if (this.store.kind === 'postgres') {
-        // Clear stale local entries removed from durable store (e.g. test reset or ops clear)
         for (const existingKey of Array.from(this.models.keys())) {
           if (!seenKeys.has(existingKey)) {
             this.models.delete(existingKey);
@@ -611,24 +808,30 @@ export class ProviderQuotaManager {
     modelId: string,
     usage: { promptTokens?: number; completionTokens?: number } | undefined,
     now: Date,
-  ): ProviderModelQuotaState {
+    expectedFailureEpoch?: number,
+  ): { state: ProviderModelQuotaState; deltaPrompt: number; deltaCompletion: number; expectedEpoch: number } {
     const st = this.getState(providerId, modelId, now);
+    const expectedEpoch = expectedFailureEpoch ?? st.failureEpoch;
+    const canClearLocal =
+      expectedEpoch >= st.failureEpoch && st.disabledConfigReason === null;
+    const deltaPrompt = usage?.promptTokens ?? 0;
+    const deltaCompletion = usage?.completionTokens ?? 0;
+
     const updated: ProviderModelQuotaState = {
       ...st,
       requestsMade: st.requestsMade + 1,
       dailyRequestsCount: st.dailyRequestsCount + 1,
-      estimatedPromptTokens: st.estimatedPromptTokens + (usage?.promptTokens ?? 0),
-      estimatedCompletionTokens:
-        st.estimatedCompletionTokens + (usage?.completionTokens ?? 0),
+      estimatedPromptTokens: st.estimatedPromptTokens + deltaPrompt,
+      estimatedCompletionTokens: st.estimatedCompletionTokens + deltaCompletion,
       lastSuccessAt: now.toISOString(),
-      dailyQuotaExhausted: false,
-      cooldownUntil: null,
-      consecutiveFailures: 0,
-      healthState: 'CLOSED',
-      disabledConfigReason: null,
+      dailyQuotaExhausted: canClearLocal ? false : st.dailyQuotaExhausted,
+      cooldownUntil: canClearLocal ? null : st.cooldownUntil,
+      consecutiveFailures: canClearLocal ? 0 : st.consecutiveFailures,
+      healthState: canClearLocal ? 'CLOSED' : st.healthState,
+      disabledConfigReason: st.disabledConfigReason,
     };
     this.models.set(updated.key, updated);
-    return updated;
+    return { state: updated, deltaPrompt, deltaCompletion, expectedEpoch };
   }
 
   public recordSuccess(
@@ -636,12 +839,26 @@ export class ProviderQuotaManager {
     modelId: string,
     usage?: { promptTokens?: number; completionTokens?: number },
     now = new Date(),
+    expectedFailureEpoch?: number,
   ): void {
-    const updated = this.computeSuccessUpdate(providerId, modelId, usage, now);
+    const { state, deltaPrompt, deltaCompletion, expectedEpoch } =
+      this.computeSuccessUpdate(providerId, modelId, usage, now, expectedFailureEpoch);
     if (this.fileStore) {
       this.saveFileSync();
     } else if (this.store && this.persistEnabled) {
-      void this.store.upsertModel(updated).catch(() => undefined);
+      const payload: ProviderModelQuotaState = {
+        ...state,
+        estimatedPromptTokens: deltaPrompt,
+        estimatedCompletionTokens: deltaCompletion,
+      };
+      if (this.store.recordSuccessAtomic) {
+        void this.store
+          .recordSuccessAtomic(payload, expectedEpoch)
+          .then((merged) => this.models.set(merged.key, merged))
+          .catch(() => undefined);
+      } else {
+        void this.store.upsertModel(payload).catch(() => undefined);
+      }
     }
   }
 
@@ -650,12 +867,24 @@ export class ProviderQuotaManager {
     modelId: string,
     usage?: { promptTokens?: number; completionTokens?: number },
     now = new Date(),
+    expectedFailureEpoch?: number,
   ): Promise<void> {
-    const updated = this.computeSuccessUpdate(providerId, modelId, usage, now);
+    const { state, deltaPrompt, deltaCompletion, expectedEpoch } =
+      this.computeSuccessUpdate(providerId, modelId, usage, now, expectedFailureEpoch);
     if (this.fileStore) {
       this.saveFileSync();
     } else if (this.store && this.persistEnabled) {
-      await this.store.upsertModel(updated);
+      const payload: ProviderModelQuotaState = {
+        ...state,
+        estimatedPromptTokens: deltaPrompt,
+        estimatedCompletionTokens: deltaCompletion,
+      };
+      if (this.store.recordSuccessAtomic) {
+        const merged = await this.store.recordSuccessAtomic(payload, expectedEpoch);
+        this.models.set(merged.key, merged);
+      } else {
+        await this.store.upsertModel(payload);
+      }
     }
   }
 
@@ -670,27 +899,27 @@ export class ProviderQuotaManager {
       disableConfig?: boolean;
     },
     now: Date,
-  ): ProviderModelQuotaState {
+  ): { local: ProviderModelQuotaState; delta: ProviderModelQuotaState } {
     const st = this.getState(providerId, modelId, now);
     const consecutiveFailures = st.consecutiveFailures + 1;
 
-    let cooldownUntil = st.cooldownUntil;
-    let dailyQuotaExhausted = st.dailyQuotaExhausted;
-    let healthState: HealthState = st.healthState;
-    let disabledConfigReason = st.disabledConfigReason;
-    let lastRetryAfterSeconds = info.retryAfterSeconds;
-    let lastResetSource: QuotaResetSource | null = info.resetSource ?? st.lastResetSource;
+    let incomingCooldownUntil: string | null = null;
+    let incomingDailyExhausted = false;
+    let incomingHealthState: HealthState = 'CLOSED';
+    let incomingDisabledReason: DisabledConfigReason = null;
+    let incomingRetryAfter: number | null = info.retryAfterSeconds;
+    let incomingResetSource: QuotaResetSource | null = info.resetSource ?? null;
 
     if (
       info.kind === 'AUTH_ERROR' ||
       info.kind === 'INVALID_MODEL' ||
       info.kind === 'PAYMENT_REQUIRED'
     ) {
-      disabledConfigReason = info.kind;
-      healthState = 'OPEN';
-      cooldownUntil = null;
+      incomingDisabledReason = info.kind;
+      incomingHealthState = 'OPEN';
+      incomingCooldownUntil = null;
     } else if (info.kind === 'DAILY_QUOTA_EXCEEDED' || info.disableUntilReset) {
-      dailyQuotaExhausted = true;
+      incomingDailyExhausted = true;
       const resolved = resolveDailyQuotaCooldown(
         providerId,
         {
@@ -699,56 +928,110 @@ export class ProviderQuotaManager {
         },
         now,
       );
-      lastRetryAfterSeconds = resolved.seconds;
-      lastResetSource = resolved.source;
-      cooldownUntil = new Date(now.getTime() + resolved.seconds * 1000).toISOString();
-      healthState = 'OPEN';
+      incomingRetryAfter = resolved.seconds;
+      incomingResetSource = resolved.source;
+      incomingCooldownUntil = new Date(now.getTime() + resolved.seconds * 1000).toISOString();
+      incomingHealthState = 'OPEN';
     } else if (info.kind === 'RATE_LIMITED') {
       const waitSec = info.retryAfterSeconds ?? 60;
-      lastRetryAfterSeconds = waitSec;
-      cooldownUntil = new Date(now.getTime() + waitSec * 1000).toISOString();
-      healthState = 'OPEN';
+      incomingRetryAfter = waitSec;
+      incomingCooldownUntil = new Date(now.getTime() + waitSec * 1000).toISOString();
+      incomingHealthState = 'OPEN';
     } else if (info.kind === 'TOOL_INCOMPATIBLE') {
       const waitSec = info.retryAfterSeconds ?? 300;
-      lastRetryAfterSeconds = waitSec;
-      cooldownUntil = new Date(now.getTime() + waitSec * 1000).toISOString();
-      healthState = 'OPEN';
+      incomingRetryAfter = waitSec;
+      incomingCooldownUntil = new Date(now.getTime() + waitSec * 1000).toISOString();
+      incomingHealthState = 'OPEN';
     } else if (
       info.kind === 'TEMP_OUTAGE' ||
       info.kind === 'STREAM_INTERRUPTED' ||
       info.kind === 'UNKNOWN'
     ) {
-      // Circuit breaker opens after 2 consecutive transient failures
       if (consecutiveFailures >= 2) {
         const waitSec = Math.min(
           300,
           (info.retryAfterSeconds ?? 30) * Math.min(consecutiveFailures, 4),
         );
-        lastRetryAfterSeconds = waitSec;
-        cooldownUntil = new Date(now.getTime() + waitSec * 1000).toISOString();
-        healthState = 'OPEN';
+        incomingRetryAfter = waitSec;
+        incomingCooldownUntil = new Date(now.getTime() + waitSec * 1000).toISOString();
+        incomingHealthState = 'OPEN';
       }
     }
 
-    const updated: ProviderModelQuotaState = {
+    // Merge monotonically into local cache too
+    const existingCdMs = st.cooldownUntil ? Date.parse(st.cooldownUntil) : -Infinity;
+    const incomingCdMs = incomingCooldownUntil ? Date.parse(incomingCooldownUntil) : -Infinity;
+    const winningIncoming = incomingCdMs > existingCdMs;
+    const mergedCooldown =
+      incomingCooldownUntil && winningIncoming
+        ? incomingCooldownUntil
+        : st.cooldownUntil ?? incomingCooldownUntil;
+    const mergedRetryAfter = winningIncoming
+      ? incomingRetryAfter
+      : st.cooldownUntil
+        ? st.lastRetryAfterSeconds
+        : (incomingRetryAfter ?? st.lastRetryAfterSeconds);
+    const mergedResetSource = winningIncoming
+      ? incomingResetSource
+      : st.cooldownUntil
+        ? st.lastResetSource
+        : (incomingResetSource ?? st.lastResetSource);
+    const mergedDisabled = st.disabledConfigReason ?? incomingDisabledReason;
+    const mergedHealth: HealthState =
+      mergedDisabled ||
+      (mergedCooldown && Date.parse(mergedCooldown) > now.getTime()) ||
+      st.healthState === 'OPEN' ||
+      incomingHealthState === 'OPEN'
+        ? 'OPEN'
+        : incomingHealthState;
+
+    const failIso = now.toISOString();
+    const local: ProviderModelQuotaState = {
       ...st,
       requestsMade: st.requestsMade + 1,
       dailyRequestsCount: st.dailyRequestsCount + 1,
       rateLimitResponses:
         st.rateLimitResponses +
         (info.kind === 'RATE_LIMITED' || info.kind === 'DAILY_QUOTA_EXCEEDED' ? 1 : 0),
-      dailyQuotaExhausted,
-      cooldownUntil,
-      lastRetryAfterSeconds,
-      lastResetSource,
-      lastFailureAt: now.toISOString(),
+      dailyQuotaExhausted: st.dailyQuotaExhausted || incomingDailyExhausted,
+      cooldownUntil: mergedCooldown,
+      lastRetryAfterSeconds: mergedRetryAfter,
+      lastResetSource: mergedResetSource,
+      lastFailureAt: failIso,
       lastFailureCode: info.kind,
       consecutiveFailures,
-      healthState,
-      disabledConfigReason,
+      healthState: mergedHealth,
+      disabledConfigReason: mergedDisabled,
+      failureEpoch: st.failureEpoch + 1,
     };
-    this.models.set(updated.key, updated);
-    return updated;
+
+    // Pure delta row for atomic SQL ON CONFLICT merging (avoids poisoning existing DB state with stale local fields)
+    const delta: ProviderModelQuotaState = {
+      key: st.key,
+      providerId,
+      modelId,
+      requestsMade: 1,
+      dailyRequestsDate: st.dailyRequestsDate,
+      dailyRequestsCount: 1,
+      rateLimitResponses:
+        info.kind === 'RATE_LIMITED' || info.kind === 'DAILY_QUOTA_EXCEEDED' ? 1 : 0,
+      dailyQuotaExhausted: incomingDailyExhausted,
+      cooldownUntil: incomingCooldownUntil,
+      lastRetryAfterSeconds: incomingRetryAfter,
+      lastResetSource: incomingResetSource,
+      lastSuccessAt: null,
+      lastFailureAt: failIso,
+      lastFailureCode: info.kind,
+      estimatedPromptTokens: 0,
+      estimatedCompletionTokens: 0,
+      healthState: incomingHealthState,
+      consecutiveFailures: 1,
+      disabledConfigReason: incomingDisabledReason,
+      failureEpoch: st.failureEpoch + 1,
+    };
+
+    this.models.set(local.key, local);
+    return { local, delta };
   }
 
   public recordFailure(
@@ -763,11 +1046,18 @@ export class ProviderQuotaManager {
     },
     now = new Date(),
   ): void {
-    const updated = this.computeFailureUpdate(providerId, modelId, info, now);
+    const { delta } = this.computeFailureUpdate(providerId, modelId, info, now);
     if (this.fileStore) {
       this.saveFileSync();
     } else if (this.store && this.persistEnabled) {
-      void this.store.upsertModel(updated).catch(() => undefined);
+      if (this.store.recordFailureAtomic) {
+        void this.store
+          .recordFailureAtomic(delta)
+          .then((merged) => this.models.set(merged.key, merged))
+          .catch(() => undefined);
+      } else {
+        void this.store.upsertModel(delta).catch(() => undefined);
+      }
     }
   }
 
@@ -783,11 +1073,16 @@ export class ProviderQuotaManager {
     },
     now = new Date(),
   ): Promise<void> {
-    const updated = this.computeFailureUpdate(providerId, modelId, info, now);
+    const { delta } = this.computeFailureUpdate(providerId, modelId, info, now);
     if (this.fileStore) {
       this.saveFileSync();
     } else if (this.store && this.persistEnabled) {
-      await this.store.upsertModel(updated);
+      if (this.store.recordFailureAtomic) {
+        const merged = await this.store.recordFailureAtomic(delta);
+        this.models.set(merged.key, merged);
+      } else {
+        await this.store.upsertModel(delta);
+      }
     }
   }
 
