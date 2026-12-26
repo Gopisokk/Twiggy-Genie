@@ -10,6 +10,7 @@ import {
 import { prisma, type Prisma } from '@twiggy/database';
 import { recordAuditEvent } from '@twiggy/security';
 import {
+  HIGH_VALUE_THRESHOLD_INR,
   assertAgentTransition,
   evaluateVoiceTranscriptApproval,
   extractNormalizedFoodConstraints,
@@ -22,7 +23,15 @@ import {
 } from '@twiggy/shared';
 import { stepCountIs, streamText, type ModelMessage } from 'ai';
 import { buildGenieSystemPrompt, type UserOrderMemoryItem } from './prompt.js';
-import { createLanguageModel, estimateCostUsd } from './provider.js';
+import {
+  LlmQuotaError,
+  classifyLlmError,
+  createLanguageModel,
+  createLanguageModelFromConfig,
+  estimateCostUsd,
+  resolveFallbackLlmConfig,
+  type LlmConfig,
+} from './provider.js';
 import {
   createGenieTools,
   sanitizeToolTraceForClient,
@@ -184,6 +193,56 @@ export function resolvePostTurnState(params: {
     return 'CLARIFYING';
   }
   return 'IDLE';
+}
+
+/**
+ * Deterministic response-level safeguard ensuring high-value approval replies
+ * (> ₹2,000 actual cart/preview or bulk estimated total from real tool dish prices)
+ * always communicate the literal ₹2,000 secondary approval threshold.
+ */
+export function ensureHighValueThresholdNotice(params: {
+  replyText: string;
+  requiresHighValuePreview: boolean;
+  cartSubtotal: number;
+  requestedQuantity: number | null;
+  toolTraces: ToolExecutionTrace[];
+}): { text: string; appendedNotice: string | null } {
+  if (/₹?\s*2[,\s]?000\b/.test(params.replyText)) {
+    return { text: params.replyText, appendedNotice: null };
+  }
+
+  let detectedAmount: number | null = null;
+  if (params.requiresHighValuePreview || params.cartSubtotal > HIGH_VALUE_THRESHOLD_INR) {
+    detectedAmount = params.cartSubtotal;
+  } else if (params.requestedQuantity !== null && params.requestedQuantity >= 2) {
+    for (const trace of params.toolTraces) {
+      if (trace.toolName !== 'search_restaurants' || trace.status !== 'success') continue;
+      const result = trace.result as
+        | { restaurants?: Array<{ matchingDishes?: Array<{ price?: number }> }> }
+        | undefined;
+      for (const rest of result?.restaurants ?? []) {
+        for (const dish of rest.matchingDishes ?? []) {
+          if (typeof dish.price === 'number') {
+            const est = dish.price * params.requestedQuantity;
+            if (est > HIGH_VALUE_THRESHOLD_INR) {
+              detectedAmount =
+                detectedAmount === null ? est : Math.min(detectedAmount, est);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (detectedAmount === null) {
+    return { text: params.replyText, appendedNotice: null };
+  }
+
+  const appendedNotice = `\n\n**High-value approval note:** Because the ${params.requiresHighValuePreview ? 'order total' : 'estimated total'} (around ₹${detectedAmount.toLocaleString('en-IN')}) exceeds the **₹2,000** high-value threshold, an explicit secondary approval is required before Twiggy Genie can place this order.`;
+  return {
+    text: `${params.replyText}${appendedNotice}`,
+    appendedNotice,
+  };
 }
 
 export async function runGenieTurn(params: {
@@ -584,50 +643,131 @@ export async function runGenieTurn(params: {
     }));
   historyMessages.push({ role: 'user', content: effectiveUserText });
 
-  const { model, config } = createLanguageModel();
+  const { model: primaryModel, config: primaryConfig } = createLanguageModel();
   const timeoutSignal = AbortSignal.timeout(45_000);
   const combinedSignal = abortSignal
     ? AbortSignal.any([timeoutSignal, abortSignal])
     : timeoutSignal;
 
-  const streamResult = streamText({
-    model,
-    system: systemPrompt,
-    messages: historyMessages,
-    tools: activeTools,
-    stopWhen: stepCountIs(8),
-    temperature: 0.2,
-    abortSignal: combinedSignal,
-  });
+  const attemptCandidates: Array<{ model: typeof primaryModel; config: LlmConfig }> = [
+    { model: primaryModel, config: primaryConfig },
+  ];
+  const fallbackConfig = resolveFallbackLlmConfig(primaryConfig);
+  if (fallbackConfig) {
+    attemptCandidates.push(createLanguageModelFromConfig(fallbackConfig));
+  }
 
+  let activeConfig = primaryConfig;
   let replyText = '';
   let ttftMs: number | undefined;
-  for await (const part of streamResult.fullStream) {
-    if (part.type === 'text-delta') {
-      if (ttftMs === undefined) {
-        ttftMs = Date.now() - startMs;
-        callbacks?.onPhaseChange?.({
-          phase: 'responding',
-          label: 'Streaming response',
-        });
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let totalTokens = 0;
+  let lastClassified: ReturnType<typeof classifyLlmError> | null = null;
+  let succeeded = false;
+
+  for (let i = 0; i < attemptCandidates.length; i += 1) {
+    const candidate = attemptCandidates[i]!;
+    activeConfig = candidate.config;
+    if (i > 0) {
+      callbacks?.onPhaseChange?.({
+        phase: 'fallback',
+        label: `Primary quota unavailable — using configured fallback ${candidate.config.provider}/${candidate.config.modelName}`,
+      });
+    }
+
+    try {
+      const streamResult = streamText({
+        model: candidate.model,
+        system: systemPrompt,
+        messages: historyMessages,
+        tools: activeTools,
+        stopWhen: stepCountIs(8),
+        temperature: 0.2,
+        // Disable blind SDK retries so exhausted daily quotas fail fast and preserve user state
+        maxRetries: 0,
+        abortSignal: combinedSignal,
+      });
+
+      replyText = '';
+      ttftMs = undefined;
+      for await (const part of streamResult.fullStream) {
+        if (part.type === 'text-delta') {
+          if (ttftMs === undefined) {
+            ttftMs = Date.now() - startMs;
+            callbacks?.onPhaseChange?.({
+              phase: 'responding',
+              label: 'Streaming response',
+            });
+          }
+          replyText += part.text;
+          callbacks?.onTextDelta?.(part.text);
+        } else if (part.type === 'error') {
+          throw part.error instanceof Error
+            ? part.error
+            : new Error(`LLM stream error: ${String(part.error)}`);
+        }
       }
-      replyText += part.text;
-      callbacks?.onTextDelta?.(part.text);
-    } else if (part.type === 'error') {
-      throw part.error instanceof Error
-        ? part.error
-        : new Error(`LLM stream error: ${String(part.error)}`);
+
+      const finalUsage = await streamResult.totalUsage;
+      promptTokens = finalUsage?.inputTokens ?? 0;
+      completionTokens = finalUsage?.outputTokens ?? 0;
+      totalTokens = finalUsage?.totalTokens ?? promptTokens + completionTokens;
+      succeeded = true;
+      break;
+    } catch (err) {
+      if (abortSignal?.aborted) {
+        throw err;
+      }
+      const classified = classifyLlmError(err, candidate.config);
+      lastClassified = classified;
+
+      const canTryFallback =
+        i + 1 < attemptCandidates.length &&
+        !replyText &&
+        (classified.code === 'LLM_QUOTA_EXCEEDED' ||
+          classified.code === 'LLM_RATE_LIMITED' ||
+          classified.code === 'LLM_UNAVAILABLE');
+      if (canTryFallback) {
+        continue;
+      }
+
+      throw new LlmQuotaError(classified, { cause: err });
     }
   }
 
-  const finalUsage = await streamResult.totalUsage;
-  const promptTokens = finalUsage?.inputTokens ?? 0;
-  const completionTokens = finalUsage?.outputTokens ?? 0;
-  const totalTokens = finalUsage?.totalTokens ?? promptTokens + completionTokens;
-  const estimatedCostUsd = estimateCostUsd(promptTokens, completionTokens, config);
+  if (!succeeded) {
+    throw new LlmQuotaError(
+      lastClassified ?? {
+        code: 'LLM_ERROR',
+        statusCode: 500,
+        isDailyQuota: false,
+        retryable: false,
+        retryAfterSeconds: null,
+        userMessage: 'Genie could not reach the AI provider right now. Your conversation and cart have been preserved.',
+      },
+    );
+  }
+
+  const estimatedCostUsd = estimateCostUsd(
+    promptTokens,
+    completionTokens,
+    activeConfig,
+  );
 
   const finalCart = await viewCart(auth);
   const finalPreview = await getLatestPendingConfirmation(auth);
+  const highValueNoticeCheck = ensureHighValueThresholdNotice({
+    replyText,
+    requiresHighValuePreview: Boolean(finalPreview?.requiresHighValueApproval),
+    cartSubtotal: finalPreview?.subtotal ?? finalCart.subtotal,
+    requestedQuantity: normalizedConstraints.quantity,
+    toolTraces,
+  });
+  if (highValueNoticeCheck.appendedNotice) {
+    replyText = highValueNoticeCheck.text;
+    callbacks?.onTextDelta?.(highValueNoticeCheck.appendedNotice);
+  }
   callbacks?.onCartUpdate?.(finalCart);
   callbacks?.onPreviewReady?.(finalPreview);
 
@@ -675,8 +815,8 @@ export async function runGenieTurn(params: {
           completionTokens,
           totalTokens,
           estimatedCostUsd,
-          model: config.modelName,
-          provider: config.provider,
+          model: activeConfig.modelName,
+          provider: activeConfig.provider,
         },
       } as unknown as Prisma.InputJsonValue,
     },
@@ -695,8 +835,8 @@ export async function runGenieTurn(params: {
       completionTokens,
       totalTokens,
       estimatedCostUsd,
-      model: config.modelName,
-      provider: config.provider,
+      model: activeConfig.modelName,
+      provider: activeConfig.provider,
     },
     latencyMs: Date.now() - startMs,
     ttftMs,

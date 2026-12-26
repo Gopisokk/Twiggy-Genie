@@ -51,8 +51,9 @@ interface GroupOrderDetail {
   participants: Array<{
     id: string;
     displayName: string;
-    diet: string;
+    diet: string | null;
     allergens: string[];
+    restrictionsHidden?: boolean;
     role: 'ORGANIZER' | 'PARTICIPANT';
   }>;
   items: Array<{
@@ -438,9 +439,15 @@ export default function GroupOrdersPage() {
                         className="flex items-center gap-2 rounded-xl border border-stone-200 bg-stone-50 px-3 py-1.5 text-xs"
                       >
                         <span className="font-semibold">{p.displayName}</span>
-                        <Badge tone="emerald">{p.diet}</Badge>
-                        {p.allergens.length > 0 && (
-                          <Badge tone="amber">No {p.allergens.join(', ')}</Badge>
+                        {p.restrictionsHidden || !p.diet ? (
+                          <Badge tone="neutral">Restrictions private</Badge>
+                        ) : (
+                          <>
+                            <Badge tone="emerald">{p.diet}</Badge>
+                            {p.allergens.length > 0 && (
+                              <Badge tone="amber">No {p.allergens.join(', ')}</Badge>
+                            )}
+                          </>
                         )}
                         {detail.organizerId === user?.id && p.role !== 'ORGANIZER' && (
                           <button

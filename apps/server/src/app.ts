@@ -1,5 +1,6 @@
 import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
+import { LlmQuotaError } from '@twiggy/agent';
 import { toSafeErrorPayload } from '@twiggy/commerce';
 import { prisma } from '@twiggy/database';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -11,6 +12,7 @@ import { registerAuthRoutes } from './routes/auth.js';
 import { registerCommerceRoutes } from './routes/commerce.js';
 import { registerFeatureRoutes } from './routes/features.js';
 import { registerGroupOrderRoutes } from './routes/group-orders.js';
+import { validateOriginHeader } from './security/origins.js';
 
 export async function buildServer(): Promise<FastifyInstance> {
   const app = Fastify({
@@ -41,23 +43,10 @@ export async function buildServer(): Promise<FastifyInstance> {
     void reply.header('x-frame-options', 'DENY');
   });
 
-  const allowedOrigins = (process.env.CORS_ORIGIN ?? 'http://localhost:3000')
-    .split(',')
-    .map((o) => o.trim())
-    .filter(Boolean);
-
   await app.register(cors, {
     origin: (origin, cb) => {
-      if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
-        cb(null, true);
-        return;
-      }
-      // Allow local MCP Inspector / dev tools on localhost
-      if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
-        cb(null, true);
-        return;
-      }
-      cb(null, false);
+      const check = validateOriginHeader(origin);
+      cb(null, check.allowed);
     },
     credentials: true,
     allowedHeaders: [
@@ -83,6 +72,45 @@ export async function buildServer(): Promise<FastifyInstance> {
       return reply.status(400).send({
         error: 'VALIDATION_ERROR',
         message: error.issues.map((i) => `${i.path.join('.') || 'input'}: ${i.message}`).join('; '),
+        requestId: request.id,
+      });
+    }
+
+    if (error instanceof LlmQuotaError) {
+      if (error.retryAfterSeconds) {
+        void reply.header('retry-after', String(error.retryAfterSeconds));
+      }
+      return reply.status(error.statusCode).send({
+        error: error.code,
+        message: error.message,
+        retryAfterSeconds: error.retryAfterSeconds,
+        isDailyQuota: error.isDailyQuota,
+        requestId: request.id,
+      });
+    }
+
+    const fastifyErr = error as { statusCode?: number; code?: string; message?: string };
+    if (fastifyErr.statusCode === 429) {
+      return reply.status(429).send({
+        error: 'RATE_LIMITED',
+        message: 'Too many requests. Please retry shortly.',
+        requestId: request.id,
+      });
+    }
+    if (
+      fastifyErr.code === 'FST_ERR_CTP_EMPTY_JSON_BODY' ||
+      fastifyErr.code === 'FST_ERR_CTP_INVALID_JSON_BODY'
+    ) {
+      return reply.status(400).send({
+        error: 'INVALID_JSON_BODY',
+        message: 'Request body must be valid JSON (or omit Content-Type for empty POST requests).',
+        requestId: request.id,
+      });
+    }
+    if (fastifyErr.code === 'FST_ERR_CTP_BODY_TOO_LARGE' || fastifyErr.statusCode === 413) {
+      return reply.status(413).send({
+        error: 'STT_INVALID_AUDIO_SIZE',
+        message: 'Uploaded payload exceeds the maximum allowed size.',
         requestId: request.id,
       });
     }

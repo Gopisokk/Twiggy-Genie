@@ -56,8 +56,9 @@ export interface GroupOrderView {
   participants: Array<{
     id: string;
     displayName: string;
-    diet: DietType;
+    diet: DietType | null;
     allergens: string[];
+    restrictionsHidden?: boolean;
     role: 'ORGANIZER' | 'PARTICIPANT';
     joinedAt: string;
   }>;
@@ -110,7 +111,39 @@ const GROUP_INCLUDE = {
   events: { orderBy: { seq: 'asc' as const } },
 } satisfies Prisma.GroupOrderInclude;
 
-export function formatGroupOrderView(group: FullGroupOrder): GroupOrderView {
+export interface GroupOrderViewer {
+  participantId?: string;
+  isOrganizer?: boolean;
+}
+
+export function redactGroupOrderViewForBroadcast(view: GroupOrderView): GroupOrderView {
+  return {
+    ...view,
+    confirmationId: null,
+    participants: view.participants.map((p) => ({
+      ...p,
+      diet: null,
+      allergens: [],
+      restrictionsHidden: true,
+    })),
+    items: view.items.map((item) => ({
+      ...item,
+      policyWarnings: item.policyCompliant
+        ? []
+        : [`Policy conflict detected on ${item.dishName} (${item.isShared ? 'shared' : 'individual'}).`],
+    })),
+    dietaryWarnings:
+      view.dietaryWarnings.length > 0
+        ? [`${view.dietaryWarnings.length} dietary/allergen conflict(s) require organizer review.`]
+        : [],
+  };
+}
+
+export function formatGroupOrderView(
+  group: FullGroupOrder,
+  viewer: GroupOrderViewer = { isOrganizer: true },
+): GroupOrderView {
+  const showAllProfiles = viewer.isOrganizer === true;
   const dietaryWarnings: string[] = [];
   let subtotal = 0;
 
@@ -144,8 +177,12 @@ export function formatGroupOrderView(group: FullGroupOrder): GroupOrderView {
         },
       );
       if (!check.allowed) {
+        const canSeeRawProfile =
+          showAllProfiles || consumer.id === viewer.participantId;
         itemWarnings.push(
-          `${item.dish.name} (${item.isShared ? 'shared' : 'individual'}): ${consumer.displayName} (${consumer.diet}${consumer.allergens.length ? `, no ${consumer.allergens.join('/')}` : ''}) -> ${check.reasons.join(' ')}`,
+          canSeeRawProfile
+            ? `${item.dish.name} (${item.isShared ? 'shared' : 'individual'}): ${consumer.displayName} (${consumer.diet}${consumer.allergens.length ? `, no ${consumer.allergens.join('/')}` : ''}) -> ${check.reasons.join(' ')}`
+            : `${item.dish.name} (${item.isShared ? 'shared' : 'individual'}): conflicts with a participant's dietary/allergen restriction.`,
         );
       }
     }
@@ -187,19 +224,23 @@ export function formatGroupOrderView(group: FullGroupOrder): GroupOrderView {
     maxParticipants: group.maxParticipants,
     expiresAt: group.expiresAt.toISOString(),
     revokedAt: group.revokedAt ? group.revokedAt.toISOString() : null,
-    confirmationId: group.confirmationId,
+    confirmationId: showAllProfiles ? group.confirmationId : null,
     placedOrderId: group.placedOrderId,
     subtotal,
     requiresHighValueApproval: subtotal > HIGH_VALUE_THRESHOLD_INR,
     highValueThresholdInr: HIGH_VALUE_THRESHOLD_INR,
-    participants: group.participants.map((p) => ({
-      id: p.id,
-      displayName: p.displayName,
-      diet: p.diet as DietType,
-      allergens: p.allergens,
-      role: p.role as 'ORGANIZER' | 'PARTICIPANT',
-      joinedAt: p.joinedAt.toISOString(),
-    })),
+    participants: group.participants.map((p) => {
+      const canSeeProfile = showAllProfiles || p.id === viewer.participantId;
+      return {
+        id: p.id,
+        displayName: p.displayName,
+        diet: canSeeProfile ? (p.diet as DietType) : null,
+        allergens: canSeeProfile ? p.allergens : [],
+        restrictionsHidden: !canSeeProfile,
+        role: p.role as 'ORGANIZER' | 'PARTICIPANT',
+        joinedAt: p.joinedAt.toISOString(),
+      };
+    }),
     items: formattedItems,
     dietaryWarnings,
     latestEventSeq,
@@ -345,7 +386,7 @@ export async function createGroupOrder(
   });
 
   const view = formatGroupOrderView(created);
-  groupOrderEvents.emitGroupUpdate(created.id, view);
+  groupOrderEvents.emitGroupUpdate(created.id, redactGroupOrderViewForBroadcast(view));
 
   return {
     group: view,
@@ -501,9 +542,12 @@ export async function joinGroupOrder(
     };
   });
 
-  const view = formatGroupOrderView(joined.group);
+  const view = formatGroupOrderView(joined.group, {
+    participantId: joined.participantId,
+    isOrganizer: false,
+  });
   const participant = view.participants.find((p) => p.id === joined.participantId)!;
-  groupOrderEvents.emitGroupUpdate(view.id, view);
+  groupOrderEvents.emitGroupUpdate(view.id, redactGroupOrderViewForBroadcast(view));
 
   return {
     group: view,
@@ -530,7 +574,10 @@ export async function getGroupOrderViewForActor(
     });
     grp.status = 'EXPIRED';
   }
-  return formatGroupOrderView(grp);
+  return formatGroupOrderView(grp, {
+    participantId: actor.participantId,
+    isOrganizer: actor.role === 'ORGANIZER',
+  });
 }
 
 export async function addGroupCartItem(
@@ -640,6 +687,18 @@ export async function addGroupCartItem(
       );
     }
 
+    if (
+      input.isShared &&
+      input.sharedWithParticipantIds.length > 0 &&
+      intendedConsumers.length !== new Set(input.sharedWithParticipantIds).size
+    ) {
+      throw new AppError(
+        'INVALID_CONSUMERS',
+        400,
+        'One or more specified shared consumers do not belong to this group.',
+      );
+    }
+
     for (const consumer of intendedConsumers) {
       const policy = evaluateDishPolicy(
         {
@@ -656,11 +715,15 @@ export async function addGroupCartItem(
         },
       );
       if (!policy.allowed) {
+        const canSeeConsumer =
+          actor.role === 'ORGANIZER' || consumer.id === actor.participantId;
         throw new AppError(
           input.isShared ? 'GROUP_SHARED_POLICY_VIOLATION' : 'POLICY_VIOLATION',
           422,
           input.isShared
-            ? `Shared dish "${dish.name}" conflicts with ${consumer.displayName}'s profile: ${policy.reasons.join(' ')}`
+            ? canSeeConsumer
+              ? `Shared dish "${dish.name}" conflicts with ${consumer.displayName}'s profile: ${policy.reasons.join(' ')}`
+              : `Shared dish "${dish.name}" conflicts with a group participant's dietary or allergen restriction.`
             : policy.reasons.join(' '),
         );
       }
@@ -743,8 +806,11 @@ export async function addGroupCartItem(
     });
   });
 
-  const view = formatGroupOrderView(result);
-  groupOrderEvents.emitGroupUpdate(view.id, view);
+  const view = formatGroupOrderView(result, {
+    participantId: actor.participantId,
+    isOrganizer: actor.role === 'ORGANIZER',
+  });
+  groupOrderEvents.emitGroupUpdate(view.id, redactGroupOrderViewForBroadcast(view));
   return view;
 }
 
@@ -761,6 +827,9 @@ export async function updateGroupCartItem(
       include: { participants: true },
     });
 
+    if (group.revokedAt !== null || group.status === 'CANCELLED') {
+      throw new AppError('GROUP_REVOKED', 403, 'Group order was revoked.');
+    }
     if (group.expiresAt.getTime() <= now.getTime()) {
       throw new AppError('GROUP_EXPIRED', 410, 'Group order has expired.');
     }
@@ -795,6 +864,18 @@ export async function updateGroupCartItem(
           : group.participants
         : [item.participant];
 
+      if (
+        nextShared &&
+        nextSharedIds.length > 0 &&
+        consumers.length !== new Set(nextSharedIds).size
+      ) {
+        throw new AppError(
+          'INVALID_CONSUMERS',
+          400,
+          'One or more specified consumers do not belong to this group.',
+        );
+      }
+
       for (const consumer of consumers) {
         const policy = evaluateDishPolicy(
           { diet: consumer.diet as DietType, allergens: consumer.allergens },
@@ -808,10 +889,14 @@ export async function updateGroupCartItem(
           },
         );
         if (!policy.allowed) {
+          const canSeeConsumer =
+            actor.role === 'ORGANIZER' || consumer.id === actor.participantId;
           throw new AppError(
             nextShared ? 'GROUP_SHARED_POLICY_VIOLATION' : 'POLICY_VIOLATION',
             422,
-            `${item.dish.name} conflicts with ${consumer.displayName}'s profile: ${policy.reasons.join(' ')}`,
+            canSeeConsumer
+              ? `${item.dish.name} conflicts with ${consumer.displayName}'s profile: ${policy.reasons.join(' ')}`
+              : `${item.dish.name} conflicts with a selected group participant's dietary or allergen restriction.`,
           );
         }
       }
@@ -855,8 +940,11 @@ export async function updateGroupCartItem(
     });
   });
 
-  const view = formatGroupOrderView(result);
-  groupOrderEvents.emitGroupUpdate(view.id, view);
+  const view = formatGroupOrderView(result, {
+    participantId: actor.participantId,
+    isOrganizer: actor.role === 'ORGANIZER',
+  });
+  groupOrderEvents.emitGroupUpdate(view.id, redactGroupOrderViewForBroadcast(view));
   return view;
 }
 
@@ -920,7 +1008,7 @@ export async function moderateGroupParticipant(
   });
 
   const view = formatGroupOrderView(result);
-  groupOrderEvents.emitGroupUpdate(view.id, view);
+  groupOrderEvents.emitGroupUpdate(view.id, redactGroupOrderViewForBroadcast(view));
   return view;
 }
 
@@ -966,7 +1054,7 @@ export async function setGroupOrderLockState(
   });
 
   const view = formatGroupOrderView(updated);
-  groupOrderEvents.emitGroupUpdate(view.id, view);
+  groupOrderEvents.emitGroupUpdate(view.id, redactGroupOrderViewForBroadcast(view));
   return view;
 }
 
@@ -1017,7 +1105,7 @@ export async function revokeGroupOrder(
   });
 
   const view = formatGroupOrderView(updated);
-  groupOrderEvents.emitGroupUpdate(view.id, view);
+  groupOrderEvents.emitGroupUpdate(view.id, redactGroupOrderViewForBroadcast(view));
   return view;
 }
 
@@ -1279,6 +1367,8 @@ export async function previewGroupOrder(
         lat: organizerAuth.profile.latitude,
         lng: organizerAuth.profile.longitude,
         isCityCentreFallback: organizerAuth.profile.isCityCentreFallback,
+        coordinateSource: organizerAuth.profile.coordinateSource,
+        etaAccuracy: organizerAuth.profile.etaAccuracy,
       },
       requiresHighValueApproval,
       highValueThresholdInr: HIGH_VALUE_THRESHOLD_INR,
@@ -1293,6 +1383,9 @@ export async function previewGroupOrder(
     return { group: formatGroupOrderView(finalGroup), preview };
   });
 
-  groupOrderEvents.emitGroupUpdate(outcome.group.id, outcome.group);
+  groupOrderEvents.emitGroupUpdate(
+    outcome.group.id,
+    redactGroupOrderViewForBroadcast(outcome.group),
+  );
   return outcome;
 }

@@ -9,6 +9,7 @@ import React, {
 } from 'react';
 import type {
   CartOutput,
+  CoordinateSource,
   DietType,
   PreferredLanguage,
   PreviewOrderOutput,
@@ -28,6 +29,8 @@ export interface AuthProfile {
   city: string;
   latitude: number;
   longitude: number;
+  coordinateSource?: CoordinateSource;
+  etaAccuracy?: 'approximate_city_centre' | 'custom_coordinates' | 'geocoded_address';
   diet: DietType;
   allergens: string[];
   defaultBudget: number | null;

@@ -11,8 +11,8 @@ out/
 
 # Environment and secrets
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 
 # Logs and test artifacts
 logs/
@@ -27,3 +27,8 @@ test-results/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local optional Python STT virtual environment & caches
+.venv-stt/
+__pycache__/
+*.pyc

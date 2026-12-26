@@ -5,6 +5,7 @@ import { prisma } from '@twiggy/database';
 import {
   formatEvalMarkdownReport,
   runLiveEvaluation,
+  sanitizeEvalReportForPublication,
 } from '../packages/evaluation/src/index.js';
 
 async function main() {
@@ -52,8 +53,9 @@ async function main() {
   const compatJsonPath = resolve(reportsDir, 'eval-report.json');
   const compatMdPath = resolve(reportsDir, 'eval-report.md');
 
-  const jsonStr = JSON.stringify(report, null, 2);
-  const mdStr = formatEvalMarkdownReport(report);
+  const sanitizedReport = sanitizeEvalReportForPublication(report);
+  const jsonStr = JSON.stringify(sanitizedReport, null, 2);
+  const mdStr = formatEvalMarkdownReport(sanitizedReport);
 
   writeFileSync(jsonPath, jsonStr, 'utf-8');
   writeFileSync(mdPath, mdStr, 'utf-8');

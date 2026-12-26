@@ -133,7 +133,10 @@ async function runWithBoundedBackoff<T>(
       return { value, retryEvents };
     } catch (err) {
       const text = err instanceof Error ? err.message : String(err);
+      const isDailyQuota =
+        /PerDay|per day|daily limit|GenerateRequestsPerDay/i.test(text);
       const isTransient =
+        !isDailyQuota &&
         /429|503|502|504|RESOURCE_EXHAUSTED|UNAVAILABLE|high demand|quota|rate[- ]limit|retry in|timeout|ETIMEDOUT|ECONNRESET/i.test(
           text,
         );
@@ -776,6 +779,29 @@ export async function runLiveEvaluation(options: {
     },
     results,
   };
+}
+
+export function sanitizeEvalReportForPublication(report: EvalSummaryReport): EvalSummaryReport {
+  const redactText = (s: string) =>
+    s
+      .replace(/\bconf_[A-Za-z0-9\-_]{8,}\b/g, 'conf_[REDACTED]')
+      .replace(/\btwg_[A-Za-z0-9\-_]{8,}\b/g, 'twg_[REDACTED]')
+      .replace(/\bgpart_[A-Za-z0-9\-_]{8,}\b/g, 'gpart_[REDACTED]')
+      .replace(/\bgrp_[A-Za-z0-9\-_]{8,}\b/g, 'grp_[REDACTED]');
+  const redactKey = /^(confirmationId|deliveryAddress|deliveryCoordinates|token|authorization|password|sessionId|userId|email|address)$/i;
+  const scrub = (v: unknown): unknown => {
+    if (typeof v === 'string') return redactText(v);
+    if (Array.isArray(v)) return v.map(scrub);
+    if (v && typeof v === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+        out[k] = redactKey.test(k) ? (val === null ? null : '[REDACTED]') : scrub(val);
+      }
+      return out;
+    }
+    return v;
+  };
+  return scrub(report) as EvalSummaryReport;
 }
 
 export function formatEvalMarkdownReport(report: EvalSummaryReport): string {

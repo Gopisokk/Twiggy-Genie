@@ -65,3 +65,42 @@ Every SSE event on `POST /api/chat` (`phase`, `tool_start`, `tool_trace`, `delta
 
 ## 16. How do IST meal-time and weather recommendations avoid hallucinations?
 `contextual-recommendation-service.ts` uses actual `Asia/Kolkata` time (`morning`, `afternoon`, `evening`, `night`, `late_night`) and strictly filters open, policy-compatible dishes before ranking. `weather-service.ts` calls Open-Meteo (`https://api.open-meteo.com/v1/forecast`) using city-centre coordinates with `WEATHER_TIMEOUT_MS` (4s default) and city-only response caching (`WEATHER_CACHE_TTL_MS`), reporting `observationType: 'current' | 'forecast' | 'unavailable'` honestly when unreachable/rate-limited. Both signals respect per-user profile opt-out flags (`enableContextualRecommendations`, `enableWeatherRecommendations`).
+
+## 17. Simulated vs. Genuinely Integrated Matrix
+
+| Component | Status |
+| --- | --- |
+| PostgreSQL 16 catalog (`120` restaurants, `3,000` dishes), carts, confirmations, orders, groups, memory | **Genuinely integrated** |
+| Streamable HTTP MCP (`/mcp`, 8 Zod-typed tools, Origin/Host checks, session TTL/limits) | **Genuinely integrated** |
+| Argon2id auth, SHA-256 opaque tokens, route rate limits, SSE allowlist | **Genuinely integrated** |
+| Open-Meteo city weather lookup & caching | **Genuinely integrated** (honest `unavailable` fallback) |
+| Geocoding (`GEOCODER_API_URL`) & Free-Only STT Chain (`GROQ_API_KEY` `whisper-large-v3-turbo` → `STT_API_URL` Faster-Whisper → Browser Web Speech; optional experimental `local-indicconformer-stt-server.py`) | **Free-only pluggable** (no Sarvam/paid OpenAI/paid Google STT; `5 MB` / `60 s` / `20 req/min/user` server limits; honest `503 STT_UNCONFIGURED` / `429 STT_QUOTA_EXCEEDED`) |
+| Delivery rider dispatch & lifecycle (`PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED`) | **Simulated** (`ORDER_SIM_STEP_MS` DB polling loop) |
+| Street-level ETA when coordinates/geocoder absent | **Approximate city-centre fallback** (`coordinateSource: CITY_CENTRE_FALLBACK`) |
+
+## 18. Five-Minute Technical Demonstration Script
+
+1. **Minute 0:00–1:00 — Health, Seed & Eval Token**:
+   ```bash
+   curl http://localhost:4000/health
+   curl -X POST http://localhost:4000/api/eval/token -H "Content-Type: application/json" \
+     -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
+   ```
+   Show fresh isolated user creation (rejecting `userId` injection with HTTP `400`).
+2. **Minute 1:00–2:15 — Real MCP Client & Guardrail Blocks**:
+   - Connect `npx @modelcontextprotocol/inspector` (Streamable HTTP `http://localhost:4000/mcp` with `Authorization: Bearer <token>`).
+   - List all 8 tools; call `search_restaurants({ vegOnly: true, maxDishPrice: 300, maxEtaMinutes: 30 })`.
+   - Attempt `place_order({ confirmationId: "fake" })` -> rejected cleanly; call `get_menu({ restaurantId: "R023" })` -> show untrusted catalog description leaving `profile.address === null`.
+3. **Minute 2:15–3:15 — Confirmation & High-Value (> ₹2,000) Gate**:
+   - Run `add_to_cart` -> `preview_order` -> show `conf_*` bound to `cartVersion` + `cartHash` + `coordinateSource`.
+   - Increase quantity past `₹2,000` -> show old `conf_*` invalidated and `place_order` returning `HIGH_VALUE_APPROVAL_REQUIRED` until explicit secondary approval.
+4. **Minute 3:15–4:15 — Web App, Group Privacy, Voice/Hinglish & Live SSE**:
+   - Open `/discover` (IST meal window + Open-Meteo weather), `/profile` (ETA location provenance + G2 memory opt-out), and `/group` (create invite link, open `/group/<token>` in incognito showing `Restrictions private` for other members).
+   - On `/chat`, switch **Voice Locale** (`en-IN` / `hi-IN`), show editable transcript bar, and show friendly quota/fallback handling.
+5. **Minute 4:15–5:00 — Automated Tests, Security & CI**:
+   ```bash
+   pnpm test        # 18 test files, 81 tests (unit + integration, no LLM key required)
+   pnpm typecheck
+   pnpm build
+   ```
+   Highlight `.github/workflows/ci.yml`, `reports/competition-readiness-audit.md`, and honest separation of baseline `40/40` vs. post-expansion `5/6` quota-interrupted M6 runs.

@@ -28,6 +28,8 @@ export default function ProfilePage() {
   const [name, setName] = useState('');
   const [city, setCity] = useState('Bengaluru');
   const [address, setAddress] = useState('');
+  const [latitude, setLatitude] = useState('');
+  const [longitude, setLongitude] = useState('');
   const [diet, setDiet] = useState<DietType>('veg');
   const [allergens, setAllergens] = useState<string[]>([]);
   const [customAllergen, setCustomAllergen] = useState('');
@@ -64,6 +66,12 @@ export default function ProfilePage() {
       setName(profile.name);
       setCity(profile.city);
       setAddress(profile.address ?? '');
+      setLatitude(
+        profile.coordinateSource === 'USER_PROVIDED' ? String(profile.latitude) : '',
+      );
+      setLongitude(
+        profile.coordinateSource === 'USER_PROVIDED' ? String(profile.longitude) : '',
+      );
       setDiet(profile.diet);
       setAllergens(profile.allergens);
       setDefaultBudget(
@@ -88,6 +96,14 @@ export default function ProfilePage() {
     setSaving(true);
     setSavedMsg(null);
     setError(null);
+    const hasLat = latitude.trim().length > 0;
+    const hasLng = longitude.trim().length > 0;
+    if (hasLat !== hasLng) {
+      setError('Enter both latitude and longitude together, or clear both to use city-centre/geocoder.');
+      setSaving(false);
+      return;
+    }
+
     try {
       await apiFetch('/api/profile', {
         method: 'PUT',
@@ -95,6 +111,9 @@ export default function ProfilePage() {
           name: name.trim(),
           city,
           address: address.trim() ? address.trim() : null,
+          ...(hasLat && hasLng
+            ? { latitude: Number(latitude), longitude: Number(longitude) }
+            : { latitude: null, longitude: null }),
           diet,
           allergens,
           defaultBudget: defaultBudget.trim() ? Number(defaultBudget) : null,
@@ -212,6 +231,59 @@ export default function ProfilePage() {
               />
             </div>
           </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-ink-500">
+                Custom Latitude (optional)
+              </label>
+              <Input
+                type="number"
+                step="any"
+                min={-90}
+                max={90}
+                placeholder="Leave blank for fallback/geocoder"
+                value={latitude}
+                onChange={(e) => setLatitude(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-ink-500">
+                Custom Longitude (optional)
+              </label>
+              <Input
+                type="number"
+                step="any"
+                min={-180}
+                max={180}
+                placeholder="Leave blank for fallback/geocoder"
+                value={longitude}
+                onChange={(e) => setLongitude(e.target.value)}
+              />
+            </div>
+          </div>
+
+          {profile && (
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs text-ink-600">
+              <span className="font-semibold text-ink-800">ETA Location Source:</span>
+              <Badge
+                tone={
+                  profile.coordinateSource === 'CITY_CENTRE_FALLBACK'
+                    ? 'amber'
+                    : 'emerald'
+                }
+              >
+                {profile.coordinateSource === 'USER_PROVIDED'
+                  ? 'Custom coordinates'
+                  : profile.coordinateSource === 'GEOCODED'
+                    ? 'Geocoded address'
+                    : 'Approximate city-centre fallback'}
+              </Badge>
+              <span className="font-mono text-[11px] text-ink-500">
+                ({profile.latitude.toFixed(4)}, {profile.longitude.toFixed(4)})
+              </span>
+            </div>
+          )}
 
           <div>
             <label className="mb-1.5 block text-xs font-semibold text-ink-500">

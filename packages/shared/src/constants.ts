@@ -113,6 +113,13 @@ export const MEAL_SLOTS = [
 ] as const;
 export type MealSlot = (typeof MEAL_SLOTS)[number];
 
+export const COORDINATE_SOURCES = [
+  'CITY_CENTRE_FALLBACK',
+  'USER_PROVIDED',
+  'GEOCODED',
+] as const;
+export type CoordinateSource = (typeof COORDINATE_SOURCES)[number];
+
 export const GROUP_ORDER_STATUSES = [
   'OPEN',
   'LOCKED',

@@ -430,10 +430,10 @@ export default function DiscoverPage() {
       ) : (
         <div className="mt-6 grid gap-5 md:grid-cols-2">
           {data?.restaurants.map((rest) => (
-            <Card key={rest.id} className="flex flex-col justify-between p-5">
-              <div>
-                <div className="flex items-start justify-between gap-3">
-                  <div>
+            <Card key={rest.id} className="flex min-w-0 flex-col justify-between p-4 sm:p-5">
+              <div className="min-w-0">
+                <div className="flex items-start justify-between gap-2 sm:gap-3">
+                  <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <Link
                         href={`/restaurants/${rest.id}`}
@@ -474,7 +474,7 @@ export default function DiscoverPage() {
                   {rest.matchingDishes.slice(0, 3).map((dish) => (
                     <div
                       key={dish.id}
-                      className="flex items-center justify-between gap-2 rounded-xl bg-stone-50 px-3 py-2"
+                      className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-xl bg-stone-50 px-3 py-2 sm:flex-nowrap"
                     >
                       <div className="min-w-0">
                         <p className="truncate text-sm font-semibold text-ink-900">
@@ -518,7 +518,7 @@ export default function DiscoverPage() {
                 </div>
               </div>
 
-              <div className="mt-4 flex items-center justify-between border-t border-stone-100 pt-3">
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-stone-100 pt-3">
                 <span className="text-[11px] text-ink-400">
                   {rest.matchingDishes.length} eligible dish(es) shown
                 </span>

@@ -144,6 +144,7 @@ export default function GenieChatPage() {
   const [orderStreamLive, setOrderStreamLive] = useState(false);
 
   const [language, setLanguage] = useState<PreferredLanguage>('auto');
+  const [voiceLocale, setVoiceLocale] = useState<'en-IN' | 'hi-IN'>('en-IN');
   const [contextualData, setContextualData] = useState<ContextualSnapshot | null>(null);
   const [showQuickContext, setShowQuickContext] = useState(true);
 
@@ -160,8 +161,16 @@ export default function GenieChatPage() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const seenOrderEventSeqRef = useRef<Set<string>>(new Set());
 
-  const speechLocale = language === 'hindi' || language === 'hinglish' ? 'hi-IN' : 'en-IN';
-  const voice = useVoiceMode(speechLocale);
+  const speechLocale = voiceLocale;
+  const voice = useVoiceMode(speechLocale, language);
+
+  useEffect(() => {
+    if (language === 'hindi' || language === 'hinglish') {
+      setVoiceLocale('hi-IN');
+    } else if (language === 'english') {
+      setVoiceLocale('en-IN');
+    }
+  }, [language]);
 
   useEffect(() => {
     setLocalCart(cart);
@@ -453,7 +462,16 @@ export default function GenieChatPage() {
 
       if (!res.ok || !res.body) {
         const errText = await res.text();
-        throw new Error(errText || `Chat error (${res.status})`);
+        let cleanMsg = `Chat error (${res.status})`;
+        try {
+          const parsed = JSON.parse(errText) as { message?: string };
+          if (typeof parsed.message === 'string' && parsed.message.trim()) {
+            cleanMsg = parsed.message;
+          }
+        } catch {
+          if (errText && errText.length < 300) cleanMsg = errText;
+        }
+        throw new Error(cleanMsg);
       }
 
       const reader = res.body.getReader();
@@ -668,9 +686,9 @@ export default function GenieChatPage() {
   const activeOrders = trackedOrders.filter((o) => !TERMINAL_ORDER_STATUSES.has(o.status));
 
   return (
-    <div className="mx-auto grid max-w-7xl gap-5 px-4 py-6 sm:px-6 lg:grid-cols-12">
+    <div className="mx-auto grid w-full max-w-7xl min-w-0 gap-5 px-3 py-4 sm:px-6 sm:py-6 lg:grid-cols-12">
       {/* Left Sidebar: Conversations, Memory & Active Order Cards */}
-      <aside className="hidden space-y-4 lg:col-span-3 lg:block">
+      <aside className="hidden min-w-0 space-y-4 lg:col-span-3 lg:block">
         <Card className="flex max-h-[28rem] flex-col p-4">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-bold text-ink-900">Conversations</h2>
@@ -773,8 +791,8 @@ export default function GenieChatPage() {
       </aside>
 
       {/* Center: Genie Streaming Chat, Voice, Hinglish, Live Traces & In-Chat Tracking */}
-      <section className="lg:col-span-5">
-        <Card className="flex h-[calc(100vh-8rem)] flex-col overflow-hidden">
+      <section className="min-w-0 lg:col-span-5">
+        <Card className="flex h-[calc(100vh-8rem)] min-h-[28rem] min-w-0 flex-col overflow-hidden">
           {/* Header Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 px-4 py-3">
             <div className="flex items-center gap-2">
@@ -818,6 +836,23 @@ export default function GenieChatPage() {
                       {lang}
                     </option>
                   ))}
+                </select>
+              </label>
+
+              {/* Explicit Voice STT Locale Selector */}
+              <label
+                className="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-stone-50 px-2 py-1 text-[11px] font-semibold text-ink-700"
+                title="Microphone speech-to-text locale"
+              >
+                <Mic className="h-3.5 w-3.5 text-brand-600" />
+                <select
+                  aria-label="Voice input locale"
+                  value={voiceLocale}
+                  onChange={(e) => setVoiceLocale(e.target.value as 'en-IN' | 'hi-IN')}
+                  className="bg-transparent text-[11px] font-semibold outline-none"
+                >
+                  <option value="en-IN">en-IN</option>
+                  <option value="hi-IN">hi-IN (Hindi/Hinglish)</option>
                 </select>
               </label>
 
@@ -1121,10 +1156,15 @@ export default function GenieChatPage() {
             <div ref={messagesEndRef} />
           </div>
 
-          {/* Errors + Idempotent Retry */}
-          {(error || voice.voiceError) && (
-            <div className="mx-4 mb-2 flex items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
-              <span>{error ?? voice.voiceError}</span>
+          {/* Separate Banners: Genie LLM Chat Error vs. Voice Transcription (STT) Error */}
+          {error && (
+            <div className="mx-3 mb-2 flex min-w-0 flex-col gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 sm:flex-row sm:items-start sm:justify-between">
+              <div className="min-w-0 break-words leading-relaxed">
+                <strong className="mr-1.5 font-bold uppercase tracking-wide text-[10px]">
+                  Genie Chat Error:
+                </strong>
+                {error}
+              </div>
               {lastFailedTurn && !streaming && (
                 <Button
                   size="sm"
@@ -1142,31 +1182,122 @@ export default function GenieChatPage() {
             </div>
           )}
 
+          {voice.voiceError && (
+            <div className="mx-3 mb-2 flex min-w-0 flex-col gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 sm:flex-row sm:items-start sm:justify-between">
+              <div className="min-w-0 break-words leading-relaxed">
+                <strong className="mr-1.5 font-bold uppercase tracking-wide text-[10px]">
+                  Voice Transcription Error:
+                </strong>
+                {voice.voiceError}
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void voice.startListening()}
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Retry mic
+                </Button>
+                {voice.recognitionSupported &&
+                  voice.serverSttAvailable &&
+                  voice.voiceErrorCode !== 'network' && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void voice.startBrowserDictation()}
+                    >
+                      <Mic className="h-3 w-3" />
+                      Browser Dictation
+                    </Button>
+                  )}
+                {voice.mediaRecorderSupported &&
+                  voice.voiceErrorCode === 'network' &&
+                  voice.serverSttAvailable && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void voice.startServerRecording()}
+                    >
+                      <Mic className="h-3 w-3" />
+                      Server STT
+                    </Button>
+                  )}
+              </div>
+            </div>
+          )}
+
           {/* Bonus 1: Editable Voice Transcript Review Bar (Never bypasses confirmation!) */}
-          {(voice.listening || voice.editableTranscript) && (
-            <div className="mx-3 mb-2 rounded-xl border border-brand-200 bg-brand-50/70 p-2.5">
-              <div className="flex items-center justify-between text-[11px] font-semibold text-brand-800">
-                <span className="inline-flex items-center gap-1.5">
+          {(voice.listening ||
+            voice.serverRecording ||
+            voice.transcribingServer ||
+            voice.editableTranscript ||
+            voice.voiceModeNotice) && (
+            <div className="mx-3 mb-2 min-w-0 rounded-xl border border-brand-200 bg-brand-50/70 p-2.5">
+              <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-brand-800">
+                <span className="inline-flex min-w-0 items-center gap-1.5">
                   {voice.listening ? (
                     <>
-                      <span className="h-2 w-2 animate-ping rounded-full bg-rose-600" />
-                      Listening ({speechLocale}) — review transcript before sending
+                      <span className="h-2 w-2 shrink-0 animate-ping rounded-full bg-rose-600" />
+                      <span className="truncate">
+                        Browser listening ({speechLocale}) — review before sending
+                      </span>
+                    </>
+                  ) : voice.serverRecording ? (
+                    <>
+                      <span className="h-2 w-2 shrink-0 animate-ping rounded-full bg-amber-600" />
+                      <span className="truncate">
+                        Recording ({Math.floor(voice.recordingSeconds / 60)}:
+                        {String(voice.recordingSeconds % 60).padStart(2, '0')} /{' '}
+                        {Math.floor(voice.maxDurationSeconds / 60)}:
+                        {String(voice.maxDurationSeconds % 60).padStart(2, '0')}) •{' '}
+                        {voice.serverSttProvider ?? 'server STT'} ({speechLocale})
+                      </span>
+                    </>
+                  ) : voice.transcribingServer ? (
+                    <>
+                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                      Transcribing audio via {voice.serverSttProvider ?? 'free server STT'}...
                     </>
                   ) : (
-                    'Edit voice transcript before sending'
+                    <span className="truncate">
+                      Edit voice transcript before sending
+                      {voice.lastUsedProvider ? ` • ${voice.lastUsedProvider}` : ''}
+                    </span>
                   )}
                 </span>
                 <button
                   type="button"
                   onClick={() => {
                     voice.stopListening();
+                    voice.stopServerRecording();
+                    voice.clearVoiceError();
+                    voice.setVoiceModeNotice(null);
                     voice.setEditableTranscript('');
                   }}
-                  className="text-ink-500 hover:text-ink-800"
+                  className="shrink-0 text-ink-500 hover:text-ink-800"
                 >
                   Discard
                 </button>
               </div>
+              {voice.voiceModeNotice && (
+                <p className="mt-1 text-[11px] text-brand-700">
+                  {voice.voiceModeNotice}
+                </p>
+              )}
+              {voice.serverRecording && (
+                <div className="mt-1.5 flex items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="danger"
+                    onClick={voice.stopServerRecording}
+                  >
+                    <MicOff className="h-3.5 w-3.5" />
+                    Stop &amp; Transcribe
+                  </Button>
+                </div>
+              )}
               {voice.interimTranscript && (
                 <p className="mt-1 text-xs italic text-ink-500">
                   Hearing: “{voice.interimTranscript}”
@@ -1189,7 +1320,7 @@ export default function GenieChatPage() {
                 </Button>
               </div>
               <p className="mt-1 text-[10px] text-ink-500">
-                Voice recognition requires explicit confirmation words and never bypasses order preview or ₹2,000 rules.
+                Free STT only (Groq → Faster-Whisper → Browser). Voice never bypasses order preview or ₹2,000 rules.
               </p>
             </div>
           )}
@@ -1205,19 +1336,30 @@ export default function GenieChatPage() {
             <Button
               type="button"
               size="icon"
-              variant={voice.listening ? 'danger' : 'outline'}
+              variant={voice.listening || voice.serverRecording ? 'danger' : 'outline'}
+              disabled={voice.transcribingServer}
               onClick={() =>
-                voice.listening ? voice.stopListening() : void voice.startListening()
+                voice.listening
+                  ? voice.stopListening()
+                  : voice.serverRecording
+                    ? voice.stopServerRecording()
+                    : void voice.startListening()
               }
               title={
-                voice.recognitionSupported
-                  ? voice.listening
+                voice.serverRecording
+                  ? 'Stop recording & transcribe via backend STT'
+                  : voice.listening
                     ? 'Stop recording'
-                    : 'Voice ordering (mic)'
-                  : 'Voice status & fallback'
+                    : voice.serverSttAvailable
+                      ? `Voice ordering (${voice.serverSttProvider ?? 'free server STT'}${voice.serverFallbackAvailable ? ' → local fallback' : ''})`
+                      : voice.recognitionSupported
+                        ? 'Voice ordering (Browser Web Speech fallback)'
+                        : 'Voice status & fallback'
               }
             >
-              {voice.listening ? (
+              {voice.transcribingServer ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : voice.listening || voice.serverRecording ? (
                 <MicOff className="h-4 w-4" />
               ) : (
                 <Mic className="h-4 w-4" />
@@ -1252,7 +1394,7 @@ export default function GenieChatPage() {
       </section>
 
       {/* Right Panel: Live Cart + Confirmation Gate + Active Simulator Orders */}
-      <aside className="lg:col-span-4">
+      <aside className="min-w-0 lg:col-span-4">
         <div className="space-y-4">
           <Card className="p-5">
             <div className="flex items-center justify-between">

@@ -613,6 +613,17 @@ export async function setMemoryOptOut(
   const profile = await prisma.userProfile.findUniqueOrThrow({
     where: { userId: auth.userId },
   });
+  const coordinateSource: AuthContext['profile']['coordinateSource'] =
+    profile.coordinateSource === 'USER_PROVIDED' ||
+    profile.coordinateSource === 'GEOCODED'
+      ? profile.coordinateSource
+      : 'CITY_CENTRE_FALLBACK';
+  const etaAccuracy: AuthContext['profile']['etaAccuracy'] =
+    coordinateSource === 'USER_PROVIDED'
+      ? 'custom_coordinates'
+      : coordinateSource === 'GEOCODED'
+        ? 'geocoded_address'
+        : 'approximate_city_centre';
 
   return {
     userId: profile.userId,
@@ -621,10 +632,12 @@ export async function setMemoryOptOut(
     city: profile.city,
     latitude: profile.latitude,
     longitude: profile.longitude,
+    coordinateSource,
+    etaAccuracy,
     diet: profile.diet as AuthContext['profile']['diet'],
     allergens: profile.allergens,
     defaultBudget: profile.defaultBudget,
-    isCityCentreFallback: profile.address === null,
+    isCityCentreFallback: coordinateSource === 'CITY_CENTRE_FALLBACK',
     preferredLanguage: profile.preferredLanguage as AuthContext['profile']['preferredLanguage'],
     memoryOptOut: profile.memoryOptOut,
     enableContextualRecommendations: profile.enableContextualRecommendations,

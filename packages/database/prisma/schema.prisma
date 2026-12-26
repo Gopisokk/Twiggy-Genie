@@ -52,6 +52,7 @@ model UserProfile {
   city                             String
   latitude                         Float
   longitude                        Float
+  coordinateSource                 String   @default("CITY_CENTRE_FALLBACK") @map("coordinate_source")
   diet                             String
   allergens                        String[]
   defaultBudget                    Int?     @map("default_budget")

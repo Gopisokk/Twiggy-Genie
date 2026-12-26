@@ -28,6 +28,7 @@ import {
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { requireAuth } from '../middleware/auth.js';
+import { buildSseHeaders, validateOriginHeader } from '../security/origins.js';
 
 const RestaurantQuerySchema = z.object({
   city: z.string().optional(),
@@ -229,12 +230,15 @@ export async function registerCommerceRoutes(app: FastifyInstance): Promise<void
         return Math.max(maxSeq, ordMax);
       }, 0);
 
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'Access-Control-Allow-Origin': request.headers.origin ?? '*',
-    });
+    const originCheck = validateOriginHeader(request.headers.origin);
+    if (!originCheck.allowed) {
+      return reply.status(403).send({
+        error: 'ORIGIN_FORBIDDEN',
+        message: 'Untrusted Origin header for order SSE stream.',
+      });
+    }
+
+    reply.raw.writeHead(200, buildSseHeaders(request.headers.origin));
     reply.hijack();
 
     const lastSeqByOrder = new Map<string, number>();

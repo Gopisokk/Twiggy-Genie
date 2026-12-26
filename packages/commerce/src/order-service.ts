@@ -30,7 +30,10 @@ import type { AuthContext } from './auth-service.js';
 import { formatCartOutput } from './cart-service.js';
 import { getDeliveryModelConfig } from './catalog-service.js';
 import { AppError } from './errors.js';
-import { formatGroupOrderView } from './group-order-service.js';
+import {
+  formatGroupOrderView,
+  redactGroupOrderViewForBroadcast,
+} from './group-order-service.js';
 import { groupOrderEvents, orderEvents } from './order-events.js';
 import { recomputeOrderDerivedPreferences } from './preference-service.js';
 
@@ -224,6 +227,8 @@ export async function previewOrder(
           estimatedEtaMinutes: eta.totalEtaMinutes,
           deliveryCity: auth.profile.city,
           deliveryAddress: auth.profile.address,
+          coordinateSource: auth.profile.coordinateSource,
+          etaAccuracy: auth.profile.etaAccuracy,
         },
       },
     });
@@ -269,6 +274,8 @@ export async function previewOrder(
       lat: auth.profile.latitude,
       lng: auth.profile.longitude,
       isCityCentreFallback: auth.profile.isCityCentreFallback,
+      coordinateSource: auth.profile.coordinateSource,
+      etaAccuracy: auth.profile.etaAccuracy,
     },
     requiresHighValueApproval: result.requiresHighValueApproval,
     highValueThresholdInr: HIGH_VALUE_THRESHOLD_INR,
@@ -769,7 +776,7 @@ export async function placeOrder(
   if (placed.updatedGroupView) {
     groupOrderEvents.emitGroupUpdate(
       placed.updatedGroupView.id,
-      placed.updatedGroupView,
+      redactGroupOrderViewForBroadcast(placed.updatedGroupView),
     );
   }
   void recomputeOrderDerivedPreferences(auth.userId).catch(() => {});
@@ -1007,6 +1014,8 @@ export async function getLatestPendingConfirmation(
       lat: auth.profile.latitude,
       lng: auth.profile.longitude,
       isCityCentreFallback: auth.profile.isCityCentreFallback,
+      coordinateSource: auth.profile.coordinateSource,
+      etaAccuracy: auth.profile.etaAccuracy,
     },
     requiresHighValueApproval: requiresHighValue,
     highValueThresholdInr: HIGH_VALUE_THRESHOLD_INR,

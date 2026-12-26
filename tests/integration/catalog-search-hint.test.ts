@@ -32,7 +32,7 @@ describe('Catalog searchHint and allergen/availability edge regressions', () => 
     expect(daytimeRes.totalMatches).toBe(0);
     expect(daytimeRes.searchHint).toContain('Urban Point 120');
     expect(daytimeRes.searchHint).toContain('excluded due to your diet (veg) or allergen restrictions (soy)');
-    expect(daytimeRes.searchHint).toContain('Open cuisines in Chennai with at least one policy-compatible dish');
+    expect(daytimeRes.searchHint).toContain('Open cuisines in Chennai with at least one dish satisfying all active filters');
 
     // At 23:30 IST, R120 is open so blockedByPolicyCount > 0 directly
     const nightRes = await searchRestaurants(

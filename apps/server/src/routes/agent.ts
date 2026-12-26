@@ -1,4 +1,6 @@
 import {
+  LlmQuotaError,
+  classifyLlmError,
   runGenieTurn,
   sanitizeToolTraceForClient,
   type GenieUiAction,
@@ -8,6 +10,7 @@ import { prisma } from '@twiggy/database';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { requireAuth } from '../middleware/auth.js';
+import { buildSseHeaders, validateOriginHeader } from '../security/origins.js';
 
 const ChatRequestSchema = z.object({
   conversationId: z.string().min(1).optional(),
@@ -91,6 +94,14 @@ export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
       });
     }
 
+    const originCheck = validateOriginHeader(request.headers.origin);
+    if (!originCheck.allowed) {
+      return reply.status(403).send({
+        error: 'ORIGIN_FORBIDDEN',
+        message: 'Untrusted Origin header for SSE stream.',
+      });
+    }
+
     const streamAbort = new AbortController();
     request.raw.on('close', () => {
       if (!reply.raw.writableEnded) {
@@ -98,12 +109,7 @@ export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
       }
     });
 
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'Access-Control-Allow-Origin': request.headers.origin ?? '*',
-    });
+    reply.raw.writeHead(200, buildSseHeaders(request.headers.origin));
     reply.hijack();
 
     let sseSeq = 0;
@@ -144,10 +150,23 @@ export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
     } catch (err) {
       if (streamAbort.signal.aborted) {
         writeEvent('cancelled', { message: 'Stream cancelled by client.' });
+      } else if (err instanceof LlmQuotaError) {
+        writeEvent('error', {
+          code: err.code,
+          statusCode: err.statusCode,
+          isDailyQuota: err.isDailyQuota,
+          retryAfterSeconds: err.retryAfterSeconds,
+          message: err.message,
+        });
       } else {
-        const message =
-          err instanceof Error ? err.message : 'Genie encountered an error.';
-        writeEvent('error', { message });
+        const classified = classifyLlmError(err);
+        writeEvent('error', {
+          code: classified.code,
+          statusCode: classified.statusCode,
+          isDailyQuota: classified.isDailyQuota,
+          retryAfterSeconds: classified.retryAfterSeconds,
+          message: classified.userMessage,
+        });
       }
     } finally {
       if (!reply.raw.writableEnded) {
