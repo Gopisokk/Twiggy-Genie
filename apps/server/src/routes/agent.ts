@@ -140,6 +140,8 @@ export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
         idempotencyKey: body.idempotencyKey,
         abortSignal: streamAbort.signal,
         callbacks: {
+          onConversationReady: (conversationId) =>
+            writeEvent('conversation', { conversationId }),
           onPhaseChange: (phase) => writeEvent('phase', phase),
           onStateChange: (state) => writeEvent('state', { state }),
           onTextDelta: (delta) => writeEvent('text_delta', { delta }),

@@ -55,6 +55,35 @@ interface TranscribeResponse {
   notice?: string | null;
 }
 
+const PREFERRED_MEDIA_RECORDER_MIME_TYPES = [
+  'audio/webm;codecs=opus',
+  'audio/webm',
+  'audio/ogg;codecs=opus',
+  'audio/ogg',
+  'audio/mp4',
+] as const;
+
+export function selectSupportedMediaRecorderMimeType(
+  mediaRecorderCtor?: { isTypeSupported?: (mime: string) => boolean },
+): string | undefined {
+  const ctor =
+    mediaRecorderCtor ??
+    (typeof MediaRecorder !== 'undefined' ? MediaRecorder : undefined);
+  if (!ctor || typeof ctor.isTypeSupported !== 'function') {
+    return undefined;
+  }
+  for (const candidate of PREFERRED_MEDIA_RECORDER_MIME_TYPES) {
+    try {
+      if (ctor.isTypeSupported(candidate)) {
+        return candidate;
+      }
+    } catch {
+      // ignore unsupported query errors
+    }
+  }
+  return undefined;
+}
+
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
   let binary = '';
@@ -104,6 +133,12 @@ export function useVoiceMode(
   const audioChunksRef = useRef<Blob[]>([]);
   const recordingStartRef = useRef<number>(0);
   const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const sttAbortRef = useRef<AbortController | null>(null);
+  const micStartLockRef = useRef(false);
+  const discardRequestedRef = useRef(false);
+  const unmountedRef = useRef(false);
+  const recordingSessionIdRef = useRef(0);
+  const transcribingServerRef = useRef(false);
   const serverSttAvailableRef = useRef(false);
   const mediaRecorderSupportedRef = useRef(false);
   const maxFileSizeRef = useRef(5 * 1024 * 1024);
@@ -168,29 +203,110 @@ export function useVoiceMode(
 
   const stopListening = useCallback(() => {
     if (recognitionRef.current) {
+      const rec = recognitionRef.current;
+      recognitionRef.current = null;
       try {
-        recognitionRef.current.stop();
+        rec.stop();
       } catch {
         // ignore stop errors
       }
-      recognitionRef.current = null;
     }
+    micStartLockRef.current = false;
     setListening(false);
     setInterimTranscript('');
   }, []);
 
   const stopServerRecording = useCallback(() => {
     clearRecordingTimer();
-    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-      recorderRef.current.stop();
-    }
+    const rec = recorderRef.current;
+    if (!rec) return;
+    discardRequestedRef.current = false;
     recorderRef.current = null;
-  }, [clearRecordingTimer]);
+    if (rec.state !== 'inactive') {
+      try {
+        rec.stop();
+      } catch {
+        releaseMicStream();
+        setServerRecording(false);
+      }
+    }
+  }, [clearRecordingTimer, releaseMicStream]);
+
+  // Discard cancels active capture AND aborts any pending STT upload without ever transcribing
+  const discardVoice = useCallback(() => {
+    discardRequestedRef.current = true;
+    recordingSessionIdRef.current += 1;
+    clearRecordingTimer();
+
+    if (sttAbortRef.current) {
+      const activeAbort = sttAbortRef.current;
+      sttAbortRef.current = null;
+      activeAbort.abort();
+    }
+
+    if (recognitionRef.current) {
+      const recog = recognitionRef.current;
+      recognitionRef.current = null;
+      recog.onresult = () => {};
+      recog.onerror = () => {};
+      recog.onend = () => {};
+      try {
+        recog.abort();
+      } catch {
+        // ignore abort errors
+      }
+    }
+
+    if (recorderRef.current) {
+      const rec = recorderRef.current;
+      recorderRef.current = null;
+      rec.ondataavailable = null;
+      rec.onstop = null;
+      if (rec.state !== 'inactive') {
+        try {
+          rec.stop();
+        } catch {
+          // ignore stop errors
+        }
+      }
+    }
+
+    audioChunksRef.current = [];
+    releaseMicStream();
+    micStartLockRef.current = false;
+    transcribingServerRef.current = false;
+
+    if (!unmountedRef.current) {
+      setListening(false);
+      setServerRecording(false);
+      setTranscribingServer(false);
+      setRecordingSeconds(0);
+      setInterimTranscript('');
+      setEditableTranscript('');
+      setVoiceModeNotice(null);
+      clearVoiceError();
+    }
+  }, [clearRecordingTimer, clearVoiceError, releaseMicStream]);
 
   // Primary MediaRecorder capture -> POST /api/voice/transcribe (Groq Free -> Faster-Whisper fallback)
   const startServerRecording = useCallback(async () => {
+    // Synchronous re-entrancy guard prevents concurrent getUserMedia / MediaRecorder starts
+    if (
+      unmountedRef.current ||
+      micStartLockRef.current ||
+      recorderRef.current ||
+      recognitionRef.current ||
+      transcribingServerRef.current
+    ) {
+      return;
+    }
+    micStartLockRef.current = true;
+    discardRequestedRef.current = false;
+    const sessionId = ++recordingSessionIdRef.current;
     clearVoiceError();
+
     if (!mediaRecorderSupportedRef.current) {
+      micStartLockRef.current = false;
       setVoiceErrorCode('unsupported');
       setVoiceError(
         'Audio recording (MediaRecorder) is not supported in this browser. Type your request directly.',
@@ -200,34 +316,67 @@ export function useVoiceMode(
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (
+        unmountedRef.current ||
+        discardRequestedRef.current ||
+        sessionId !== recordingSessionIdRef.current
+      ) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
       streamRef.current = stream;
       audioChunksRef.current = [];
 
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : MediaRecorder.isTypeSupported('audio/ogg;codecs=opus')
-          ? 'audio/ogg;codecs=opus'
-          : MediaRecorder.isTypeSupported('audio/ogg')
-            ? 'audio/ogg'
-            : 'audio/webm';
-      const recorder = new MediaRecorder(stream, { mimeType });
+      const preferredMimeType = selectSupportedMediaRecorderMimeType();
+      const recorder = preferredMimeType
+        ? new MediaRecorder(stream, { mimeType: preferredMimeType })
+        : new MediaRecorder(stream);
       recorderRef.current = recorder;
       recordingStartRef.current = Date.now();
       setRecordingSeconds(0);
 
       recorder.ondataavailable = (ev) => {
+        if (
+          discardRequestedRef.current ||
+          unmountedRef.current ||
+          sessionId !== recordingSessionIdRef.current
+        ) {
+          return;
+        }
         if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
       };
 
       recorder.onstop = () => {
         clearRecordingTimer();
-        setServerRecording(false);
         releaseMicStream();
-        const durationMs = Math.max(0, Date.now() - recordingStartRef.current);
-        const blob = new Blob(audioChunksRef.current, {
-          type: mimeType.split(';')[0] ?? 'audio/webm',
-        });
+        if (recorderRef.current === recorder) {
+          recorderRef.current = null;
+        }
+        micStartLockRef.current = false;
+
+        const chunks = audioChunksRef.current;
         audioChunksRef.current = [];
+
+        if (
+          discardRequestedRef.current ||
+          unmountedRef.current ||
+          sessionId !== recordingSessionIdRef.current
+        ) {
+          if (!unmountedRef.current) {
+            setServerRecording(false);
+            setRecordingSeconds(0);
+          }
+          return;
+        }
+
+        setServerRecording(false);
+        const durationMs = Math.max(0, Date.now() - recordingStartRef.current);
+        const resolvedMime =
+          (recorder.mimeType || chunks[0]?.type || preferredMimeType || '')
+            .split(';')[0]
+            ?.trim() || 'audio/webm';
+        const blob = new Blob(chunks, { type: resolvedMime });
 
         if (blob.size < 200) {
           setVoiceErrorCode('no-speech');
@@ -244,28 +393,45 @@ export function useVoiceMode(
           return;
         }
 
+        const abortController = new AbortController();
+        sttAbortRef.current = abortController;
+        transcribingServerRef.current = true;
         setTranscribingServer(true);
+
         void (async () => {
           try {
             const buf = await blob.arrayBuffer();
+            if (
+              unmountedRef.current ||
+              discardRequestedRef.current ||
+              abortController.signal.aborted ||
+              sessionId !== recordingSessionIdRef.current
+            ) {
+              return;
+            }
             const audioBase64 = arrayBufferToBase64(buf);
             const res = await apiFetch<TranscribeResponse>('/api/voice/transcribe', {
               method: 'POST',
+              signal: abortController.signal,
               body: JSON.stringify({
                 audioBase64,
-                mimeType: blob.type || 'audio/webm',
+                mimeType: blob.type || resolvedMime,
                 language: sttLanguage,
                 durationMs,
               }),
             });
+            if (
+              unmountedRef.current ||
+              discardRequestedRef.current ||
+              abortController.signal.aborted ||
+              sessionId !== recordingSessionIdRef.current
+            ) {
+              return;
+            }
             setLastUsedProvider(
               res.model ? `${res.provider} (${res.model})` : res.provider,
             );
-            if (res.notice) {
-              setVoiceModeNotice(res.notice);
-            } else {
-              setVoiceModeNotice(null);
-            }
+            setVoiceModeNotice(res.notice ?? null);
             if (res.transcript.trim()) {
               setEditableTranscript((prev) =>
                 prev ? `${prev} ${res.transcript.trim()}` : res.transcript.trim(),
@@ -277,6 +443,15 @@ export function useVoiceMode(
               );
             }
           } catch (err) {
+            if (
+              unmountedRef.current ||
+              discardRequestedRef.current ||
+              abortController.signal.aborted ||
+              sessionId !== recordingSessionIdRef.current ||
+              (err instanceof DOMException && err.name === 'AbortError')
+            ) {
+              return;
+            }
             if (err instanceof ApiClientError) {
               if (err.code === 'STT_QUOTA_EXCEEDED') {
                 setVoiceErrorCode('quota');
@@ -299,7 +474,15 @@ export function useVoiceMode(
               );
             }
           } finally {
-            setTranscribingServer(false);
+            if (sttAbortRef.current === abortController) {
+              sttAbortRef.current = null;
+            }
+            if (sessionId === recordingSessionIdRef.current) {
+              transcribingServerRef.current = false;
+              if (!unmountedRef.current) {
+                setTranscribingServer(false);
+              }
+            }
           }
         })();
       };
@@ -323,10 +506,16 @@ export function useVoiceMode(
     } catch {
       clearRecordingTimer();
       releaseMicStream();
-      setVoiceErrorCode('permission');
-      setVoiceError(
-        'Microphone access was denied or unavailable. Grant mic permission in browser settings, then retry.',
-      );
+      recorderRef.current = null;
+      if (sessionId === recordingSessionIdRef.current) {
+        micStartLockRef.current = false;
+      }
+      if (!unmountedRef.current && !discardRequestedRef.current) {
+        setVoiceErrorCode('permission');
+        setVoiceError(
+          'Microphone access was denied or unavailable. Grant mic permission in browser settings, then retry.',
+        );
+      }
     }
   }, [
     clearRecordingTimer,
@@ -341,8 +530,22 @@ export function useVoiceMode(
 
   // Fallback #3: Browser Web Speech API (used when server STT is absent/exhausted or explicitly selected)
   const startBrowserDictation = useCallback(async () => {
+    if (
+      unmountedRef.current ||
+      micStartLockRef.current ||
+      recorderRef.current ||
+      recognitionRef.current ||
+      transcribingServerRef.current
+    ) {
+      return;
+    }
+    micStartLockRef.current = true;
+    discardRequestedRef.current = false;
+    const sessionId = ++recordingSessionIdRef.current;
     clearVoiceError();
+
     if (!recognitionSupported || typeof window === 'undefined') {
+      micStartLockRef.current = false;
       setVoiceErrorCode('unsupported');
       setVoiceError(
         'Browser speech recognition is unavailable here. Use Google Chrome / Microsoft Edge, configure Groq Free or Faster-Whisper STT on the server, or type manually.',
@@ -355,12 +558,25 @@ export function useVoiceMode(
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         stream.getTracks().forEach((t) => t.stop());
       } catch {
-        setVoiceErrorCode('permission');
-        setVoiceError(
-          'Microphone access was denied or no microphone was found. Please grant mic permission and retry.',
-        );
+        if (sessionId === recordingSessionIdRef.current) {
+          micStartLockRef.current = false;
+        }
+        if (!unmountedRef.current && !discardRequestedRef.current) {
+          setVoiceErrorCode('permission');
+          setVoiceError(
+            'Microphone access was denied or no microphone was found. Please grant mic permission and retry.',
+          );
+        }
         return;
       }
+    }
+
+    if (
+      unmountedRef.current ||
+      discardRequestedRef.current ||
+      sessionId !== recordingSessionIdRef.current
+    ) {
+      return;
     }
 
     const w = window as unknown as {
@@ -368,7 +584,10 @@ export function useVoiceMode(
       webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
     };
     const Recognition = w.SpeechRecognition ?? w.webkitSpeechRecognition;
-    if (!Recognition) return;
+    if (!Recognition) {
+      micStartLockRef.current = false;
+      return;
+    }
 
     const rec = new Recognition();
     rec.lang = speechLang;
@@ -380,6 +599,13 @@ export function useVoiceMode(
     setInterimTranscript('');
 
     rec.onresult = (event) => {
+      if (
+        discardRequestedRef.current ||
+        unmountedRef.current ||
+        sessionId !== recordingSessionIdRef.current
+      ) {
+        return;
+      }
       let interim = '';
       let finalChunk = '';
       for (let i = event.resultIndex; i < event.results.length; i += 1) {
@@ -402,6 +628,10 @@ export function useVoiceMode(
 
     rec.onerror = (event) => {
       const code = event?.error ?? 'unknown';
+      if (sessionId === recordingSessionIdRef.current) {
+        micStartLockRef.current = false;
+      }
+      if (unmountedRef.current || discardRequestedRef.current) return;
       setListening(false);
       if (code === 'network') {
         setVoiceErrorCode('network');
@@ -433,17 +663,30 @@ export function useVoiceMode(
     };
 
     rec.onend = () => {
-      setListening(false);
-      setInterimTranscript('');
-      recognitionRef.current = null;
+      if (recognitionRef.current === rec) {
+        recognitionRef.current = null;
+      }
+      if (sessionId === recordingSessionIdRef.current) {
+        micStartLockRef.current = false;
+      }
+      if (!unmountedRef.current) {
+        setListening(false);
+        setInterimTranscript('');
+      }
     };
 
     try {
       rec.start();
     } catch {
-      setListening(false);
-      setVoiceErrorCode('audio');
-      setVoiceError('Could not start browser speech recognizer. Retry or type manually.');
+      recognitionRef.current = null;
+      if (sessionId === recordingSessionIdRef.current) {
+        micStartLockRef.current = false;
+      }
+      if (!unmountedRef.current) {
+        setListening(false);
+        setVoiceErrorCode('audio');
+        setVoiceError('Could not start browser speech recognizer. Retry or type manually.');
+      }
     }
   }, [clearVoiceError, recognitionSupported, speechLang]);
 
@@ -498,28 +741,24 @@ export function useVoiceMode(
   }, [ttsSupported]);
 
   useEffect(() => {
-    return () => {
-      clearRecordingTimer();
-      if (recognitionRef.current) {
-        try {
-          recognitionRef.current.abort();
-        } catch {
-          // ignore
-        }
-      }
-      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-        try {
-          recorderRef.current.stop();
-        } catch {
-          // ignore
-        }
-      }
-      releaseMicStream();
+    unmountedRef.current = false;
+    const handlePageHide = () => {
+      unmountedRef.current = true;
+      discardVoice();
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
     };
-  }, [clearRecordingTimer, releaseMicStream]);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', handlePageHide);
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pagehide', handlePageHide);
+      }
+      handlePageHide();
+    };
+  }, [discardVoice]);
 
   return {
     recognitionSupported,
@@ -553,6 +792,7 @@ export function useVoiceMode(
     stopListening,
     startServerRecording,
     stopServerRecording,
+    discardVoice,
     speak,
     pauseSpeech,
     resumeSpeech,
