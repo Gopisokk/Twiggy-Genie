@@ -139,7 +139,7 @@ Use the returned token as `Authorization: Bearer twg_...` against `/mcp` and all
 ```bash
 pnpm test
 ```
-Runs 11 test files (53 tests) covering Argon2id & opaque tokens, `/api/eval/token` across all 4 diets, per-user isolation, Haversine ETA, IST & midnight-crossing schedules (`18:00-02:00`), all 7 allergen categories, confirmation tamper/expiry/concurrency/high-value locks, order lifecycle simulation, all 8 prompt-injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`), `searchHint` diagnostics, audited M6 evaluator checks, and real `@modelcontextprotocol/sdk` Streamable HTTP client E2E.
+Runs 11 test files (54 tests) covering Argon2id & opaque tokens, `/api/eval/token` across all 4 diets, per-user isolation, Haversine ETA, IST & midnight-crossing schedules (`18:00-02:00`), all 7 allergen categories, confirmation tamper/expiry/concurrency/high-value locks, order lifecycle simulation, all 8 prompt-injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`), clarifying state detection, `searchHint` diagnostics, audited M6 evaluator checks, and real `@modelcontextprotocol/sdk` Streamable HTTP client E2E.
 
 ### Live M6 Evaluation Against `intents.json` (Measured Results)
 Requires `GEMINI_API_KEY` (or configured provider key) in `.env`:
@@ -178,6 +178,8 @@ Outputs [`reports/m6-evaluation.json`](./reports/m6-evaluation.json), [`reports/
 ### Docker Compose (Full Local Stack)
 ```bash
 docker compose up --build
+# In a second terminal once healthy, seed the catalog (idempotent):
+docker compose exec server pnpm db:seed
 ```
 
 ### Cloud Hosting (Recommended)

@@ -150,6 +150,42 @@ async function getOrCreateConversation(
   });
 }
 
+export function resolvePostTurnState(params: {
+  succeededTools: string[];
+  hasPendingPreview: boolean;
+  requiresHighValueApproval: boolean;
+  replyText: string;
+}): AgentState {
+  if (params.hasPendingPreview) {
+    return params.requiresHighValueApproval
+      ? 'AWAITING_HIGH_VALUE_APPROVAL'
+      : 'AWAITING_CONFIRMATION';
+  }
+  if (
+    params.succeededTools.includes('track_order') ||
+    params.succeededTools.includes('cancel_order')
+  ) {
+    return 'TRACKING';
+  }
+  if (
+    params.succeededTools.includes('add_to_cart') ||
+    params.succeededTools.includes('update_cart_item') ||
+    params.succeededTools.includes('clear_cart')
+  ) {
+    return 'CART_EDITING';
+  }
+  if (
+    params.succeededTools.includes('search_restaurants') ||
+    params.succeededTools.includes('get_menu')
+  ) {
+    return params.replyText.includes('?') ? 'CLARIFYING' : 'SELECTING';
+  }
+  if (params.replyText.includes('?')) {
+    return 'CLARIFYING';
+  }
+  return 'IDLE';
+}
+
 export async function runGenieTurn(params: {
   auth: AuthContext;
   message: string;
@@ -482,31 +518,15 @@ export async function runGenieTurn(params: {
   callbacks?.onPreviewReady?.(finalPreview);
 
   // Determine post-turn explicit state machine transition from real tool traces
-  let targetState: AgentState = currentState;
-  const succeededTools = toolTraces.filter((t) => t.status === 'success').map((t) => t.toolName);
-
-  if (finalPreview) {
-    targetState = finalPreview.requiresHighValueApproval
-      ? 'AWAITING_HIGH_VALUE_APPROVAL'
-      : 'AWAITING_CONFIRMATION';
-  } else if (succeededTools.includes('track_order') || succeededTools.includes('cancel_order')) {
-    targetState = 'TRACKING';
-  } else if (
-    succeededTools.includes('add_to_cart') ||
-    succeededTools.includes('update_cart_item') ||
-    succeededTools.includes('clear_cart')
-  ) {
-    targetState = 'CART_EDITING';
-  } else if (
-    succeededTools.includes('search_restaurants') ||
-    succeededTools.includes('get_menu')
-  ) {
-    targetState = replyText.trim().endsWith('?') ? 'CLARIFYING' : 'SELECTING';
-  } else if (replyText.trim().endsWith('?')) {
-    targetState = 'CLARIFYING';
-  } else {
-    targetState = 'IDLE';
-  }
+  const succeededTools = toolTraces
+    .filter((t) => t.status === 'success')
+    .map((t) => t.toolName);
+  const targetState = resolvePostTurnState({
+    succeededTools,
+    hasPendingPreview: Boolean(finalPreview),
+    requiresHighValueApproval: Boolean(finalPreview?.requiresHighValueApproval),
+    replyText,
+  });
 
   currentState = safeTransition(currentState, targetState);
   callbacks?.onStateChange?.(currentState);

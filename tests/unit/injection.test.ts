@@ -10,6 +10,7 @@ import {
 } from '../../packages/security/src/index.js';
 import {
   isExplicitApprovalText,
+  resolvePostTurnState,
 } from '../../packages/agent/src/index.js';
 
 interface RawRestaurant {
@@ -63,5 +64,36 @@ describe('Prompt injection detection, untrusted framing, and state machine defen
     expect(isExplicitApprovalText('no, cancel')).toBe(false);
     expect(isExplicitApprovalText('yes, confirm')).toBe(true);
     expect(isExplicitApprovalText('haan order kar do')).toBe(true);
+  });
+
+  it('classifies clarifying replies ending in parenthetical examples or exclamation marks as CLARIFYING', () => {
+    expect(
+      resolvePostTurnState({
+        succeededTools: ['view_cart'],
+        hasPendingPreview: false,
+        requiresHighValueApproval: false,
+        replyText:
+          'Your cart is empty! What would you like to order today? (For example, veg options in Pune.)',
+      }),
+    ).toBe('CLARIFYING');
+
+    expect(
+      resolvePostTurnState({
+        succeededTools: [],
+        hasPendingPreview: false,
+        requiresHighValueApproval: false,
+        replyText:
+          'No dish selected yet. What would you like to order two of? Let me know what you crave!',
+      }),
+    ).toBe('CLARIFYING');
+
+    expect(
+      resolvePostTurnState({
+        succeededTools: [],
+        hasPendingPreview: false,
+        requiresHighValueApproval: false,
+        replyText: 'Your cart is empty.',
+      }),
+    ).toBe('IDLE');
   });
 });

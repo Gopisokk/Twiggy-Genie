@@ -126,7 +126,7 @@ Order confirmation is **never** a prompt-only instruction and never trusts an LL
            └───────────────────────────┬───────────────────────────┘
                                        ▼ place_order({ confirmationId })
                      ┌─────────────────────────────────────────┐
-                     │ PostgreSQL Serializable Transaction:    │
+                     │ PostgreSQL Transaction (FOR UPDATE):    │
                      │ 1. Verify confirmation ownership & TTL  │
                      │ 2. Verify cart.version === cartVersion  │
                      │ 3. Recompute & verify live cartHash     │
@@ -139,7 +139,7 @@ Order confirmation is **never** a prompt-only instruction and never trusts an LL
 ### Why Direct MCP Clients Cannot Bypass This
 - Calling `place_order` without a server-issued `confirmationId` fails immediately (`CONFIRMATION_INVALID`).
 - Reusing a `confirmationId` fails (`CONFIRMATION_ALREADY_USED`).
-- Concurrent `place_order` requests execute under `Serializable` isolation + atomic conditional `updateMany` (`consumedAt: null`), allowing at most **one** order to commit.
+- Concurrent `place_order` requests execute inside a database transaction with explicit PostgreSQL row-level locking (`SELECT id FROM order_confirmations WHERE id = $1 FOR UPDATE`) and an atomic conditional `updateMany` (`consumedAt: null`), allowing at most **one** order to commit while concurrent duplicates cleanly fail with `CONFIRMATION_ALREADY_USED`.
 - Modifying any cart item (`cart.version` increment), changing profile address/city/coords (`cartHash` mismatch), or waiting past TTL (`expiresAt`) invalidates the confirmation.
 - For subtotals strictly exceeding **₹2,000**, `preview_order` sets `approvalLevel = HIGH_VALUE_REQUIRED`; `place_order` rejects placement (`HIGH_VALUE_APPROVAL_REQUIRED`) until secondary explicit approval updates `approvalLevel = HIGH_VALUE_APPROVED`.
 
