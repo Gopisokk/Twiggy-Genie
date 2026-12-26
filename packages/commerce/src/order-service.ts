@@ -868,7 +868,9 @@ export async function placeOrder(
       return { order, updatedGroupView };
   };
 
-  const placed = options.tx ? await runInTx(options.tx) : await prisma.$transaction(runInTx);
+  const placed = options.tx
+    ? await runInTx(options.tx)
+    : await prisma.$transaction(runInTx, { maxWait: 10000, timeout: 15000 });
 
   const formatted = formatOrderOutput(placed.order);
   const emit = () => {

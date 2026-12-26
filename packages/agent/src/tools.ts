@@ -483,7 +483,7 @@ export function createGenieTools(params: {
 
             return { kind: 'executed' as const, invKey, summary, result };
           },
-          { timeout: 15000 },
+          { maxWait: 10000, timeout: 15000 },
         );
 
         if (txOutcome.kind === 'reused') {
