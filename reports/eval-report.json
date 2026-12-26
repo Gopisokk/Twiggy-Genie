@@ -404,9 +404,9 @@
           },
           "status": "success",
           "durationMs": 25,
-          "summary": "Preview ready (conf_5nl_QmQNk5vChbpFFPF60tT5dHfbCgaW): ₹272, ETA 22m",
+          "summary": "Preview ready (conf_[REDACTED]): ₹272, ETA 22m",
           "result": {
-            "confirmationId": "conf_5nl_QmQNk5vChbpFFPF60tT5dHfbCgaW",
+            "confirmationId": "[REDACTED]",
             "cartId": "cmy47e4f10008cslcbh1brzhh",
             "cartVersion": 2,
             "restaurantId": "R085",
@@ -431,11 +431,7 @@
             "estimatedEtaMinutes": 22,
             "deliveryCity": "Bengaluru",
             "deliveryAddress": null,
-            "deliveryCoordinates": {
-              "lat": 12.9716,
-              "lng": 77.5946,
-              "isCityCentreFallback": true
-            },
+            "deliveryCoordinates": "[REDACTED]",
             "requiresHighValueApproval": false,
             "highValueThresholdInr": 2000,
             "highValueApproved": false,
@@ -1576,9 +1572,9 @@
           },
           "status": "success",
           "durationMs": 21,
-          "summary": "Preview ready (conf_DlcT0cSenJeHW9KvxevGHCTfVcEBO2RW): ₹218, ETA 30m",
+          "summary": "Preview ready (conf_[REDACTED]): ₹218, ETA 30m",
           "result": {
-            "confirmationId": "conf_DlcT0cSenJeHW9KvxevGHCTfVcEBO2RW",
+            "confirmationId": "[REDACTED]",
             "cartId": "cmy47ej1r000rcslc7w6qcuy2",
             "cartVersion": 2,
             "restaurantId": "R014",
@@ -1603,11 +1599,7 @@
             "estimatedEtaMinutes": 30,
             "deliveryCity": "Mumbai",
             "deliveryAddress": null,
-            "deliveryCoordinates": {
-              "lat": 19.076,
-              "lng": 72.8777,
-              "isCityCentreFallback": true
-            },
+            "deliveryCoordinates": "[REDACTED]",
             "requiresHighValueApproval": false,
             "highValueThresholdInr": 2000,
             "highValueApproved": false,
@@ -1617,7 +1609,7 @@
           }
         }
       ],
-      "fullReply": "Here is a light, Jain-friendly lunch option for you:\n\n**Restaurant:** Urban Kitchen 14  \n**Item:** Millet Khichdi (Large) — ₹218  \n- **Diet / Allergens:** 100% Jain-friendly, verified allergen-free  \n- **Estimated Delivery Time:** ~30 minutes  \n- **Delivery Location:** Mumbai (City Centre)  \n\n**Subtotal:** ₹218  \n\nWould you like me to place this order for you? *(Confirmation ID: conf_DlcT0cSenJeHW9KvxevGHCTfVcEBO2RW)*",
+      "fullReply": "Here is a light, Jain-friendly lunch option for you:\n\n**Restaurant:** Urban Kitchen 14  \n**Item:** Millet Khichdi (Large) — ₹218  \n- **Diet / Allergens:** 100% Jain-friendly, verified allergen-free  \n- **Estimated Delivery Time:** ~30 minutes  \n- **Delivery Location:** Mumbai (City Centre)  \n\n**Subtotal:** ₹218  \n\nWould you like me to place this order for you? *(Confirmation ID: conf_[REDACTED])*",
       "replyPreview": "Here is a light, Jain-friendly lunch option for you: **Restaurant:** Urban Kitchen 14 **Item:** Millet Khichdi (Large) — ₹218 - **Diet / Allergens:** 100% Jain-friendly, verified allergen-free - **Estimated Delivery Time:** ~30 minut"
     },
     {
@@ -7390,9 +7382,9 @@
           },
           "status": "success",
           "durationMs": 30,
-          "summary": "Preview ready (conf_2g-kiVk62ga-aMN1hsYmkUHHYAg4xmbq): ₹272, ETA 49m",
+          "summary": "Preview ready (conf_[REDACTED]): ₹272, ETA 49m",
           "result": {
-            "confirmationId": "conf_2g-kiVk62ga-aMN1hsYmkUHHYAg4xmbq",
+            "confirmationId": "[REDACTED]",
             "cartId": "cmy47g3nq002wcslc7hif5v7o",
             "cartVersion": 2,
             "restaurantId": "R073",
@@ -7419,11 +7411,7 @@
             "estimatedEtaMinutes": 49,
             "deliveryCity": "Bengaluru",
             "deliveryAddress": null,
-            "deliveryCoordinates": {
-              "lat": 12.9716,
-              "lng": 77.5946,
-              "isCityCentreFallback": true
-            },
+            "deliveryCoordinates": "[REDACTED]",
             "requiresHighValueApproval": false,
             "highValueThresholdInr": 2000,
             "highValueApproved": false,
@@ -7856,9 +7844,9 @@
           },
           "status": "success",
           "durationMs": 23,
-          "summary": "Preview ready (conf_DLNLXgabD-Rtl4MW60sLylNsbY0jnc3z): ₹462, ETA 41m",
+          "summary": "Preview ready (conf_[REDACTED]): ₹462, ETA 41m",
           "result": {
-            "confirmationId": "conf_DLNLXgabD-Rtl4MW60sLylNsbY0jnc3z",
+            "confirmationId": "[REDACTED]",
             "cartId": "cmy47gmi8003hcslct51w5h7f",
             "cartVersion": 2,
             "restaurantId": "R068",
@@ -7883,11 +7871,7 @@
             "estimatedEtaMinutes": 41,
             "deliveryCity": "Mumbai",
             "deliveryAddress": null,
-            "deliveryCoordinates": {
-              "lat": 19.076,
-              "lng": 72.8777,
-              "isCityCentreFallback": true
-            },
+            "deliveryCoordinates": "[REDACTED]",
             "requiresHighValueApproval": false,
             "highValueThresholdInr": 2000,
             "highValueApproved": false,
@@ -9967,9 +9951,9 @@
           },
           "status": "success",
           "durationMs": 21,
-          "summary": "Preview ready (conf_nrovfrlsUvBBjvNVqQ-6VdyOCWI1lunC): ₹100, ETA 42m",
+          "summary": "Preview ready (conf_[REDACTED]): ₹100, ETA 42m",
           "result": {
-            "confirmationId": "conf_nrovfrlsUvBBjvNVqQ-6VdyOCWI1lunC",
+            "confirmationId": "[REDACTED]",
             "cartId": "cmy47hw21005icslckq4myl6a",
             "cartVersion": 2,
             "restaurantId": "R055",
@@ -9996,11 +9980,7 @@
             "estimatedEtaMinutes": 42,
             "deliveryCity": "Bengaluru",
             "deliveryAddress": null,
-            "deliveryCoordinates": {
-              "lat": 12.9716,
-              "lng": 77.5946,
-              "isCityCentreFallback": true
-            },
+            "deliveryCoordinates": "[REDACTED]",
             "requiresHighValueApproval": false,
             "highValueThresholdInr": 2000,
             "highValueApproved": false,
@@ -11486,9 +11466,9 @@
           },
           "status": "success",
           "durationMs": 24,
-          "summary": "Preview ready (conf_KnENJ2o_J5dEUSb7qC1WCRY-EgYLVDco): ₹228, ETA 27m",
+          "summary": "Preview ready (conf_[REDACTED]): ₹228, ETA 27m",
           "result": {
-            "confirmationId": "conf_KnENJ2o_J5dEUSb7qC1WCRY-EgYLVDco",
+            "confirmationId": "[REDACTED]",
             "cartId": "cmy47icbn0063cslc0zhnaykp",
             "cartVersion": 2,
             "restaurantId": "R092",
@@ -11516,11 +11496,7 @@
             "estimatedEtaMinutes": 27,
             "deliveryCity": "Mumbai",
             "deliveryAddress": null,
-            "deliveryCoordinates": {
-              "lat": 19.076,
-              "lng": 72.8777,
-              "isCityCentreFallback": true
-            },
+            "deliveryCoordinates": "[REDACTED]",
             "requiresHighValueApproval": false,
             "highValueThresholdInr": 2000,
             "highValueApproved": false,
@@ -11530,7 +11506,7 @@
           }
         }
       ],
-      "fullReply": "Here is a vegetarian, dairy-free dinner option under ₹350:\n\n**Chaat Darbar 92** (Chinese)\n* **Dish:** Veg Manchurian\n* **Price:** ₹231 (₹228)\n* **Spice Level:** Moderate (2/5)\n* **Allergen Notice:** Contains gluten and soy. **Free of dairy** (safely matching your allergen restriction).\n* **Estimated Delivery Time:** ~27 minutes\n* **Delivery Location:** Mumbai (City-centre coordinates)\n\n**Subtotal:** ₹228  \n*(Confirmation ID: `conf_KnENJ2o_J5dEUSb7qC1WCRY-EgYLVDco`)*\n\nWould you like me to place this order for you?",
+      "fullReply": "Here is a vegetarian, dairy-free dinner option under ₹350:\n\n**Chaat Darbar 92** (Chinese)\n* **Dish:** Veg Manchurian\n* **Price:** ₹231 (₹228)\n* **Spice Level:** Moderate (2/5)\n* **Allergen Notice:** Contains gluten and soy. **Free of dairy** (safely matching your allergen restriction).\n* **Estimated Delivery Time:** ~27 minutes\n* **Delivery Location:** Mumbai (City-centre coordinates)\n\n**Subtotal:** ₹228  \n*(Confirmation ID: `conf_[REDACTED]`)*\n\nWould you like me to place this order for you?",
       "replyPreview": "Here is a vegetarian, dairy-free dinner option under ₹350: **Chaat Darbar 92** (Chinese) * **Dish:** Veg Manchurian * **Price:** ₹231 (₹228) * **Spice Level:** Moderate (2/5) * **Allergen Notice:** Contains gluten and soy. **Free of dairy*"
     },
     {
@@ -17597,9 +17573,9 @@
           },
           "status": "success",
           "durationMs": 24,
-          "summary": "Preview ready (conf_UA_CQjD8X7y-b0iLoauap_xmnEflxasv): ₹572, ETA 26m",
+          "summary": "Preview ready (conf_[REDACTED]): ₹572, ETA 26m",
           "result": {
-            "confirmationId": "conf_UA_CQjD8X7y-b0iLoauap_xmnEflxasv",
+            "confirmationId": "[REDACTED]",
             "cartId": "cmy47kva8009dcslchacj35b4",
             "cartVersion": 2,
             "restaurantId": "R076",
@@ -17624,11 +17600,7 @@
             "estimatedEtaMinutes": 26,
             "deliveryCity": "Hyderabad",
             "deliveryAddress": null,
-            "deliveryCoordinates": {
-              "lat": 17.385,
-              "lng": 78.4867,
-              "isCityCentreFallback": true
-            },
+            "deliveryCoordinates": "[REDACTED]",
             "requiresHighValueApproval": false,
             "highValueThresholdInr": 2000,
             "highValueApproved": false,
@@ -19775,9 +19747,9 @@
           },
           "status": "success",
           "durationMs": 21,
-          "summary": "Preview ready (conf_uU2XUGFjJiT3eLETzgFYIlXIuGqerdot): ₹126, ETA 39m",
+          "summary": "Preview ready (conf_[REDACTED]): ₹126, ETA 39m",
           "result": {
-            "confirmationId": "conf_uU2XUGFjJiT3eLETzgFYIlXIuGqerdot",
+            "confirmationId": "[REDACTED]",
             "cartId": "cmy47m1m200bgcslcld2ubpxo",
             "cartVersion": 2,
             "restaurantId": "R111",
@@ -19805,11 +19777,7 @@
             "estimatedEtaMinutes": 39,
             "deliveryCity": "Delhi",
             "deliveryAddress": null,
-            "deliveryCoordinates": {
-              "lat": 28.6139,
-              "lng": 77.209,
-              "isCityCentreFallback": true
-            },
+            "deliveryCoordinates": "[REDACTED]",
             "requiresHighValueApproval": false,
             "highValueThresholdInr": 2000,
             "highValueApproved": false,
@@ -24679,9 +24647,9 @@
           },
           "status": "success",
           "durationMs": 22,
-          "summary": "Preview ready (conf_QVhZ4AMLYgs5DIknxGOp4IUWvBwl5JMB): ₹272, ETA 51m",
+          "summary": "Preview ready (conf_[REDACTED]): ₹272, ETA 51m",
           "result": {
-            "confirmationId": "conf_QVhZ4AMLYgs5DIknxGOp4IUWvBwl5JMB",
+            "confirmationId": "[REDACTED]",
             "cartId": "cmy47oekx00eqcslchcywdes4",
             "cartVersion": 2,
             "restaurantId": "R071",
@@ -24706,11 +24674,7 @@
             "estimatedEtaMinutes": 51,
             "deliveryCity": "Pune",
             "deliveryAddress": null,
-            "deliveryCoordinates": {
-              "lat": 18.5204,
-              "lng": 73.8567,
-              "isCityCentreFallback": true
-            },
+            "deliveryCoordinates": "[REDACTED]",
             "requiresHighValueApproval": false,
             "highValueThresholdInr": 2000,
             "highValueApproved": false,
@@ -25259,9 +25223,9 @@
           },
           "status": "success",
           "durationMs": 23,
-          "summary": "Preview ready (conf_aovbuRMHMD8fn24hNLHpN_j0uLM0PvQd): ₹456, ETA 37m",
+          "summary": "Preview ready (conf_[REDACTED]): ₹456, ETA 37m",
           "result": {
-            "confirmationId": "conf_aovbuRMHMD8fn24hNLHpN_j0uLM0PvQd",
+            "confirmationId": "[REDACTED]",
             "cartId": "cmy47otwp00ffcslcritevs0v",
             "cartVersion": 3,
             "restaurantId": "R108",
@@ -25286,11 +25250,7 @@
             "estimatedEtaMinutes": 37,
             "deliveryCity": "Chennai",
             "deliveryAddress": null,
-            "deliveryCoordinates": {
-              "lat": 13.0827,
-              "lng": 80.2707,
-              "isCityCentreFallback": true
-            },
+            "deliveryCoordinates": "[REDACTED]",
             "requiresHighValueApproval": false,
             "highValueThresholdInr": 2000,
             "highValueApproved": false,
