@@ -170,6 +170,15 @@ describe('Commerce services, availability, confirmation state machine, and order
       placeOrder(auth, { confirmationId: 'conf_does_not_exist' }, DAYTIME_IST),
     ).rejects.toMatchObject({ code: 'CONFIRMATION_INVALID' });
 
+    // Expired confirmation fails
+    await expect(
+      placeOrder(
+        auth,
+        { confirmationId: prev1.confirmationId },
+        new Date(DAYTIME_IST.getTime() + 400_000),
+      ),
+    ).rejects.toMatchObject({ code: 'CONFIRMATION_EXPIRED' });
+
     // Modify cart -> invalidates prev1
     await addToCart(auth, { dishId: 'D0005', quantity: 1 }, DAYTIME_IST);
     await expect(

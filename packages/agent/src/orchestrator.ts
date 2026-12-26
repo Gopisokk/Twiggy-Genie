@@ -156,9 +156,11 @@ export async function runGenieTurn(params: {
   conversationId?: string;
   action?: GenieUiAction;
   callbacks?: GenieStreamCallbacks;
+  now?: Date;
 }): Promise<GenieTurnResult> {
   const startMs = Date.now();
   const { auth, message, conversationId, action, callbacks } = params;
+  const now = params.now ?? new Date();
   const trimmedMessage = message.trim();
 
   if (!trimmedMessage && !action) {
@@ -182,7 +184,7 @@ export async function runGenieTurn(params: {
   callbacks?.onStateChange?.(currentState);
 
   const initialCart = await viewCart(auth);
-  const pendingConfirmation = await getLatestPendingConfirmation(auth);
+  const pendingConfirmation = await getLatestPendingConfirmation(auth, now);
   const toolTraces: ToolExecutionTrace[] = [];
 
   // Persist user message immediately
@@ -210,6 +212,7 @@ export async function runGenieTurn(params: {
         action === 'APPROVE_HIGH_VALUE'
           ? 'EXPLICIT_USER_BUTTON'
           : 'EXPLICIT_USER_MESSAGE',
+        now,
       );
       const trace: ToolExecutionTrace = {
         toolCallId: `hv_${Date.now()}`,
@@ -226,7 +229,7 @@ export async function runGenieTurn(params: {
       currentState = safeTransition(currentState, 'AWAITING_CONFIRMATION');
       callbacks?.onStateChange?.(currentState);
 
-      const updatedPreview = await getLatestPendingConfirmation(auth);
+      const updatedPreview = await getLatestPendingConfirmation(auth, now);
       callbacks?.onPreviewReady?.(updatedPreview);
 
       const reply = `High-value approval recorded for your ₹${pendingConfirmation.subtotal} order at ${pendingConfirmation.restaurantName}. Please confirm final placement to submit the order now.`;
@@ -332,9 +335,13 @@ export async function runGenieTurn(params: {
     const startTool = Date.now();
     let placedOrderResult: OrderOutput | null = null;
     try {
-      placedOrderResult = await placeOrder(auth, {
-        confirmationId: pendingConfirmation.confirmationId,
-      });
+      placedOrderResult = await placeOrder(
+        auth,
+        {
+          confirmationId: pendingConfirmation.confirmationId,
+        },
+        now,
+      );
     } catch (err) {
       await recordAuditEvent({
         userId: auth.userId,

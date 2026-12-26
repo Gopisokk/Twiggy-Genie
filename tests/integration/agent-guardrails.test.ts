@@ -82,6 +82,7 @@ describe('Genie Agent deterministic confirmation, high-value approval, and tool 
       conversationId: conv.id,
       message: 'Yes, I approve this high value order',
       action: 'APPROVE_HIGH_VALUE',
+      now: DAYTIME_IST,
     });
     expect(stage1.state).toBe('AWAITING_CONFIRMATION');
     expect(stage1.placedOrder).toBeNull();
@@ -93,6 +94,7 @@ describe('Genie Agent deterministic confirmation, high-value approval, and tool 
       conversationId: conv.id,
       message: 'Confirm and place order',
       action: 'CONFIRM_ORDER',
+      now: DAYTIME_IST,
     });
     expect(stage2.state).toBe('ORDER_PLACED');
     expect(stage2.placedOrder?.subtotal).toBe(2401);
@@ -124,6 +126,7 @@ describe('Genie Agent deterministic confirmation, high-value approval, and tool 
       auth,
       conversationId: conv.id,
       message: 'no, cancel that',
+      now: DAYTIME_IST,
     });
     expect(turn.state).toBe('CART_EDITING');
     expect(turn.placedOrder).toBeNull();

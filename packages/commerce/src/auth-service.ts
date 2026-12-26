@@ -375,7 +375,6 @@ export async function updateUserProfile(
       where: {
         userId: auth.userId,
         consumedAt: null,
-        expiresAt: { gt: new Date() },
       },
       data: {
         expiresAt: new Date(0),

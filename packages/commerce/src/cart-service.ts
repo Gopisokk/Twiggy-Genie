@@ -152,7 +152,6 @@ async function invalidatePendingConfirmations(
       userId,
       cartId,
       consumedAt: null,
-      expiresAt: { gt: new Date() },
     },
     data: {
       expiresAt: new Date(0),
