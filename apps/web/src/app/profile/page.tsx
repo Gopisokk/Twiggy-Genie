@@ -46,6 +46,38 @@ export default function ProfilePage() {
     favoriteRestaurants: Array<{ restaurantId: string; name: string; count: number }>;
     preferences: Array<{ id: string; kind: string; key: string; label: string; source: string }>;
   } | null>(null);
+  const [llmStatus, setLlmStatus] = useState<{
+    providerOrder: string[];
+    activeProvider: string | null;
+    activeModel: string | null;
+    paidFallbackAllowed: boolean;
+    providers: Array<{
+      providerId: string;
+      displayName: string;
+      modelId: string;
+      configured: boolean;
+      freeTierEligible: boolean;
+      available: boolean;
+      unavailableReason: string | null;
+      healthState: string;
+      quotaExhausted: boolean;
+      cooldownUntil: string | null;
+      requestsMade: number;
+      rateLimitResponses: number;
+      estimatedPromptTokens: number;
+      estimatedCompletionTokens: number;
+      remainingQuota: string;
+      disabledConfigReason: string | null;
+    }>;
+    lastFailoverEvent: {
+      fromProvider: string;
+      fromModel: string;
+      toProvider: string;
+      toModel: string;
+      reasonKind: string;
+      timestamp: string;
+    } | null;
+  } | null>(null);
   const [noteLabel, setNoteLabel] = useState('');
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
@@ -58,6 +90,15 @@ export default function ProfilePage() {
       setMemoryData(m);
     } catch {
       // ignore memory load failure
+    }
+  };
+
+  const loadLlmStatus = async () => {
+    try {
+      const s = await apiFetch<typeof llmStatus>('/api/llm/status');
+      setLlmStatus(s);
+    } catch {
+      // ignore diagnostics failure
     }
   };
 
@@ -82,6 +123,7 @@ export default function ProfilePage() {
       setEnableContextual(profile.enableContextualRecommendations ?? true);
       setEnableWeather(profile.enableWeatherRecommendations ?? true);
       void loadMemory();
+      void loadLlmStatus();
     }
   }, [profile]);
 
@@ -503,6 +545,87 @@ export default function ProfilePage() {
                   No stored preferences yet. Place an order or save an explicit note above.
                 </p>
               )}
+            </div>
+          )}
+        </Card>
+
+        <Card className="p-6">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-lg font-extrabold text-ink-900">
+              AI Provider Diagnostics
+            </h2>
+            <Badge tone="emerald">Free-Only</Badge>
+          </div>
+          <p className="mt-1 text-xs leading-relaxed text-ink-600">
+            Live failover order and non-secret quota state. API keys and account IDs are never exposed.
+          </p>
+          {!llmStatus ? (
+            <p className="mt-3 text-xs text-ink-400">Loading provider status...</p>
+          ) : (
+            <div className="mt-3 space-y-2.5 text-xs">
+              <div className="rounded-xl bg-stone-50 p-3">
+                <p>
+                  Active:{' '}
+                  <strong>
+                    {llmStatus.activeProvider
+                      ? `${llmStatus.activeProvider} / ${llmStatus.activeModel}`
+                      : 'None eligible'}
+                  </strong>
+                </p>
+                <p className="mt-0.5 text-[11px] text-ink-500">
+                  Order: {llmStatus.providerOrder.join(' → ')}
+                </p>
+                <p className="mt-0.5 text-[11px] text-ink-500">
+                  Paid fallback: <strong>{llmStatus.paidFallbackAllowed ? 'Allowed' : 'Disabled'}</strong>
+                </p>
+              </div>
+              {llmStatus.lastFailoverEvent && (
+                <div className="rounded-xl border border-brand-200 bg-brand-50/70 p-2.5 text-[11px] text-brand-900">
+                  Last failover: <strong>{llmStatus.lastFailoverEvent.fromProvider}</strong> →{' '}
+                  <strong>{llmStatus.lastFailoverEvent.toProvider}</strong> ({llmStatus.lastFailoverEvent.reasonKind})
+                </div>
+              )}
+              <div className="space-y-1.5">
+                {llmStatus.providers.map((p) => (
+                  <div
+                    key={p.providerId}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200 px-3 py-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate font-semibold text-ink-900">
+                        {p.displayName}
+                      </p>
+                      <p className="truncate font-mono text-[10px] text-ink-500">
+                        {p.modelId} • reqs: {p.requestsMade} • 429s: {p.rateLimitResponses} • remaining: {p.remainingQuota}
+                      </p>
+                      {p.unavailableReason && (
+                        <p className="truncate text-[10px] text-rose-700">
+                          {p.unavailableReason}
+                        </p>
+                      )}
+                    </div>
+                    <Badge
+                      tone={
+                        p.available
+                          ? 'emerald'
+                          : p.quotaExhausted
+                            ? 'rose'
+                            : 'neutral'
+                      }
+                    >
+                      {p.available
+                        ? p.healthState
+                        : p.quotaExhausted
+                          ? 'QUOTA'
+                          : p.disabledConfigReason
+                            ? p.disabledConfigReason
+                            : !p.configured
+                              ? 'UNSET'
+                              : 'COOLDOWN'}
+                    </Badge>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </Card>

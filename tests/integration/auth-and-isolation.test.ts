@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildServer } from '../../apps/server/src/app.js';
 import { prisma } from '../../packages/database/src/index.js';
@@ -9,11 +9,15 @@ describe('Authentication, /api/eval/token contract, and per-user data isolation'
   let app: FastifyInstance;
 
   beforeAll(async () => {
+    // Pin JS Date to 13:30 IST so seeded R001 (10:00-23:00 IST) is deterministically open at any wall-clock hour
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-26T08:00:00.000Z'));
     app = await buildServer();
     await app.ready();
   });
 
   afterAll(async () => {
+    vi.useRealTimers();
     await app.close();
     await prisma.$disconnect();
   });

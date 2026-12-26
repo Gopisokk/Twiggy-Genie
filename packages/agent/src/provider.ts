@@ -1,9 +1,24 @@
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import type { LanguageModel } from 'ai';
+import {
+  DEFAULT_PROVIDER_MODELS,
+  type LlmProviderId,
+} from './providers/capabilities.js';
+import {
+  classifyProviderError,
+  formatRetryDuration,
+  parseRetryAfterSeconds,
+} from './providers/error-classifier.js';
+import {
+  resolveProviderApiKey,
+  resolveProviderBaseUrl,
+} from './providers/registry.js';
+
+export { formatRetryDuration, parseRetryAfterSeconds };
 
 export interface LlmConfig {
-  provider: 'gemini' | 'openai' | 'groq' | 'openrouter';
+  provider: LlmProviderId | 'openai';
   modelName: string;
   inputCostPer1M: number | null;
   outputCostPer1M: number | null;
@@ -12,15 +27,17 @@ export interface LlmConfig {
 export function resolveLlmConfig(): LlmConfig {
   const rawProvider = (process.env.LLM_PROVIDER ?? 'gemini').trim().toLowerCase();
   const provider: LlmConfig['provider'] =
-    rawProvider === 'openai' || rawProvider === 'groq' || rawProvider === 'openrouter'
+    rawProvider === 'openai' ||
+    rawProvider === 'groq' ||
+    rawProvider === 'openrouter' ||
+    rawProvider === 'cloudflare' ||
+    rawProvider === 'sambanova'
       ? rawProvider
       : 'gemini';
 
   const defaultModels: Record<LlmConfig['provider'], string> = {
-    gemini: 'gemini-3.5-flash-lite',
+    ...DEFAULT_PROVIDER_MODELS,
     openai: 'gpt-4o-mini',
-    groq: 'llama-3.3-70b-versatile',
-    openrouter: 'google/gemini-3.5-flash-lite',
   };
 
   const envModel =
@@ -30,7 +47,11 @@ export function resolveLlmConfig(): LlmConfig {
         ? process.env.OPENAI_MODEL
         : provider === 'groq'
           ? process.env.GROQ_MODEL
-          : process.env.OPENROUTER_MODEL;
+          : provider === 'cloudflare'
+            ? process.env.CLOUDFLARE_MODEL
+            : provider === 'sambanova'
+              ? process.env.SAMBANOVA_MODEL
+              : process.env.OPENROUTER_MODEL;
 
   const modelName = (envModel ?? process.env.LLM_MODEL ?? defaultModels[provider]).trim();
 
@@ -78,65 +99,6 @@ export class LlmQuotaError extends Error {
   }
 }
 
-export function formatRetryDuration(seconds: number | null): string {
-  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return 'shortly';
-  if (seconds >= 3600) {
-    const hrs = Math.floor(seconds / 3600);
-    const mins = Math.floor((seconds % 3600) / 60);
-    return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
-  }
-  if (seconds >= 60) {
-    const mins = Math.ceil(seconds / 60);
-    return `${mins} min`;
-  }
-  return `${Math.ceil(seconds)}s`;
-}
-
-export function parseRetryAfterSeconds(err: unknown): number | null {
-  const errObj = err as {
-    responseHeaders?: Record<string, string | undefined>;
-    lastError?: {
-      responseHeaders?: Record<string, string | undefined>;
-      responseBody?: string;
-      message?: string;
-    };
-    responseBody?: string;
-    message?: string;
-  };
-  const headerVal =
-    errObj?.responseHeaders?.['retry-after'] ??
-    errObj?.lastError?.responseHeaders?.['retry-after'];
-  if (headerVal && Number.isFinite(Number(headerVal))) {
-    return Math.max(1, Math.ceil(Number(headerVal)));
-  }
-
-  const text = [
-    errObj?.message,
-    errObj?.responseBody,
-    errObj?.lastError?.message,
-    errObj?.lastError?.responseBody,
-    err instanceof Error ? err.message : String(err),
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  const retryDelayJson = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i.exec(text);
-  if (retryDelayJson?.[1]) {
-    return Math.max(1, Math.ceil(Number(retryDelayJson[1])));
-  }
-
-  const hmsMatch = /retry in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s/i.exec(text);
-  if (hmsMatch) {
-    const hrs = Number(hmsMatch[1] ?? 0);
-    const mins = Number(hmsMatch[2] ?? 0);
-    const secs = Number(hmsMatch[3] ?? 0);
-    const total = hrs * 3600 + mins * 60 + secs;
-    if (total > 0) return Math.ceil(total);
-  }
-
-  return null;
-}
-
 export function classifyLlmError(err: unknown, config?: LlmConfig): ClassifiedLlmError {
   if (err instanceof LlmQuotaError) {
     return {
@@ -149,98 +111,51 @@ export function classifyLlmError(err: unknown, config?: LlmConfig): ClassifiedLl
     };
   }
 
-  const errObj = err as {
-    statusCode?: number;
-    responseBody?: string;
-    lastError?: { statusCode?: number; responseBody?: string; message?: string };
-  };
-  const text = [
-    err instanceof Error ? err.message : String(err),
-    errObj?.responseBody,
-    errObj?.lastError?.message,
-    errObj?.lastError?.responseBody,
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const classified = classifyProviderError(err, {
+    providerId:
+      config && config.provider !== 'openai' ? config.provider : undefined,
+    modelId: config?.modelName,
+  });
 
-  const statusCode = errObj?.statusCode ?? errObj?.lastError?.statusCode ?? 0;
-  const retryAfterSeconds = parseRetryAfterSeconds(err);
-  const modelLabel = config ? `${config.provider}/${config.modelName}` : 'the configured AI model';
-
-  const isDailyQuota =
-    /PerDay|per day|daily limit|GenerateRequestsPerDay/i.test(text) ||
-    ((statusCode === 429 || /RESOURCE_EXHAUSTED|quota/i.test(text)) &&
-      retryAfterSeconds !== null &&
-      retryAfterSeconds > 300);
-
-  if (isDailyQuota) {
-    const waitLabel = formatRetryDuration(retryAfterSeconds);
-    return {
-      code: 'LLM_QUOTA_EXCEEDED',
-      statusCode: 429,
-      isDailyQuota: true,
-      retryable: false,
-      retryAfterSeconds,
-      userMessage: `Daily Free Tier quota reached for ${modelLabel}. Please retry in ${waitLabel}, or configure an alternative free model/provider in .env (for example GEMINI_MODEL, LLM_FALLBACK_PROVIDER=groq with GROQ_API_KEY, or LLM_FALLBACK_MODEL). Your conversation and cart have been preserved.`,
-    };
-  }
-
-  if (statusCode === 429 || /RESOURCE_EXHAUSTED|rate[- ]?limit|quota/i.test(text)) {
-    const waitLabel = formatRetryDuration(retryAfterSeconds);
-    return {
-      code: 'LLM_RATE_LIMITED',
-      statusCode: 429,
-      isDailyQuota: false,
-      retryable: true,
-      retryAfterSeconds,
-      userMessage: `Rate limit reached for ${modelLabel}. Please wait ${waitLabel} and retry. Your conversation and cart have been preserved.`,
-    };
-  }
-
-  if (statusCode === 503 || statusCode === 502 || statusCode === 504 || /UNAVAILABLE|high demand/i.test(text)) {
-    return {
-      code: 'LLM_UNAVAILABLE',
-      statusCode: 503,
-      isDailyQuota: false,
-      retryable: true,
-      retryAfterSeconds: retryAfterSeconds ?? 15,
-      userMessage: `${modelLabel} is temporarily busy. Please try again in a few moments. Your conversation and cart have been preserved.`,
-    };
+  // Preserve clear hint mentioning LLM_PROVIDER_ORDER / alternative free providers on daily quota
+  let userMessage = classified.userMessage;
+  if (classified.isDailyQuota) {
+    const modelLabel = config ? `${config.provider}/${config.modelName}` : 'the configured AI model';
+    const waitLabel = formatRetryDuration(classified.retryAfterSeconds);
+    userMessage = `Daily Free Tier quota reached for ${modelLabel}. Please retry in ${waitLabel}, or configure an alternative free model/provider in .env (for example LLM_PROVIDER_ORDER=gemini,groq,cloudflare,sambanova,openrouter or LLM_FALLBACK_PROVIDER=groq with GROQ_API_KEY). Your conversation and cart have been preserved.`;
   }
 
   return {
-    code: 'LLM_ERROR',
-    statusCode: 500,
-    isDailyQuota: false,
-    retryable: false,
-    retryAfterSeconds: null,
-    userMessage: 'Genie could not reach the AI provider right now. Your conversation and cart have been preserved.',
+    code: classified.code,
+    statusCode: classified.statusCode,
+    isDailyQuota: classified.isDailyQuota,
+    retryable: !classified.isDailyQuota && classified.shouldFailover,
+    retryAfterSeconds: classified.retryAfterSeconds,
+    userMessage,
   };
 }
 
 function defaultModelForProvider(provider: LlmConfig['provider']): string {
   const defaultModels: Record<LlmConfig['provider'], string> = {
-    gemini: 'gemini-3.5-flash-lite',
+    ...DEFAULT_PROVIDER_MODELS,
     openai: 'gpt-4o-mini',
-    groq: 'llama-3.3-70b-versatile',
-    openrouter: 'google/gemini-3.5-flash-lite',
   };
   return defaultModels[provider];
 }
 
 function hasApiKeyForProvider(provider: LlmConfig['provider']): boolean {
-  if (provider === 'gemini') {
-    return Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY);
+  if (provider === 'openai') return Boolean(process.env.OPENAI_API_KEY);
+  const key = resolveProviderApiKey(provider);
+  if (!key) return false;
+  if (provider === 'cloudflare') {
+    return Boolean(process.env.CLOUDFLARE_ACCOUNT_ID?.trim());
   }
-  if (provider === 'groq') return Boolean(process.env.GROQ_API_KEY);
-  if (provider === 'openrouter') return Boolean(process.env.OPENROUTER_API_KEY);
-  return Boolean(process.env.OPENAI_API_KEY);
+  return true;
 }
 
 /**
- * Resolves an explicitly configured opt-in fallback model/provider ONLY when the
- * operator sets LLM_FALLBACK_PROVIDER or LLM_FALLBACK_MODEL (or GEMINI_FALLBACK_MODEL)
- * AND the corresponding API key exists in environment. Never silently selects a paid model.
+ * Legacy helper retained for backward compatibility with existing callers/tests.
+ * Multi-provider automatic failover now lives in providers/failover-router.ts.
  */
 export function resolveFallbackLlmConfig(primary: LlmConfig): LlmConfig | null {
   const rawFallbackProvider = process.env.LLM_FALLBACK_PROVIDER?.trim().toLowerCase();
@@ -256,6 +171,8 @@ export function resolveFallbackLlmConfig(primary: LlmConfig): LlmConfig | null {
     rawFallbackProvider === 'openai' ||
     rawFallbackProvider === 'groq' ||
     rawFallbackProvider === 'openrouter' ||
+    rawFallbackProvider === 'cloudflare' ||
+    rawFallbackProvider === 'sambanova' ||
     rawFallbackProvider === 'gemini'
       ? rawFallbackProvider
       : primary.provider;
@@ -282,8 +199,7 @@ export function createLanguageModelFromConfig(config: LlmConfig): {
   config: LlmConfig;
 } {
   if (config.provider === 'gemini') {
-    const apiKey =
-      process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY || '';
+    const apiKey = resolveProviderApiKey('gemini');
     if (!apiKey) {
       throw new Error(
         'GEMINI_API_KEY is not configured. Set GEMINI_API_KEY in .env to run the Genie AI agent.',
@@ -293,30 +209,20 @@ export function createLanguageModelFromConfig(config: LlmConfig): {
     return { model: google(config.modelName), config };
   }
 
-  if (config.provider === 'groq') {
-    const apiKey = process.env.GROQ_API_KEY || '';
-    if (!apiKey) throw new Error('GROQ_API_KEY is not configured.');
-    const groq = createOpenAI({
-      apiKey,
-      baseURL: 'https://api.groq.com/openai/v1',
-    });
-    return { model: groq(config.modelName), config };
+  if (config.provider === 'openai') {
+    const openaiKey = process.env.OPENAI_API_KEY || '';
+    if (!openaiKey) throw new Error('OPENAI_API_KEY is not configured.');
+    const openai = createOpenAI({ apiKey: openaiKey });
+    return { model: openai.chat(config.modelName), config };
   }
 
-  if (config.provider === 'openrouter') {
-    const apiKey = process.env.OPENROUTER_API_KEY || '';
-    if (!apiKey) throw new Error('OPENROUTER_API_KEY is not configured.');
-    const openrouter = createOpenAI({
-      apiKey,
-      baseURL: 'https://openrouter.ai/api/v1',
-    });
-    return { model: openrouter(config.modelName), config };
-  }
+  const apiKey = resolveProviderApiKey(config.provider);
+  if (!apiKey) throw new Error(`${config.provider.toUpperCase()} API key is not configured.`);
+  const baseURL = resolveProviderBaseUrl(config.provider);
+  if (!baseURL) throw new Error(`${config.provider.toUpperCase()} baseURL is not configured.`);
 
-  const openaiKey = process.env.OPENAI_API_KEY || '';
-  if (!openaiKey) throw new Error('OPENAI_API_KEY is not configured.');
-  const openai = createOpenAI({ apiKey: openaiKey });
-  return { model: openai(config.modelName), config };
+  const client = createOpenAI({ apiKey, baseURL });
+  return { model: client.chat(config.modelName), config };
 }
 
 export function createLanguageModel(): {

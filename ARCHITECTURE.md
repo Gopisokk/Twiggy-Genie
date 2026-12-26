@@ -212,3 +212,20 @@ Eight restaurants in the dataset (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`
 ### Bonus 4 & 5: IST Meal-Time & Live Open-Meteo Weather Recommendations
 - `contextual-recommendation-service.ts` resolves IST windows (`morning`, `afternoon`, `evening`, `night`, `late_night`), filters open city restaurants by user diet/allergens/budget/ETAs, and blends G2 history + weather mood hints unless opted out (`enableContextualRecommendations`, `enableWeatherRecommendations`).
 - `weather-service.ts` queries Open-Meteo (`WEATHER_API_BASE_URL`) by city-centre coordinates only (zero GPS required, city-level cache TTL `WEATHER_CACHE_TTL_MS`, timeout `WEATHER_TIMEOUT_MS`), distinguishes `observationType: 'current' | 'forecast' | 'unavailable'`, and fails honestly on HTTP 429/timeout without fabricating live conditions or relaxing policy filters.
+
+---
+
+## 10. Multi-Provider Free LLM Failover Engine (`packages/agent/src/providers/`)
+
+Twiggy Genie separates model routing from commerce security across five independent free-tier providers (`gemini → groq → cloudflare → sambanova → openrouter`, configurable via `LLM_PROVIDER_ORDER`):
+
+- **`capabilities.ts`**: Free-tier allowlists, capability metadata, and OpenRouter hard invariant (only `openrouter/free` or `*:free` allowed). Explicitly models Cloudflare's **10,000 Neurons/day** unit rather than request counts.
+- **`error-classifier.ts`**: Classifies `DAILY_QUOTA_EXCEEDED`, `RATE_LIMITED`, `TEMP_OUTAGE`, `AUTH_ERROR`, `INVALID_MODEL`, `TOOL_INCOMPATIBLE`, `INVALID_REQUEST`, and `STREAM_INTERRUPTED`, redacting any key/bearer patterns (`AIza...`, `gsk_...`, `sk-or-...`, `Bearer ...`).
+- **`quota-manager.ts`**: Tracks per-`(providerId, modelId)` requests, 429 counts, `Retry-After` cooldowns, estimated tokens, circuit-breaker health, and `lastFailoverEvent`. Persists non-secret state atomically to `.data/provider-quota-state.json` so restarts never forget active cooldowns. Reports `remainingQuota: "unknown"` honestly.
+- **`health-manager.ts`**: Circuit-breaker facade (`CLOSED` → `OPEN` → `HALF_OPEN` → `CLOSED`).
+- **`factory.ts`**: Uses official `@ai-sdk/google` for Gemini and explicitly calls `createOpenAI({ baseURL }).chat(modelId)` (`/chat/completions`, not `/responses`) for Groq, Cloudflare Workers AI, SambaNova Cloud, and OpenRouter.
+- **`failover-router.ts`**: Routes turns across eligible free models, performing zero redundant retries on exhausted daily quotas/auth errors, at most 1 short retry on transient `502`/`503`/`504` or `Retry-After <= 5s`, and never spraying malformed `400` requests across providers.
+- **State Preservation & Duplicate-Side-Effect Prevention**:
+  - `createGenieTools` maintains a per-turn `executedLedger` keyed on `toolName + SHA256(canonicalArgs)`. Mutating tools (`add_to_cart`, `update_cart_item`, `clear_cart`, `preview_order`, `place_order`, `cancel_order`, `create_group_order`, `update_user_preferences`) that already succeeded earlier in the turn return their cached authoritative result instead of mutating PostgreSQL again.
+  - On mid-turn failover, `buildToolCheckpointMessages` attaches a provider-portable summary of already-executed tool results (avoiding cross-provider `tool_call_id` / `thoughtSignature` schema mismatches) and emits `event: text_reset` + `event: provider_switch` over SSE.
+- **Diagnostics & Evaluation**: Authenticated `GET /api/llm/status` exposes redacted non-secret health metadata (rendered in `/profile`). `scripts/eval.ts --provider=<id> [--model=<id>]` benchmarks individual providers without overwriting baseline reports.

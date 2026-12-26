@@ -32,3 +32,6 @@ Thumbs.db
 .venv-stt/
 __pycache__/
 *.pyc
+
+# Local runtime quota/cooldown state (non-secret JSON)
+.data/
