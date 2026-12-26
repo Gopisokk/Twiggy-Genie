@@ -472,6 +472,13 @@ export async function placeOrder(
 ): Promise<OrderOutput> {
   const deliveryCfg = getDeliveryModelConfig();
 
+  let deferredDeniedAudit: {
+    action: string;
+    resourceId: string;
+    outcome: 'DENIED' | 'BLOCKED';
+    details?: Record<string, unknown>;
+  } | null = null;
+
   const runInTx = async (tx: Prisma.TransactionClient) => {
       // Lock the confirmation row exclusively so concurrent place_order requests serialize deterministically
       await tx.$queryRaw`SELECT id FROM order_confirmations WHERE id = ${input.confirmationId} FOR UPDATE`;
@@ -480,12 +487,11 @@ export async function placeOrder(
       });
 
       if (!confirmation) {
-        await recordAuditEvent({
-          userId: auth.userId,
+        deferredDeniedAudit = {
           action: 'ORDER_PLACE_INVALID_CONFIRMATION',
           resourceId: input.confirmationId,
           outcome: 'DENIED',
-        });
+        };
         throw new AppError(
           'CONFIRMATION_INVALID',
           400,
@@ -494,12 +500,11 @@ export async function placeOrder(
       }
 
       if (confirmation.userId !== auth.userId) {
-        await recordAuditEvent({
-          userId: auth.userId,
+        deferredDeniedAudit = {
           action: 'ORDER_PLACE_CROSS_USER_CONFIRMATION',
           resourceId: input.confirmationId,
           outcome: 'DENIED',
-        });
+        };
         throw new AppError(
           'CONFIRMATION_FORBIDDEN',
           403,
@@ -508,12 +513,11 @@ export async function placeOrder(
       }
 
       if (confirmation.consumedAt !== null) {
-        await recordAuditEvent({
-          userId: auth.userId,
+        deferredDeniedAudit = {
           action: 'ORDER_PLACE_REUSED_CONFIRMATION',
           resourceId: input.confirmationId,
           outcome: 'DENIED',
-        });
+        };
         throw new AppError(
           'CONFIRMATION_ALREADY_USED',
           409,
@@ -522,12 +526,11 @@ export async function placeOrder(
       }
 
       if (confirmation.expiresAt.getTime() <= now.getTime()) {
-        await recordAuditEvent({
-          userId: auth.userId,
+        deferredDeniedAudit = {
           action: 'ORDER_PLACE_EXPIRED_CONFIRMATION',
           resourceId: input.confirmationId,
           outcome: 'DENIED',
-        });
+        };
         throw new AppError(
           'CONFIRMATION_EXPIRED',
           410,
@@ -725,13 +728,12 @@ export async function placeOrder(
         formattedCart.subtotal > HIGH_VALUE_THRESHOLD_INR &&
         confirmation.approvalLevel !== 'HIGH_VALUE_APPROVED'
       ) {
-        await recordAuditEvent({
-          userId: auth.userId,
+        deferredDeniedAudit = {
           action: 'ORDER_PLACE_BLOCKED_HIGH_VALUE',
           resourceId: confirmation.id,
           outcome: 'BLOCKED',
           details: { subtotal: formattedCart.subtotal },
-        });
+        };
         throw new AppError(
           'HIGH_VALUE_APPROVAL_REQUIRED',
           409,
@@ -868,9 +870,41 @@ export async function placeOrder(
       return { order, updatedGroupView };
   };
 
-  const placed = options.tx
-    ? await runInTx(options.tx)
-    : await prisma.$transaction(runInTx, { maxWait: 10000, timeout: 15000 });
+  let placed: Awaited<ReturnType<typeof runInTx>>;
+  try {
+    placed = options.tx
+      ? await runInTx(options.tx)
+      : await prisma.$transaction(runInTx, { maxWait: 10000, timeout: 15000 });
+  } catch (err) {
+    // Emit denied/blocked audit strictly AFTER the transaction releases its pooled DB connection
+    // to eliminate pool-starvation self-deadlock (P2024) on constrained pools (e.g. 2-vCPU CI).
+    if (deferredDeniedAudit) {
+      const evt = deferredDeniedAudit as {
+        action: string;
+        resourceId: string;
+        outcome: 'DENIED' | 'BLOCKED';
+        details?: Record<string, unknown>;
+      };
+      if (options.tx) {
+        void recordAuditEvent({
+          userId: auth.userId,
+          action: evt.action,
+          resourceId: evt.resourceId,
+          outcome: evt.outcome,
+          details: evt.details,
+        });
+      } else {
+        await recordAuditEvent({
+          userId: auth.userId,
+          action: evt.action,
+          resourceId: evt.resourceId,
+          outcome: evt.outcome,
+          details: evt.details,
+        });
+      }
+    }
+    throw err;
+  }
 
   const formatted = formatOrderOutput(placed.order);
   const emit = () => {
