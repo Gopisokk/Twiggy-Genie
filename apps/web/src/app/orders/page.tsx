@@ -49,22 +49,30 @@ export default function OrdersPage() {
 
     // Live SSE order tracking stream (G3)
     const controller = new AbortController();
-    const token = getStoredToken();
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastEventId = '';
+    let attempt = 0;
 
     async function connectSse() {
+      const token = getStoredToken();
+      if (!token || controller.signal.aborted) return;
       try {
         const res = await fetch(`${API_BASE_URL}/api/orders/stream`, {
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          headers: {
+            Authorization: `Bearer ${token}`,
+            ...(lastEventId ? { 'Last-Event-ID': lastEventId } : {}),
+          },
           signal: controller.signal,
         });
-        if (!res.ok || !res.body) return;
+        if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
         setSseConnected(true);
+        attempt = 0;
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
 
-        while (true) {
+        while (!controller.signal.aborted) {
           const { value, done } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
@@ -74,11 +82,14 @@ export default function OrdersPage() {
           for (const frame of frames) {
             const lines = frame.split(/\r?\n/);
             let evt = 'message';
+            let idStr = '';
             const dataLines: string[] = [];
             for (const line of lines) {
+              if (line.startsWith('id:')) idStr = line.slice(3).trim();
               if (line.startsWith('event:')) evt = line.slice(6).trim();
               if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
             }
+            if (idStr) lastEventId = idStr;
             if (dataLines.length === 0) continue;
             const payload = JSON.parse(dataLines.join('\n')) as {
               orders?: OrderOutput[];
@@ -100,12 +111,20 @@ export default function OrdersPage() {
         }
       } catch {
         setSseConnected(false);
+        if (!controller.signal.aborted) {
+          const delay = Math.min(10000, 1500 * 2 ** Math.min(attempt, 3));
+          attempt += 1;
+          reconnectTimer = setTimeout(() => {
+            void connectSse();
+          }, delay);
+        }
       }
     }
 
     void connectSse();
     return () => {
       controller.abort();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       setSseConnected(false);
     };
   }, [user, fetchOrders]);

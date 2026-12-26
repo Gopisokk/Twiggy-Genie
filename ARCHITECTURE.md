@@ -15,8 +15,10 @@ Twiggy Genie is engineered as a **TypeScript-first monorepo** with strict separa
 │ (Inspector, Claude,   ├──▶│ Fastify API & Streamable HTTP Server     │
 │  Cursor) via /mcp     │   │ (:4000)                                  │
 └───────────────────────┘   │  ├── REST Routes (/api/*)                │
-                            │  ├── MCP Transport (/mcp)                │
-                            │  └── Genie Streaming Agent (/api/chat)   │
+                            │  ├── SSE Streams (/api/chat,             │
+                            │  │   /api/orders/stream,                 │
+                            │  │   /api/group-orders/:id/stream)       │
+                            │  └── MCP Streamable HTTP (/mcp — 8 tools)│
                             └───────────────┬──────────────────────────┘
                                             │ Calls shared services
           ┌─────────────────────────────────┼─────────────────────────────────┐
@@ -48,7 +50,9 @@ All commerce, session, conversation, and audit records live in PostgreSQL with e
 | --- | --- | --- |
 | `users` | Account credentials (`email`, `password_hash`) | Unique `email`; eval users use non-verifiable sentinel |
 | `auth_sessions` | Opaque bearer token sessions | Stores `token_hash` (SHA-256) only, `expires_at`, `revoked_at` |
-| `user_profiles` | City, coordinates, diet, allergens, `default_budget` | `address` nullable (never invented for eval users) |
+| `user_profiles` | City, coordinates, diet, allergens, `default_budget`, `preferred_language`, `memory_opt_out`, `enable_contextual_recommendations`, `enable_weather_recommendations` | `address` nullable (never invented for eval users) |
+| `user_preferences` | Per-user order-derived (`ORDER_DERIVED`) and explicit (`EXPLICIT_USER`) memory | Scoped strictly by `user_id`; unique `(user_id, kind, key)`; deletable & opt-outable |
+| `group_orders`, `group_participants`, `group_cart_items`, `group_order_events` | Shared-link team ordering | Stores SHA-256 `invitation_token_hash` & guest `session_token_hash` only; PostgreSQL `FOR UPDATE` locks + organizer `GROUP_CHECKOUT` cart |
 | `restaurants` | 120 seeded restaurants (`R001`–`R120`) | `original_id` unique; verbatim `description` preserved |
 | `dishes` | 3,000 seeded dishes (`D0001`–`D3000`) | `original_id` unique; FK to `restaurants`; normalized `allergens[]` |
 | `carts` | Per-user shopping carts | Scoped by `user_id`; integer `version` incremented on every mutation |
@@ -56,7 +60,7 @@ All commerce, session, conversation, and audit records live in PostgreSQL with e
 | `order_confirmations` | Server-side confirmation locks | Random `conf_*` ID, `cart_version`, `cart_hash`, `approval_level`, `expires_at`, `consumed_at` |
 | `orders` | Confirmed food orders | Unique `confirmation_id`; `delivery_address_snapshot` JSON |
 | `order_items` | Immutable line items snapshot | Authoritative `dish_original_id`, `dish_name`, `unit_price`, `quantity` |
-| `order_status_events` | Timestamped lifecycle audit trail | Appended monotonically per transition |
+| `order_status_events` | Timestamped lifecycle audit trail | Auto-increment `seq` for SSE `id:` and `Last-Event-ID` recovery |
 | `conversations` & `conversation_messages` | Persistent Genie chat & state machine | `user_id` scoped; `metadata` holds real tool-call traces |
 | `audit_events` | Security & policy telemetry | Sensitive tokens/passwords redacted before persistence |
 
@@ -177,5 +181,34 @@ Eight restaurants in the dataset (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`
 
 ## 8. Genie Agent State Machine & Order Simulator
 
-- **Agent States** (`packages/shared/src/state-machine.ts`): `IDLE`, `UNDERSTANDING_REQUEST`, `CLARIFYING`, `SEARCHING`, `SELECTING`, `CART_EDITING`, `PREVIEW_READY`, `AWAITING_CONFIRMATION`, `AWAITING_HIGH_VALUE_APPROVAL`, `ORDER_PLACED`, `TRACKING`, `ERROR`. Transitions are validated with `assertAgentTransition`, preventing direct jumps from `SEARCHING` or `CART_EDITING` to `ORDER_PLACED`.
-- **Order Lifecycle Simulator** (`packages/commerce/src/simulator.ts`): Background polling loop advances active orders through `PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED` at deterministic intervals (`ORDER_SIM_STEP_MS`), emitting live SSE updates on `GET /api/orders/stream`. Cancellation is permitted exclusively in `PLACED` or `ACCEPTED`.
+- **Agent States** (`packages/shared/src/state-machine.ts`): `IDLE`, `UNDERSTANDING_REQUEST`, `CLARIFYING`, `SEARCHING`, `SELECTING`, `CART_EDITING`, `PREVIEW_READY`, `AWAITING_CONFIRMATION`, `AWAITING_HIGH_VALUE_APPROVAL`, `ORDER_PLACED`, `TRACKING`, `ERROR`. Transitions are validated with `assertAgentTransition`, preventing direct jumps from `SEARCHING` or `CART_EDITING` to `ORDER_PLACED` while allowing natural multi-turn follow-ups (`SEARCHING`/`SELECTING`/`CART_EDITING`/`PREVIEW_READY` -> `UNDERSTANDING_REQUEST`).
+- **Order Lifecycle Simulator** (`packages/commerce/src/simulator.ts`): Background polling loop advances active orders through `PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED` at deterministic intervals (`ORDER_SIM_STEP_MS`), broadcasting PostgreSQL-committed updates with monotonic `seq` numbers to `GET /api/orders/stream` (SSE). Supports `Last-Event-ID` / `?sinceSeq=` missed-event recovery, multi-order tracking, ownership isolation (`404` on cross-user access), and clean `complete` stream closure on `DELIVERED` / `CANCELLED`. Cancellation is restricted exclusively to `PLACED` and `ACCEPTED`.
+
+---
+
+## 9. Feature Expansion Architecture (G1, G2, G3 & Bonus 1–5)
+
+### G1: Real-Time SSE Streaming & Sanitized Tool Traces
+- `POST /api/chat` supports `Accept: text/event-stream` SSE streaming emitting sequential frames: `phase`, `tool_start` (`status: 'running'`), `tool_trace` (`status: 'success' | 'blocked' | 'error'`, durationMs), `delta`, `preview`, `order`, `cancelled`, and `done` (plus `ttftMs` and `latencyMs`).
+- `sanitizeToolTraceForClient` (`packages/agent/src/tools.ts`) strips secrets, bearer tokens (`twg_*`), private `conf_*` IDs, and `deliveryAddress` before trace emission or storage.
+- Client-side `AbortController` cancels in-flight Gemini `streamText` execution cleanly; `idempotencyKey` deduplicates client retries across both LLM turns and deterministic Stages 1–3 confirmation turns without re-invoking tools (`model: 'idempotent-replay'`).
+
+### G2: Persistent Personal Food Preference Memory
+- `packages/commerce/src/preference-service.ts` computes non-sensitive order-derived signals (`CUISINE`, `RESTAURANT`, `DISH`, `SPICE_LEVEL`, `BUDGET_RANGE`, `COMBO`, `TIME_PATTERN` by IST `resolveIstMealSlot`) strictly scoped by `userId`.
+- Explicit user overrides (`AVOID_RESTAURANT`, `AVOID_DISH`, `EXPLICIT_NOTE`) and full deletion / `memoryOptOut` controls are exposed via `/api/preferences/memory*` and `/api/preferences/settings`.
+- `"Order my usual"` calls `recallRevalidatedUsualOrders`, which **never replays an old order blindly** — it re-checks live IST open hours, current DB prices, Haversine ETA, and the user's current diet/allergen profile.
+
+### Bonus 1 & 2: Full Voice Mode & Hinglish Understanding
+- `packages/shared/src/language.ts` implements `detectMessageLanguage` (English / Devanagari Hindi / Romanized Hinglish), `resolveTargetReplyLanguage`, `extractNormalizedFoodConstraints` (e.g., `"Do masala dosa"`, `"300 ke andar"`, `"bina moongfali"`), and `evaluateVoiceTranscriptApproval`.
+- `apps/web/src/components/use-voice-mode.ts` wraps browser Web Speech (`SpeechRecognition` with explicit mic permission probes, editable transcript bar, fallback typing) and `SpeechSynthesis` playback (Play/Pause/Resume/Stop, `en-IN`/`hi-IN`).
+- **Voice Safety Rule**: `evaluateVoiceTranscriptApproval` rejects ambiguous/hesitant phrases (`"maybe"`, `"shayad"`, `"wait"`), and even explicit spoken approvals MUST enter the server-side `AWAITING_CONFIRMATION` -> `OrderConfirmation` -> `HIGH_VALUE_REQUIRED` (> ₹2,000) state machine.
+
+### Bonus 3: Secure Shared-Link Group Ordering
+- **Data Model**: `GroupOrder`, `GroupParticipant`, `GroupCartItem`, `GroupOrderEvent`. Invitation tokens (`grp_<random>`) and guest participant tokens (`gpart_<random>`, sent via `X-Group-Participant-Token`) are stored strictly as SHA-256 hashes.
+- **Diet & Allergen Isolation**: Individual packaged dishes (`isShared = false`) validate against the contributing participant's own `diet` and `allergens` (allowing e.g. a non-veg participant in a veg organizer's group). Shared dishes (`isShared = true`) validate against **all intended consumers** (`sharedWithParticipantIds` or the full group).
+- **Organizer-Only Checkout**: `previewGroupOrder` acquires a `SELECT ... FOR UPDATE` lock on `group_orders`, verifies zero group policy conflicts, syncs aggregated quantities into a dedicated organizer-owned `GROUP_CHECKOUT` cart (isolating personal `ACTIVE` carts), and issues a standard single-use `OrderConfirmation` subject to the > ₹2,000 secondary approval rule.
+- **MCP Boundary**: `/mcp` remains untouched at the exact 8 required commerce tools so external MCP clients see no breaking surface change.
+
+### Bonus 4 & 5: IST Meal-Time & Live Open-Meteo Weather Recommendations
+- `contextual-recommendation-service.ts` resolves IST windows (`morning`, `afternoon`, `evening`, `night`, `late_night`), filters open city restaurants by user diet/allergens/budget/ETAs, and blends G2 history + weather mood hints unless opted out (`enableContextualRecommendations`, `enableWeatherRecommendations`).
+- `weather-service.ts` queries Open-Meteo (`WEATHER_API_BASE_URL`) by city-centre coordinates only (zero GPS required, city-level cache TTL `WEATHER_CACHE_TTL_MS`, timeout `WEATHER_TIMEOUT_MS`), distinguishes `observationType: 'current' | 'forecast' | 'unavailable'`, and fails honestly on HTTP 429/timeout without fabricating live conditions or relaxing policy filters.

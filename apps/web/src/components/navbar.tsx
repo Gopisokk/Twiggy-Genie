@@ -12,6 +12,7 @@ import {
   LogOut,
   MapPin,
   ShieldCheck,
+  Users,
 } from 'lucide-react';
 import { useAuth } from '@/components/auth-context';
 import { Badge, Button } from '@/components/ui/primitives';
@@ -20,6 +21,7 @@ import { cn } from '@/lib/api';
 const NAV_ITEMS = [
   { href: '/discover', label: 'Discover', icon: Compass },
   { href: '/chat', label: 'Genie AI', icon: Sparkles },
+  { href: '/group', label: 'Group', icon: Users },
   { href: '/cart', label: 'Cart', icon: ShoppingBag },
   { href: '/orders', label: 'Orders', icon: PackageCheck },
   { href: '/profile', label: 'Profile & MCP', icon: UserCircle2 },

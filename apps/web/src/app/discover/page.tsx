@@ -8,6 +8,8 @@ import {
 } from '@twiggy/shared';
 import {
   Clock,
+  CloudRain,
+  CloudSun,
   Flame,
   MapPin,
   Plus,
@@ -15,6 +17,7 @@ import {
   ShieldAlert,
   Star,
   Store,
+  Sun,
 } from 'lucide-react';
 import { useAuth } from '@/components/auth-context';
 import { Badge, Button, Card, Input } from '@/components/ui/primitives';
@@ -49,6 +52,27 @@ export default function DiscoverPage() {
   const [data, setData] = useState<
     (SearchRestaurantsOutput & { blockedByPolicyCount?: number }) | null
   >(null);
+  const [contextual, setContextual] = useState<{
+    istTime: string;
+    mealSlot: string;
+    mealSlotLabel: string;
+    weather: {
+      available: boolean;
+      observationType: string;
+      category: string | null;
+      temperatureC: number | null;
+      conditionLabel: string;
+      foodSuggestionPrompt: string | null;
+    } | null;
+    recommendations: Array<{
+      dishId: string;
+      dishName: string;
+      restaurantName: string;
+      price: number;
+      estimatedEtaMinutes: number;
+      reasonTags: string[];
+    }>;
+  } | null>(null);
   const [fetching, setFetching] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -107,6 +131,9 @@ export default function DiscoverPage() {
   useEffect(() => {
     if (user) {
       void loadRestaurants();
+      void apiFetch<typeof contextual>('/api/recommendations/contextual?limit=4')
+        .then((res) => setContextual(res))
+        .catch(() => {});
     }
   }, [user, loadRestaurants]);
 
@@ -169,6 +196,61 @@ export default function DiscoverPage() {
           </Button>
         </Link>
       </div>
+
+      {contextual && contextual.recommendations.length > 0 && (
+        <Card className="mt-5 border-brand-200 bg-gradient-to-r from-brand-50/60 to-amber-50/40 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone="brand" className="gap-1">
+                <Sun className="h-3 w-3" />
+                {contextual.istTime} IST • {contextual.mealSlotLabel}
+              </Badge>
+              {contextual.weather && (
+                <Badge tone="neutral" className="gap-1">
+                  {contextual.weather.category === 'rainy' ? (
+                    <CloudRain className="h-3 w-3 text-blue-600" />
+                  ) : (
+                    <CloudSun className="h-3 w-3 text-amber-600" />
+                  )}
+                  {contextual.weather.available
+                    ? `${contextual.weather.conditionLabel} (${contextual.weather.observationType})`
+                    : 'Live weather unavailable'}
+                </Badge>
+              )}
+            </div>
+            <Link href="/profile" className="text-xs font-semibold text-brand-700 hover:underline">
+              Personalization settings
+            </Link>
+          </div>
+          {contextual.weather?.available && contextual.weather.foodSuggestionPrompt && (
+            <p className="mt-1.5 text-xs text-ink-700">
+              {contextual.weather.foodSuggestionPrompt}
+            </p>
+          )}
+          <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            {contextual.recommendations.map((rec) => (
+              <div
+                key={rec.dishId}
+                className="flex items-center justify-between gap-2 rounded-xl border border-stone-200 bg-white px-3 py-2 text-xs"
+              >
+                <div className="min-w-0">
+                  <p className="truncate font-bold text-ink-900">{rec.dishName}</p>
+                  <p className="truncate text-[11px] text-ink-500">
+                    {rec.restaurantName} • ₹{rec.price} • {rec.estimatedEtaMinutes}m
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void handleQuickAdd(rec.dishId, rec.dishName)}
+                >
+                  <Plus className="h-3 w-3" />
+                </Button>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
 
       <Card className="mt-6 p-4 sm:p-5">
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">

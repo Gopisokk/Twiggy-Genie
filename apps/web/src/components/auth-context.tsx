@@ -7,7 +7,12 @@ import React, {
   useEffect,
   useState,
 } from 'react';
-import type { CartOutput, DietType, PreviewOrderOutput } from '@twiggy/shared';
+import type {
+  CartOutput,
+  DietType,
+  PreferredLanguage,
+  PreviewOrderOutput,
+} from '@twiggy/shared';
 import { apiFetch, getStoredToken, setStoredToken } from '@/lib/api';
 
 export interface AuthUser {
@@ -27,6 +32,10 @@ export interface AuthProfile {
   allergens: string[];
   defaultBudget: number | null;
   isCityCentreFallback: boolean;
+  preferredLanguage: PreferredLanguage;
+  memoryOptOut: boolean;
+  enableContextualRecommendations: boolean;
+  enableWeatherRecommendations: boolean;
 }
 
 interface AuthContextValue {

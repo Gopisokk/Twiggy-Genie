@@ -2,11 +2,15 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import type {
-  AgentState,
-  CartOutput,
-  OrderOutput,
-  PreviewOrderOutput,
+import {
+  SUPPORTED_LANGUAGES,
+  TERMINAL_ORDER_STATUSES,
+  type AgentState,
+  type CartOutput,
+  type OrderOutput,
+  type OrderStatus,
+  type PreferredLanguage,
+  type PreviewOrderOutput,
 } from '@twiggy/shared';
 import {
   AlertTriangle,
@@ -15,21 +19,34 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  CloudRain,
+  CloudSun,
+  Globe2,
+  History,
+  Loader2,
   Mic,
   MicOff,
   Minus,
+  Pause,
+  Play,
   Plus,
+  RefreshCw,
   Send,
   ShieldAlert,
   ShieldCheck,
   ShoppingBag,
   Sparkles,
+  Square,
+  Sun,
   Trash2,
+  Users,
   Volume2,
   VolumeX,
   Wrench,
+  XCircle,
 } from 'lucide-react';
 import { useAuth } from '@/components/auth-context';
+import { useVoiceMode } from '@/components/use-voice-mode';
 import { Badge, Button, Card, Input } from '@/components/ui/primitives';
 import { API_BASE_URL, apiFetch, getStoredToken } from '@/lib/api';
 
@@ -37,7 +54,8 @@ interface ToolTrace {
   toolCallId: string;
   toolName: string;
   args: Record<string, unknown>;
-  status: 'success' | 'error' | 'blocked';
+  status: 'running' | 'success' | 'error' | 'blocked';
+  phase?: string;
   durationMs: number;
   summary: string;
   error?: string;
@@ -45,10 +63,12 @@ interface ToolTrace {
 
 interface ChatMessageItem {
   id: string;
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'order_event';
   content: string;
   toolTraces?: ToolTrace[];
   state?: AgentState;
+  order?: OrderOutput;
+  isVoiceInput?: boolean;
 }
 
 interface ConversationListItem {
@@ -58,12 +78,49 @@ interface ConversationListItem {
   updatedAt: string;
 }
 
+interface ContextualSnapshot {
+  city: string;
+  istTime: string;
+  mealSlot: string;
+  mealSlotLabel: string;
+  contextualEnabled: boolean;
+  weatherEnabled: boolean;
+  weather: {
+    available: boolean;
+    isLive: boolean;
+    observationType: 'current' | 'forecast' | 'unavailable';
+    category: 'rainy' | 'hot' | 'cool' | 'mild' | null;
+    temperatureC: number | null;
+    conditionLabel: string;
+    foodSuggestionPrompt: string | null;
+  } | null;
+  recommendations: Array<{
+    dishId: string;
+    dishName: string;
+    restaurantId: string;
+    restaurantName: string;
+    cuisine: string;
+    price: number;
+    estimatedEtaMinutes: number;
+    reasonTags: string[];
+  }>;
+}
+
 const SAMPLE_PROMPTS = [
   'Order something spicy under ₹300 that arrives in 30 minutes',
+  'Yaar, mujhe kuch teekha vegetarian khana chahiye 300 ke andar',
+  'Get my usual order if it is open',
   'Show Jain-friendly meals nearby',
-  'Thoda teekha aur jaldi aane wala kuch dikhao',
-  'What is my latest order status?',
 ];
+
+const ORDER_STATUS_TEXT: Record<OrderStatus, string> = {
+  PLACED: 'Your order has been placed (simulated lifecycle started).',
+  ACCEPTED: 'Order accepted by restaurant.',
+  PREPARING: 'Restaurant is actively preparing your food.',
+  OUT_FOR_DELIVERY: 'Your food is out for delivery (simulated).',
+  DELIVERED: 'Your food has been delivered. Enjoy your meal!',
+  CANCELLED: 'Your order was cancelled.',
+};
 
 export default function GenieChatPage() {
   const {
@@ -71,6 +128,7 @@ export default function GenieChatPage() {
     profile,
     cart,
     pendingConfirmation,
+    refreshSession,
     refreshCart,
     loading: authLoading,
   } = useAuth();
@@ -79,22 +137,31 @@ export default function GenieChatPage() {
   const [activeConvId, setActiveConvId] = useState<string | undefined>(undefined);
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [agentState, setAgentState] = useState<AgentState>('IDLE');
-  const [liveTraces, setLiveTraces] = useState<ToolTrace[]>([]);
+  const [livePhase, setLivePhase] = useState<string | null>(null);
   const [localCart, setLocalCart] = useState<CartOutput | null>(null);
   const [localPreview, setLocalPreview] = useState<PreviewOrderOutput | null>(null);
-  const [recentOrder, setRecentOrder] = useState<OrderOutput | null>(null);
+  const [trackedOrders, setTrackedOrders] = useState<OrderOutput[]>([]);
+  const [orderStreamLive, setOrderStreamLive] = useState(false);
+
+  const [language, setLanguage] = useState<PreferredLanguage>('auto');
+  const [contextualData, setContextualData] = useState<ContextualSnapshot | null>(null);
+  const [showQuickContext, setShowQuickContext] = useState(true);
 
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
+  const [lastFailedTurn, setLastFailedTurn] = useState<{
+    text: string;
+    idempotencyKey: string;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
 
-  // Bonus: Voice & TTS state
-  const [voiceSupported, setVoiceSupported] = useState(false);
-  const [listening, setListening] = useState(false);
-  const [ttsEnabled, setTtsEnabled] = useState(false);
-
+  const abortRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const seenOrderEventSeqRef = useRef<Set<string>>(new Set());
+
+  const speechLocale = language === 'hindi' || language === 'hinglish' ? 'hi-IN' : 'en-IN';
+  const voice = useVoiceMode(speechLocale);
 
   useEffect(() => {
     setLocalCart(cart);
@@ -105,14 +172,10 @@ export default function GenieChatPage() {
   }, [pendingConfirmation]);
 
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      const w = window as unknown as {
-        SpeechRecognition?: unknown;
-        webkitSpeechRecognition?: unknown;
-      };
-      setVoiceSupported(Boolean(w.SpeechRecognition || w.webkitSpeechRecognition));
+    if (profile?.preferredLanguage) {
+      setLanguage(profile.preferredLanguage);
     }
-  }, []);
+  }, [profile?.preferredLanguage]);
 
   const loadConversations = useCallback(async () => {
     if (!user) return;
@@ -126,15 +189,158 @@ export default function GenieChatPage() {
     }
   }, [user]);
 
+  const loadContextual = useCallback(async () => {
+    if (!user) return;
+    try {
+      const res = await apiFetch<ContextualSnapshot>(
+        '/api/recommendations/contextual?limit=4',
+      );
+      setContextualData(res);
+    } catch {
+      // Contextual is optional
+    }
+  }, [user]);
+
   useEffect(() => {
     if (user) {
       void loadConversations();
+      void loadContextual();
     }
-  }, [user, loadConversations]);
+  }, [user, loadConversations, loadContextual]);
+
+  // G3: Live SSE order tracking pushed directly into the Genie chat timeline (with Last-Event-ID recovery)
+  useEffect(() => {
+    if (!user) {
+      setTrackedOrders([]);
+      setOrderStreamLive(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastEventSeq = '';
+    let attempt = 0;
+
+    async function connectOrdersSse() {
+      const token = getStoredToken();
+      if (!token || controller.signal.aborted) return;
+
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/orders/stream`, {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            ...(lastEventSeq ? { 'Last-Event-ID': lastEventSeq } : {}),
+          },
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) {
+          throw new Error(`Order stream HTTP ${res.status}`);
+        }
+        setOrderStreamLive(true);
+        attempt = 0;
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!controller.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split(/\r?\n\r?\n/);
+          buffer = frames.pop() ?? '';
+
+          for (const frame of frames) {
+            const lines = frame.split(/\r?\n/);
+            let evt = 'message';
+            let evtId = '';
+            const dataLines: string[] = [];
+            for (const line of lines) {
+              if (line.startsWith('id:')) evtId = line.slice(3).trim();
+              if (line.startsWith('event:')) evt = line.slice(6).trim();
+              if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+            }
+            if (evtId) lastEventSeq = evtId;
+            if (dataLines.length === 0) continue;
+
+            const payload = JSON.parse(dataLines.join('\n')) as {
+              orders?: OrderOutput[];
+              order?: OrderOutput;
+              seq?: number;
+            };
+
+            if (evt === 'snapshot' && payload.orders) {
+              setTrackedOrders(payload.orders);
+              // Seed seen events from snapshot so history doesn't spam chat on initial open
+              for (const o of payload.orders) {
+                for (const h of o.history) {
+                  seenOrderEventSeqRef.current.add(`${o.orderId}:${h.status}:${h.seq ?? h.timestamp}`);
+                }
+              }
+            } else if (evt === 'order_update' && payload.order) {
+              const ord = payload.order;
+              setTrackedOrders((prev) => {
+                const idx = prev.findIndex((o) => o.orderId === ord.orderId);
+                if (idx === -1) return [ord, ...prev];
+                const next = [...prev];
+                next[idx] = ord;
+                return next;
+              });
+
+              const latestEvt = ord.history[ord.history.length - 1];
+              const dedupKey = `${ord.orderId}:${ord.status}:${latestEvt?.seq ?? payload.seq ?? ord.updatedAt}`;
+              if (!seenOrderEventSeqRef.current.has(dedupKey)) {
+                seenOrderEventSeqRef.current.add(dedupKey);
+                const statusMsg = `${ORDER_STATUS_TEXT[ord.status]} (${ord.orderId} • ${ord.restaurantName})`;
+                setMessages((prev) => [
+                  ...prev,
+                  {
+                    id: `ord_evt_${dedupKey}`,
+                    role: 'order_event',
+                    content: statusMsg,
+                    order: ord,
+                  },
+                ]);
+              }
+            }
+          }
+        }
+      } catch {
+        setOrderStreamLive(false);
+        if (!controller.signal.aborted) {
+          const delay = Math.min(10000, 1500 * 2 ** Math.min(attempt, 3));
+          attempt += 1;
+          reconnectTimer = setTimeout(() => {
+            void connectOrdersSse();
+          }, delay);
+        }
+      }
+    }
+
+    void connectOrdersSse();
+    return () => {
+      controller.abort();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      setOrderStreamLive(false);
+    };
+  }, [user]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, liveTraces, streaming]);
+  }, [messages, streaming, livePhase]);
+
+  const handleLanguageChange = async (nextLang: PreferredLanguage) => {
+    setLanguage(nextLang);
+    try {
+      await apiFetch('/api/preferences/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ preferredLanguage: nextLang }),
+      });
+      await refreshSession();
+    } catch {
+      // ignore setting sync error
+    }
+  };
 
   const selectConversation = async (id: string) => {
     setError(null);
@@ -174,34 +380,29 @@ export default function GenieChatPage() {
   };
 
   const startNewConversation = () => {
+    if (streaming) abortRef.current?.abort();
     setActiveConvId(undefined);
     setMessages([]);
-    setLiveTraces([]);
     setAgentState('IDLE');
-    setRecentOrder(null);
+    setLivePhase(null);
     setError(null);
-  };
-
-  const speakText = (text: string) => {
-    if (!ttsEnabled || typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      return;
-    }
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(
-      text.replace(/[*#`]/g, '').slice(0, 500),
-    );
-    utterance.lang = 'en-IN';
-    window.speechSynthesis.speak(utterance);
+    setLastFailedTurn(null);
   };
 
   const sendMessage = async (
     text: string,
     action?: 'CONFIRM_ORDER' | 'APPROVE_HIGH_VALUE' | 'CANCEL_PREVIEW',
+    options?: { idempotencyKey?: string; fromVoice?: boolean },
   ) => {
     if ((!text.trim() && !action) || streaming) return;
     setError(null);
+    setLastFailedTurn(null);
     setStreaming(true);
-    setLiveTraces([]);
+    setLivePhase('Understanding your request');
+
+    const turnIdemKey =
+      options?.idempotencyKey ??
+      `turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
     const displayUserText =
       text.trim() ||
@@ -216,12 +417,20 @@ export default function GenieChatPage() {
 
     setMessages((prev) => [
       ...prev,
-      { id: userMsgId, role: 'user', content: displayUserText },
+      {
+        id: userMsgId,
+        role: 'user',
+        content: displayUserText,
+        isVoiceInput: Boolean(options?.fromVoice),
+      },
       { id: assistantMsgId, role: 'assistant', content: '', toolTraces: [] },
     ]);
-    if (!action) {
+    if (!action && !options?.fromVoice) {
       setInput('');
     }
+
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     try {
       const token = getStoredToken();
@@ -232,10 +441,12 @@ export default function GenieChatPage() {
           Accept: 'text/event-stream',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
+        signal: controller.signal,
         body: JSON.stringify({
           conversationId: activeConvId,
           message: text.trim(),
           ...(action ? { action } : {}),
+          idempotencyKey: turnIdemKey,
           stream: true,
         }),
       });
@@ -249,7 +460,14 @@ export default function GenieChatPage() {
       const decoder = new TextDecoder();
       let buffer = '';
       let accumulatedText = '';
-      const collectedTraces: ToolTrace[] = [];
+      const traceMap = new Map<string, ToolTrace>();
+
+      const syncTracesToAssistant = () => {
+        const list = [...traceMap.values()];
+        setMessages((prev) =>
+          prev.map((m) => (m.id === assistantMsgId ? { ...m, toolTraces: list } : m)),
+        );
+      };
 
       while (true) {
         const { value, done } = await reader.read();
@@ -264,16 +482,15 @@ export default function GenieChatPage() {
           let eventName = 'message';
           const dataLines: string[] = [];
           for (const line of lines) {
-            if (line.startsWith('event:')) {
-              eventName = line.slice(6).trim();
-            } else if (line.startsWith('data:')) {
-              dataLines.push(line.slice(5).trim());
-            }
+            if (line.startsWith('event:')) eventName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
           }
           if (dataLines.length === 0) continue;
           const payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
 
-          if (eventName === 'state' && typeof payload.state === 'string') {
+          if (eventName === 'phase' && typeof payload.label === 'string') {
+            setLivePhase(payload.label);
+          } else if (eventName === 'state' && typeof payload.state === 'string') {
             setAgentState(payload.state as AgentState);
           } else if (eventName === 'text_delta' && typeof payload.delta === 'string') {
             accumulatedText += payload.delta;
@@ -282,28 +499,28 @@ export default function GenieChatPage() {
                 m.id === assistantMsgId ? { ...m, content: accumulatedText } : m,
               ),
             );
-          } else if (eventName === 'tool_trace' && payload.trace) {
+          } else if (
+            (eventName === 'tool_start' || eventName === 'tool_trace') &&
+            payload.trace
+          ) {
             const trace = payload.trace as ToolTrace;
-            collectedTraces.push(trace);
-            setLiveTraces([...collectedTraces]);
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantMsgId
-                  ? { ...m, toolTraces: [...collectedTraces] }
-                  : m,
-              ),
-            );
+            traceMap.set(trace.toolCallId, trace);
+            syncTracesToAssistant();
           } else if (eventName === 'cart' && payload.cart) {
             setLocalCart(payload.cart as CartOutput);
           } else if (eventName === 'preview') {
             setLocalPreview((payload.preview as PreviewOrderOutput | null) ?? null);
           } else if (eventName === 'order' && payload.order) {
-            setRecentOrder(payload.order as OrderOutput);
+            const placed = payload.order as OrderOutput;
+            setTrackedOrders((prev) => [
+              placed,
+              ...prev.filter((o) => o.orderId !== placed.orderId),
+            ]);
+          } else if (eventName === 'cancelled') {
+            accumulatedText = accumulatedText || 'Generation cancelled.';
           } else if (eventName === 'error') {
             throw new Error(
-              typeof payload.message === 'string'
-                ? payload.message
-                : 'Stream error',
+              typeof payload.message === 'string' ? payload.message : 'Stream error',
             );
           } else if (eventName === 'done') {
             if (typeof payload.conversationId === 'string') {
@@ -324,10 +541,7 @@ export default function GenieChatPage() {
             setLocalPreview(
               (payload.pendingPreview as PreviewOrderOutput | null) ?? null,
             );
-            if (payload.placedOrder) {
-              setRecentOrder(payload.placedOrder as OrderOutput);
-            }
-            speakText(accumulatedText);
+            voice.speak(accumulatedText);
           }
         }
       }
@@ -335,56 +549,64 @@ export default function GenieChatPage() {
       await refreshCart();
       await loadConversations();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Genie encountered an error.';
-      setError(msg);
+      const aborted = controller.signal.aborted;
+      const msg = aborted
+        ? 'Response cancelled cleanly.'
+        : err instanceof Error
+          ? err.message
+          : 'Genie encountered an error.';
+      if (!aborted) {
+        setError(msg);
+        if (!action && text.trim()) {
+          setLastFailedTurn({ text: text.trim(), idempotencyKey: turnIdemKey });
+        }
+      }
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantMsgId && !m.content
-            ? { ...m, content: `Error: ${msg}` }
+            ? { ...m, content: aborted ? '_Cancelled._' : `Error: ${msg}` }
             : m,
         ),
       );
     } finally {
       setStreaming(false);
+      setLivePhase(null);
+      abortRef.current = null;
     }
   };
 
-  const toggleVoiceInput = () => {
-    if (!voiceSupported || listening) return;
-    const w = window as unknown as {
-      SpeechRecognition?: new () => {
-        lang: string;
-        interimResults: boolean;
-        onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
-        onerror: () => void;
-        onend: () => void;
-        start: () => void;
-      };
-      webkitSpeechRecognition?: new () => {
-        lang: string;
-        interimResults: boolean;
-        onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
-        onerror: () => void;
-        onend: () => void;
-        start: () => void;
-      };
-    };
-    const Recognition = w.SpeechRecognition ?? w.webkitSpeechRecognition;
-    if (!Recognition) return;
-
-    const rec = new Recognition();
-    rec.lang = 'en-IN';
-    rec.interimResults = false;
-    setListening(true);
-    rec.onresult = (e) => {
-      const transcript = e.results[0]?.[0]?.transcript ?? '';
-      if (transcript) {
-        setInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
+  const handleSendVoiceTranscript = async () => {
+    const clean = voice.editableTranscript.trim();
+    if (!clean || streaming) return;
+    // Check spoken confirmation safety first when preview confirmation is pending
+    if (
+      localPreview &&
+      (agentState === 'AWAITING_CONFIRMATION' ||
+        agentState === 'AWAITING_HIGH_VALUE_APPROVAL')
+    ) {
+      try {
+        const safety = await apiFetch<{
+          approvalSafety: {
+            isExplicitApproval: boolean;
+            isCancellation: boolean;
+            reason: string;
+          };
+        }>('/api/voice/normalize', {
+          method: 'POST',
+          body: JSON.stringify({ transcript: clean }),
+        });
+        if (!safety.approvalSafety.isExplicitApproval && !safety.approvalSafety.isCancellation) {
+          // Send as ordinary message rather than letting ambiguous speech trigger approval
+          voice.setEditableTranscript('');
+          await sendMessage(clean, undefined, { fromVoice: true });
+          return;
+        }
+      } catch {
+        // Backend orchestrator still enforces identical explicit check deterministically
       }
-    };
-    rec.onerror = () => setListening(false);
-    rec.onend = () => setListening(false);
-    rec.start();
+    }
+    voice.setEditableTranscript('');
+    await sendMessage(clean, undefined, { fromVoice: true });
   };
 
   const updateCartQty = async (dishId: string, nextQty: number) => {
@@ -428,7 +650,7 @@ export default function GenieChatPage() {
           <Sparkles className="mx-auto h-10 w-10 text-brand-500" />
           <h1 className="mt-3 text-2xl font-bold">Sign in to chat with Genie</h1>
           <p className="mt-2 text-sm text-ink-500">
-            Genie binds every MCP tool execution to your authenticated user profile.
+            Genie binds every MCP tool execution, preference memory, voice order, and live order stream to your authenticated account.
           </p>
           <div className="mt-6 flex justify-center gap-3">
             <Link href="/login">
@@ -443,11 +665,13 @@ export default function GenieChatPage() {
     );
   }
 
+  const activeOrders = trackedOrders.filter((o) => !TERMINAL_ORDER_STATUSES.has(o.status));
+
   return (
     <div className="mx-auto grid max-w-7xl gap-5 px-4 py-6 sm:px-6 lg:grid-cols-12">
-      {/* Left Sidebar: Conversations */}
-      <aside className="hidden lg:col-span-3 lg:block">
-        <Card className="flex h-[calc(100vh-8rem)] flex-col p-4">
+      {/* Left Sidebar: Conversations, Memory & Active Order Cards */}
+      <aside className="hidden space-y-4 lg:col-span-3 lg:block">
+        <Card className="flex max-h-[28rem] flex-col p-4">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-bold text-ink-900">Conversations</h2>
             <Button size="sm" variant="outline" onClick={startNewConversation}>
@@ -481,26 +705,78 @@ export default function GenieChatPage() {
           </div>
 
           <div className="mt-3 border-t border-stone-100 pt-3 text-[11px] text-ink-500">
-            <p className="font-semibold text-ink-700">Active Guardrails</p>
-            <p className="mt-1">Diet: {profile?.diet}</p>
-            <p>
-              Allergens:{' '}
-              {profile?.allergens.length
-                ? profile.allergens.join(', ')
-                : 'none'}
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-ink-700">Active Guardrails</span>
+              <Link href="/profile" className="text-brand-600 hover:underline">
+                Settings
+              </Link>
+            </div>
+            <p className="mt-1">
+              Diet: <strong>{profile?.diet}</strong>
             </p>
             <p>
-              Budget:{' '}
-              {profile?.defaultBudget ? `₹${profile.defaultBudget}` : 'none'}
+              Allergens:{' '}
+              {profile?.allergens.length ? profile.allergens.join(', ') : 'none'}
+            </p>
+            <p>
+              Memory:{' '}
+              {profile?.memoryOptOut ? 'Opted out' : 'Enabled'}
             </p>
           </div>
         </Card>
+
+        {/* G3 Quick Multi-Order Status Summary */}
+        <Card className="p-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-bold uppercase tracking-wide text-ink-700">
+              Live Order Stream (Simulator)
+            </h3>
+            <Badge tone={orderStreamLive ? 'emerald' : 'neutral'}>
+              {orderStreamLive ? 'SSE Live' : 'Offline'}
+            </Badge>
+          </div>
+          {trackedOrders.length === 0 ? (
+            <p className="mt-2 text-xs text-ink-400">
+              No active orders yet. Status updates appear directly inside chat.
+            </p>
+          ) : (
+            <div className="mt-3 space-y-2">
+              {trackedOrders.slice(0, 3).map((ord) => (
+                <div
+                  key={ord.orderId}
+                  className="rounded-xl border border-stone-200 bg-stone-50 p-2.5 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-mono font-bold text-ink-900">
+                      {ord.orderId}
+                    </span>
+                    <Badge
+                      tone={
+                        ord.status === 'DELIVERED'
+                          ? 'emerald'
+                          : ord.status === 'CANCELLED'
+                            ? 'rose'
+                            : 'brand'
+                      }
+                    >
+                      {ord.status}
+                    </Badge>
+                  </div>
+                  <p className="mt-0.5 truncate text-[11px] text-ink-600">
+                    {ord.restaurantName} • ₹{ord.subtotal}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
       </aside>
 
-      {/* Center: Genie Streaming Chat + Tool Trace */}
+      {/* Center: Genie Streaming Chat, Voice, Hinglish, Live Traces & In-Chat Tracking */}
       <section className="lg:col-span-5">
         <Card className="flex h-[calc(100vh-8rem)] flex-col overflow-hidden">
-          <div className="flex items-center justify-between border-b border-stone-100 px-4 py-3">
+          {/* Header Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 px-4 py-3">
             <div className="flex items-center gap-2">
               <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-500 text-white">
                 <Bot className="h-4 w-4" />
@@ -508,29 +784,95 @@ export default function GenieChatPage() {
               <div>
                 <h1 className="text-sm font-bold text-ink-900">Twiggy Genie</h1>
                 <p className="text-[11px] text-ink-500">
-                  State:{' '}
-                  <span className="font-mono font-semibold text-brand-700">
-                    {agentState}
-                  </span>
+                  {livePhase ? (
+                    <span className="inline-flex items-center gap-1 font-medium text-brand-700">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      {livePhase}
+                    </span>
+                  ) : (
+                    <>
+                      State:{' '}
+                      <span className="font-mono font-semibold text-brand-700">
+                        {agentState}
+                      </span>
+                    </>
+                  )}
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-1.5">
-              {voiceSupported && (
-                <Button
-                  type="button"
-                  size="icon"
-                  variant="ghost"
-                  onClick={() => setTtsEnabled((v) => !v)}
-                  title={ttsEnabled ? 'Disable spoken replies' : 'Speak Genie replies'}
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* Bonus 2: Language selector */}
+              <label className="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-stone-50 px-2 py-1 text-[11px] font-semibold text-ink-700">
+                <Globe2 className="h-3.5 w-3.5 text-brand-600" />
+                <select
+                  aria-label="Response language"
+                  value={language}
+                  onChange={(e) =>
+                    void handleLanguageChange(e.target.value as PreferredLanguage)
+                  }
+                  className="bg-transparent text-[11px] font-semibold capitalize outline-none"
                 >
-                  {ttsEnabled ? (
-                    <Volume2 className="h-4 w-4 text-brand-600" />
-                  ) : (
-                    <VolumeX className="h-4 w-4 text-ink-400" />
+                  {SUPPORTED_LANGUAGES.map((lang) => (
+                    <option key={lang} value={lang}>
+                      {lang}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {/* Bonus 1: Spoken TTS Toggle + Pause/Resume/Stop */}
+              {voice.ttsSupported && (
+                <div className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant={voice.ttsEnabled ? 'outline' : 'ghost'}
+                    onClick={() => voice.setTtsEnabled((v) => !v)}
+                    title={voice.ttsEnabled ? 'Disable spoken replies' : 'Speak Genie replies'}
+                  >
+                    {voice.ttsEnabled ? (
+                      <Volume2 className="h-4 w-4 text-brand-600" />
+                    ) : (
+                      <VolumeX className="h-4 w-4 text-ink-400" />
+                    )}
+                  </Button>
+                  {voice.ttsStatus === 'speaking' && (
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="outline"
+                      onClick={voice.pauseSpeech}
+                      title="Pause speech"
+                    >
+                      <Pause className="h-3.5 w-3.5" />
+                    </Button>
                   )}
-                </Button>
+                  {voice.ttsStatus === 'paused' && (
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="outline"
+                      onClick={voice.resumeSpeech}
+                      title="Resume speech"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                    </Button>
+                  )}
+                  {voice.ttsStatus !== 'idle' && (
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      onClick={voice.stopSpeech}
+                      title="Stop speech"
+                    >
+                      <Square className="h-3.5 w-3.5 text-rose-600" />
+                    </Button>
+                  )}
+                </div>
               )}
+
               <Button
                 type="button"
                 size="sm"
@@ -538,28 +880,111 @@ export default function GenieChatPage() {
                 className="lg:hidden"
                 onClick={startNewConversation}
               >
-                New Chat
+                New
               </Button>
             </div>
           </div>
 
+          {/* Contextual Bar: Time-of-Day + Weather + Usual + Group Order */}
+          <div className="border-b border-stone-100 bg-stone-50/80 px-4 py-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {contextualData?.contextualEnabled && (
+                  <Badge tone="neutral" className="gap-1">
+                    <Sun className="h-3 w-3 text-amber-500" />
+                    {contextualData.istTime} IST ({contextualData.mealSlot})
+                  </Badge>
+                )}
+                {contextualData?.weatherEnabled && contextualData.weather && (
+                  <Badge
+                    tone={contextualData.weather.available ? 'brand' : 'neutral'}
+                    className="gap-1"
+                  >
+                    {contextualData.weather.category === 'rainy' ? (
+                      <CloudRain className="h-3 w-3" />
+                    ) : (
+                      <CloudSun className="h-3 w-3" />
+                    )}
+                    {contextualData.weather.available
+                      ? `${contextualData.weather.temperatureC ?? ''}°C • ${contextualData.weather.observationType === 'forecast' ? 'Forecast' : 'Live'}`
+                      : 'Weather unavailable'}
+                  </Badge>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowQuickContext((v) => !v)}
+                  className="font-semibold text-brand-700 hover:underline"
+                >
+                  {showQuickContext ? 'Hide shortcuts' : 'Quick actions'}
+                </button>
+              </div>
+            </div>
+
+            {showQuickContext && (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {!profile?.memoryOptOut && (
+                  <button
+                    type="button"
+                    disabled={streaming}
+                    onClick={() => void sendMessage('Order my usual')}
+                    className="inline-flex items-center gap-1 rounded-full border border-stone-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-ink-700 hover:border-brand-300 hover:text-brand-700"
+                  >
+                    <History className="h-3 w-3" />
+                    Order My Usual
+                  </button>
+                )}
+                <Link
+                  href="/group"
+                  className="inline-flex items-center gap-1 rounded-full border border-stone-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-ink-700 hover:border-brand-300 hover:text-brand-700"
+                >
+                  <Users className="h-3 w-3" />
+                  Group Link Order
+                </Link>
+                {contextualData?.recommendations.slice(0, 2).map((rec) => (
+                  <button
+                    key={rec.dishId}
+                    type="button"
+                    disabled={streaming}
+                    onClick={() =>
+                      void sendMessage(
+                        `Order 1 ${rec.dishName} (${rec.dishId}) from ${rec.restaurantName}`,
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-full border border-brand-200 bg-brand-50/70 px-2.5 py-1 text-[11px] font-semibold text-brand-800 hover:bg-brand-100"
+                  >
+                    {rec.dishName} • ₹{rec.price}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Main Chat Feed */}
           <div className="flex-1 space-y-4 overflow-y-auto p-4">
             {messages.length === 0 && (
-              <div className="py-8 text-center">
+              <div className="py-6 text-center">
                 <Sparkles className="mx-auto h-9 w-9 text-brand-500" />
                 <h2 className="mt-3 text-base font-bold text-ink-900">
                   What are you craving in {profile?.city ?? 'your city'}?
                 </h2>
                 <p className="mt-1 text-xs text-ink-500">
-                  Ask in English or Hinglish. Genie filters dishes by your diet and
-                  allergens, computes ETA, previews, and waits for explicit approval.
+                  Ask by text or voice in English, Hinglish, or Hindi. Genie verifies policies, previews, waits for explicit approval, and pushes simulated live order updates right here.
                 </p>
-                <div className="mt-5 flex flex-wrap justify-center gap-2">
+                {contextualData?.weather?.available &&
+                  contextualData.weather.foodSuggestionPrompt && (
+                    <p className="mx-auto mt-2 max-w-sm rounded-xl bg-brand-50/70 px-3 py-2 text-xs text-brand-800">
+                      {contextualData.weather.foodSuggestionPrompt}
+                    </p>
+                  )}
+                <div className="mt-4 flex flex-wrap justify-center gap-2">
                   {SAMPLE_PROMPTS.map((sample) => (
                     <button
                       key={sample}
                       type="button"
-                      onClick={() => sendMessage(sample)}
+                      onClick={() => void sendMessage(sample)}
                       className="rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-left text-xs font-medium text-ink-700 hover:border-brand-300 hover:bg-brand-50"
                     >
                       {sample}
@@ -569,95 +994,207 @@ export default function GenieChatPage() {
               </div>
             )}
 
-            {messages.map((msg) => (
-              <div
-                key={msg.id}
-                className={`flex flex-col ${
-                  msg.role === 'user' ? 'items-end' : 'items-start'
-                }`}
-              >
-                {msg.role === 'assistant' &&
-                  msg.toolTraces &&
-                  msg.toolTraces.length > 0 && (
-                    <div className="mb-2 w-full max-w-[92%] space-y-1.5">
-                      {msg.toolTraces.map((trace) => {
-                        const open = expandedTraces[trace.toolCallId] ?? false;
-                        return (
-                          <div
-                            key={trace.toolCallId}
-                            className="rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs"
-                          >
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExpandedTraces((prev) => ({
-                                  ...prev,
-                                  [trace.toolCallId]: !open,
-                                }))
-                              }
-                              className="flex w-full items-center justify-between gap-2 text-left"
-                            >
-                              <span className="flex items-center gap-1.5 font-mono font-semibold text-ink-800">
-                                <Wrench className="h-3.5 w-3.5 text-brand-600" />
-                                {trace.toolName}
-                              </span>
-                              <span className="flex items-center gap-2">
-                                <Badge
-                                  tone={
-                                    trace.status === 'success'
-                                      ? 'emerald'
-                                      : trace.status === 'blocked'
-                                        ? 'amber'
-                                        : 'rose'
-                                  }
-                                >
-                                  {trace.status} • {trace.durationMs}ms
-                                </Badge>
-                                {open ? (
-                                  <ChevronDown className="h-3.5 w-3.5" />
-                                ) : (
-                                  <ChevronRight className="h-3.5 w-3.5" />
-                                )}
-                              </span>
-                            </button>
-                            <p className="mt-1 text-[11px] text-ink-600">
-                              {trace.summary}
-                            </p>
-                            {open && (
-                              <pre className="mt-2 overflow-x-auto rounded-lg bg-stone-900 p-2 font-mono text-[10px] text-stone-100">
-                                {JSON.stringify(trace.args, null, 2)}
-                              </pre>
-                            )}
-                          </div>
-                        );
-                      })}
+            {messages.map((msg) => {
+              if (msg.role === 'order_event' && msg.order) {
+                return (
+                  <div
+                    key={msg.id}
+                    className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-3 text-xs text-emerald-950"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 font-bold">
+                        <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                        Live Update • {msg.order.orderId}
+                      </span>
+                      <Badge tone="emerald">{msg.order.status}</Badge>
                     </div>
-                  )}
+                    <p className="mt-1 font-medium">{msg.content}</p>
+                    <p className="mt-1 text-[10px] text-emerald-700">
+                      Simulated delivery lifecycle (not a live physical courier)
+                    </p>
+                  </div>
+                );
+              }
 
+              return (
                 <div
-                  className={`max-w-[90%] whitespace-pre-wrap rounded-2xl px-4 py-3 text-sm leading-relaxed ${
-                    msg.role === 'user'
-                      ? 'bg-stone-900 text-white'
-                      : 'border border-stone-200 bg-white text-ink-900 shadow-sm'
+                  key={msg.id}
+                  className={`flex flex-col ${
+                    msg.role === 'user' ? 'items-end' : 'items-start'
                   }`}
                 >
-                  {msg.content || (
-                    <span className="animate-pulse-subtle text-xs text-ink-400">
-                      Genie is calling tools and checking policies...
-                    </span>
-                  )}
+                  {msg.role === 'assistant' &&
+                    msg.toolTraces &&
+                    msg.toolTraces.length > 0 && (
+                      <div className="mb-2 w-full max-w-[94%] space-y-1.5">
+                        {msg.toolTraces.map((trace) => {
+                          const open = expandedTraces[trace.toolCallId] ?? false;
+                          return (
+                            <div
+                              key={trace.toolCallId}
+                              className="rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs"
+                            >
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedTraces((prev) => ({
+                                    ...prev,
+                                    [trace.toolCallId]: !open,
+                                  }))
+                                }
+                                className="flex w-full items-center justify-between gap-2 text-left"
+                              >
+                                <span className="flex items-center gap-1.5 font-mono font-semibold text-ink-800">
+                                  {trace.status === 'running' ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin text-brand-600" />
+                                  ) : (
+                                    <Wrench className="h-3.5 w-3.5 text-brand-600" />
+                                  )}
+                                  {trace.toolName}
+                                </span>
+                                <span className="flex items-center gap-2">
+                                  <Badge
+                                    tone={
+                                      trace.status === 'running'
+                                        ? 'brand'
+                                        : trace.status === 'success'
+                                          ? 'emerald'
+                                          : trace.status === 'blocked'
+                                            ? 'amber'
+                                            : 'rose'
+                                    }
+                                  >
+                                    {trace.status === 'running'
+                                      ? 'running'
+                                      : `${trace.status} • ${trace.durationMs}ms`}
+                                  </Badge>
+                                  {open ? (
+                                    <ChevronDown className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <ChevronRight className="h-3.5 w-3.5" />
+                                  )}
+                                </span>
+                              </button>
+                              <p className="mt-1 text-[11px] text-ink-600">
+                                {trace.summary}
+                              </p>
+                              {trace.error && (
+                                <p className="mt-1 text-[11px] font-medium text-rose-700">
+                                  {trace.error}
+                                </p>
+                              )}
+                              {open && (
+                                <pre className="mt-2 overflow-x-auto rounded-lg bg-stone-900 p-2 font-mono text-[10px] text-stone-100">
+                                  {JSON.stringify(trace.args, null, 2)}
+                                </pre>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                  <div
+                    className={`max-w-[90%] whitespace-pre-wrap rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+                      msg.role === 'user'
+                        ? 'bg-stone-900 text-white'
+                        : 'border border-stone-200 bg-white text-ink-900 shadow-sm'
+                    }`}
+                  >
+                    {msg.isVoiceInput && (
+                      <span className="mb-1 inline-flex items-center gap-1 rounded bg-white/15 px-1.5 py-0.5 text-[10px] font-semibold">
+                        <Mic className="h-3 w-3" /> Voice transcript
+                      </span>
+                    )}
+                    <div>
+                      {msg.content || (
+                        <span className="inline-flex items-center gap-1.5 text-xs text-ink-400">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          {livePhase ?? 'Genie is processing tools & checking policies...'}
+                        </span>
+                      )}
+                    </div>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
             <div ref={messagesEndRef} />
           </div>
 
-          {error && (
-            <div className="mx-4 mb-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
-              {error}
+          {/* Errors + Idempotent Retry */}
+          {(error || voice.voiceError) && (
+            <div className="mx-4 mb-2 flex items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+              <span>{error ?? voice.voiceError}</span>
+              {lastFailedTurn && !streaming && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() =>
+                    void sendMessage(lastFailedTurn.text, undefined, {
+                      idempotencyKey: lastFailedTurn.idempotencyKey,
+                    })
+                  }
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Retry safely
+                </Button>
+              )}
             </div>
           )}
 
+          {/* Bonus 1: Editable Voice Transcript Review Bar (Never bypasses confirmation!) */}
+          {(voice.listening || voice.editableTranscript) && (
+            <div className="mx-3 mb-2 rounded-xl border border-brand-200 bg-brand-50/70 p-2.5">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-brand-800">
+                <span className="inline-flex items-center gap-1.5">
+                  {voice.listening ? (
+                    <>
+                      <span className="h-2 w-2 animate-ping rounded-full bg-rose-600" />
+                      Listening ({speechLocale}) — review transcript before sending
+                    </>
+                  ) : (
+                    'Edit voice transcript before sending'
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    voice.stopListening();
+                    voice.setEditableTranscript('');
+                  }}
+                  className="text-ink-500 hover:text-ink-800"
+                >
+                  Discard
+                </button>
+              </div>
+              {voice.interimTranscript && (
+                <p className="mt-1 text-xs italic text-ink-500">
+                  Hearing: “{voice.interimTranscript}”
+                </p>
+              )}
+              <div className="mt-2 flex gap-2">
+                <Input
+                  value={voice.editableTranscript}
+                  onChange={(e) => voice.setEditableTranscript(e.target.value)}
+                  placeholder="Edit recognized speech..."
+                  className="bg-white text-xs"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={!voice.editableTranscript.trim() || streaming}
+                  onClick={() => void handleSendVoiceTranscript()}
+                >
+                  Send Voice
+                </Button>
+              </div>
+              <p className="mt-1 text-[10px] text-ink-500">
+                Voice recognition requires explicit confirmation words and never bypasses order preview or ₹2,000 rules.
+              </p>
+            </div>
+          )}
+
+          {/* Input Bar */}
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -665,35 +1202,56 @@ export default function GenieChatPage() {
             }}
             className="flex items-center gap-2 border-t border-stone-100 p-3"
           >
-            {voiceSupported && (
-              <Button
-                type="button"
-                size="icon"
-                variant={listening ? 'danger' : 'outline'}
-                onClick={toggleVoiceInput}
-                title="Voice input"
-              >
-                {listening ? (
-                  <MicOff className="h-4 w-4" />
-                ) : (
-                  <Mic className="h-4 w-4" />
-                )}
-              </Button>
-            )}
+            <Button
+              type="button"
+              size="icon"
+              variant={voice.listening ? 'danger' : 'outline'}
+              onClick={() =>
+                voice.listening ? voice.stopListening() : void voice.startListening()
+              }
+              title={
+                voice.recognitionSupported
+                  ? voice.listening
+                    ? 'Stop recording'
+                    : 'Voice ordering (mic)'
+                  : 'Voice status & fallback'
+              }
+            >
+              {voice.listening ? (
+                <MicOff className="h-4 w-4" />
+              ) : (
+                <Mic className="h-4 w-4" />
+              )}
+            </Button>
             <Input
-              placeholder="Ask Genie (e.g. spicy veg under ₹300, make it two)..."
+              placeholder={
+                language === 'hinglish'
+                  ? 'Genie se puchho (e.g. spicy veg 300 ke andar, order my usual)...'
+                  : 'Ask Genie (e.g. spicy veg under ₹300, make it two, order my usual)...'
+              }
               value={input}
               disabled={streaming}
               onChange={(e) => setInput(e.target.value)}
             />
-            <Button type="submit" disabled={streaming || !input.trim()}>
-              <Send className="h-4 w-4" />
-            </Button>
+            {streaming ? (
+              <Button
+                type="button"
+                variant="danger"
+                onClick={() => abortRef.current?.abort()}
+                title="Cancel response"
+              >
+                <XCircle className="h-4 w-4" />
+              </Button>
+            ) : (
+              <Button type="submit" disabled={!input.trim()}>
+                <Send className="h-4 w-4" />
+              </Button>
+            )}
           </form>
         </Card>
       </section>
 
-      {/* Right Panel: Live Cart + Explicit Confirmation Gate */}
+      {/* Right Panel: Live Cart + Confirmation Gate + Active Simulator Orders */}
       <aside className="lg:col-span-4">
         <div className="space-y-4">
           <Card className="p-5">
@@ -702,13 +1260,11 @@ export default function GenieChatPage() {
                 <ShoppingBag className="h-5 w-5 text-brand-600" />
                 <h2 className="text-base font-bold text-ink-900">Live Cart</h2>
               </div>
-              {localCart && (
-                <Badge tone="neutral">v{localCart.version}</Badge>
-              )}
+              {localCart && <Badge tone="neutral">v{localCart.version}</Badge>}
             </div>
 
             {!localCart || localCart.items.length === 0 ? (
-              <div className="py-8 text-center">
+              <div className="py-7 text-center">
                 <p className="text-sm text-ink-500">Your cart is empty.</p>
                 <p className="mt-1 text-xs text-ink-400">
                   Items added by Genie or Discovery appear here immediately.
@@ -798,7 +1354,6 @@ export default function GenieChatPage() {
             )}
           </Card>
 
-          {/* Unmistakable Server-Backed Order Confirmation Card */}
           {localPreview && (
             <Card className="border-2 border-brand-500 bg-gradient-to-br from-white to-brand-50/40 p-5 shadow-soft">
               <div className="flex items-center justify-between">
@@ -848,14 +1403,14 @@ export default function GenieChatPage() {
                       variant="danger"
                       className="flex-1"
                       disabled={streaming}
-                      onClick={() => sendMessage('', 'APPROVE_HIGH_VALUE')}
+                      onClick={() => void sendMessage('', 'APPROVE_HIGH_VALUE')}
                     >
                       1. Approve High-Value Order
                     </Button>
                     <Button
                       variant="outline"
                       disabled={streaming}
-                      onClick={() => sendMessage('', 'CANCEL_PREVIEW')}
+                      onClick={() => void sendMessage('', 'CANCEL_PREVIEW')}
                     >
                       Cancel
                     </Button>
@@ -867,14 +1422,14 @@ export default function GenieChatPage() {
                     variant="emerald"
                     className="flex-1"
                     disabled={streaming}
-                    onClick={() => sendMessage('', 'CONFIRM_ORDER')}
+                    onClick={() => void sendMessage('', 'CONFIRM_ORDER')}
                   >
                     Confirm &amp; Place Order (₹{localPreview.subtotal})
                   </Button>
                   <Button
                     variant="outline"
                     disabled={streaming}
-                    onClick={() => sendMessage('', 'CANCEL_PREVIEW')}
+                    onClick={() => void sendMessage('', 'CANCEL_PREVIEW')}
                   >
                     Hold
                   </Button>
@@ -883,20 +1438,40 @@ export default function GenieChatPage() {
             </Card>
           )}
 
-          {recentOrder && (
+          {activeOrders.length > 0 && (
             <Card className="border-emerald-300 bg-emerald-50/70 p-4">
-              <div className="flex items-center gap-2 text-emerald-800">
-                <CheckCircle2 className="h-5 w-5" />
-                <span className="font-bold">Order {recentOrder.orderId} Placed</span>
+              <div className="flex items-center justify-between text-emerald-800">
+                <span className="inline-flex items-center gap-1.5 font-bold">
+                  <CheckCircle2 className="h-4 w-4" />
+                  {activeOrders.length} Active Order{activeOrders.length > 1 ? 's' : ''}
+                </span>
+                <Link
+                  href="/orders"
+                  className="text-xs font-semibold text-emerald-700 hover:underline"
+                >
+                  Full Tracker →
+                </Link>
               </div>
-              <p className="mt-1 text-xs text-emerald-700">
-                Status: {recentOrder.status} • ETA {recentOrder.estimatedEtaMinutes}m
-              </p>
-              <Link href="/orders" className="mt-3 block">
-                <Button size="sm" variant="emerald" className="w-full">
-                  Track Live Status →
-                </Button>
-              </Link>
+              <div className="mt-2.5 space-y-2">
+                {activeOrders.map((ord) => (
+                  <div
+                    key={ord.orderId}
+                    className="rounded-xl bg-white/90 p-2.5 text-xs shadow-xs"
+                  >
+                    <div className="flex items-center justify-between font-bold">
+                      <span>{ord.orderId}</span>
+                      <Badge tone="brand">{ord.status}</Badge>
+                    </div>
+                    <div className="mt-1.5 space-y-0.5 text-[11px] text-ink-600">
+                      {ord.history.slice(-2).map((evt, idx) => (
+                        <p key={`${ord.orderId}_${idx}`}>
+                          • {evt.status}: {evt.note}
+                        </p>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
             </Card>
           )}
         </div>

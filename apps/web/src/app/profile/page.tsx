@@ -6,9 +6,18 @@ import {
   KNOWN_ALLERGENS,
   SUPPORTED_CITIES,
   SUPPORTED_DIETS,
+  SUPPORTED_LANGUAGES,
   type DietType,
+  type PreferredLanguage,
 } from '@twiggy/shared';
-import { Copy, Check, KeyRound, ShieldCheck } from 'lucide-react';
+import {
+  Brain,
+  Copy,
+  Check,
+  KeyRound,
+  ShieldCheck,
+  Trash2,
+} from 'lucide-react';
 import { useAuth } from '@/components/auth-context';
 import { Badge, Button, Card, Input } from '@/components/ui/primitives';
 import { API_BASE_URL, apiFetch, ApiClientError } from '@/lib/api';
@@ -23,10 +32,32 @@ export default function ProfilePage() {
   const [allergens, setAllergens] = useState<string[]>([]);
   const [customAllergen, setCustomAllergen] = useState('');
   const [defaultBudget, setDefaultBudget] = useState('');
+  const [preferredLanguage, setPreferredLanguage] = useState<PreferredLanguage>('auto');
+  const [memoryOptOut, setMemoryOptOut] = useState(false);
+  const [enableContextual, setEnableContextual] = useState(true);
+  const [enableWeather, setEnableWeather] = useState(true);
+  const [memoryData, setMemoryData] = useState<{
+    optedOut: boolean;
+    hasSufficientHistory: boolean;
+    totalOrdersAnalyzed: number;
+    favoriteCuisines: Array<{ cuisine: string; count: number }>;
+    favoriteRestaurants: Array<{ restaurantId: string; name: string; count: number }>;
+    preferences: Array<{ id: string; kind: string; key: string; label: string; source: string }>;
+  } | null>(null);
+  const [noteLabel, setNoteLabel] = useState('');
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  const loadMemory = async () => {
+    try {
+      const m = await apiFetch<typeof memoryData>('/api/preferences/memory');
+      setMemoryData(m);
+    } catch {
+      // ignore memory load failure
+    }
+  };
 
   useEffect(() => {
     if (profile) {
@@ -38,6 +69,11 @@ export default function ProfilePage() {
       setDefaultBudget(
         profile.defaultBudget !== null ? String(profile.defaultBudget) : '',
       );
+      setPreferredLanguage(profile.preferredLanguage ?? 'auto');
+      setMemoryOptOut(Boolean(profile.memoryOptOut));
+      setEnableContextual(profile.enableContextualRecommendations ?? true);
+      setEnableWeather(profile.enableWeatherRecommendations ?? true);
+      void loadMemory();
     }
   }, [profile]);
 
@@ -62,10 +98,18 @@ export default function ProfilePage() {
           diet,
           allergens,
           defaultBudget: defaultBudget.trim() ? Number(defaultBudget) : null,
+          preferredLanguage,
+          enableContextualRecommendations: enableContextual,
+          enableWeatherRecommendations: enableWeather,
         }),
       });
+      await apiFetch('/api/preferences/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ memoryOptOut }),
+      });
       await refreshSession();
-      setSavedMsg('Profile saved. Any pending order confirmations were invalidated.');
+      await loadMemory();
+      setSavedMsg('Profile & privacy settings saved.');
     } catch (err) {
       setError(
         err instanceof ApiClientError ? err.message : 'Failed to save profile.',
@@ -236,13 +280,162 @@ export default function ProfilePage() {
             </div>
           </div>
 
+          <div className="grid gap-3 rounded-xl border border-stone-200 bg-stone-50 p-3.5">
+            <p className="text-xs font-bold text-ink-800">
+              Language &amp; Personalization Privacy
+            </p>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-ink-500">
+                Preferred Conversation Language (Bonus 2)
+              </label>
+              <select
+                value={preferredLanguage}
+                onChange={(e) =>
+                  setPreferredLanguage(e.target.value as PreferredLanguage)
+                }
+                className="h-10 w-full rounded-xl border border-stone-200 bg-white px-3 text-sm capitalize"
+              >
+                {SUPPORTED_LANGUAGES.map((l) => (
+                  <option key={l} value={l}>
+                    {l}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <label className="flex items-center gap-2 text-xs text-ink-700">
+              <input
+                type="checkbox"
+                checked={enableContextual}
+                onChange={(e) => setEnableContextual(e.target.checked)}
+              />
+              Enable IST meal-time recommendations
+            </label>
+            <label className="flex items-center gap-2 text-xs text-ink-700">
+              <input
+                type="checkbox"
+                checked={enableWeather}
+                onChange={(e) => setEnableWeather(e.target.checked)}
+              />
+              Enable live weather-based food suggestions (Open-Meteo, city-level only)
+            </label>
+            <label className="flex items-center gap-2 text-xs text-ink-700">
+              <input
+                type="checkbox"
+                checked={memoryOptOut}
+                onChange={(e) => setMemoryOptOut(e.target.checked)}
+              />
+              Opt out of persistent personal food preference memory (deletes stored preferences)
+            </label>
+          </div>
+
           <Button type="submit" size="lg" disabled={saving}>
             {saving ? 'Saving...' : 'Save Preferences'}
           </Button>
         </form>
       </Card>
 
-      <Card className="p-6 lg:col-span-5">
+      <div className="space-y-6 lg:col-span-5">
+        <Card className="p-6">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Brain className="h-5 w-5 text-brand-600" />
+              <h2 className="text-lg font-extrabold text-ink-900">
+                Personal Food Memory (G2)
+              </h2>
+            </div>
+            {memoryData && memoryData.preferences.length > 0 && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={async () => {
+                  await apiFetch('/api/preferences/memory', { method: 'DELETE' });
+                  await loadMemory();
+                }}
+              >
+                Clear All
+              </Button>
+            )}
+          </div>
+
+          {memoryOptOut || memoryData?.optedOut ? (
+            <p className="mt-2 text-xs text-ink-500">
+              Preference memory is disabled for your account.
+            </p>
+          ) : (
+            <div className="mt-3 space-y-3">
+              <p className="text-xs text-ink-600">
+                Analyzed {memoryData?.totalOrdersAnalyzed ?? 0} non-cancelled order(s) scoped strictly to your account.
+              </p>
+
+              <div className="flex gap-2">
+                <Input
+                  placeholder="Add explicit note (e.g. Less oil, prefer mild)"
+                  value={noteLabel}
+                  onChange={(e) => setNoteLabel(e.target.value)}
+                />
+                <Button
+                  size="sm"
+                  type="button"
+                  onClick={async () => {
+                    if (!noteLabel.trim()) return;
+                    await apiFetch('/api/preferences/memory', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        kind: 'EXPLICIT_NOTE',
+                        key: `note_${Date.now()}`,
+                        label: noteLabel.trim(),
+                        value: { note: noteLabel.trim() },
+                      }),
+                    });
+                    setNoteLabel('');
+                    await loadMemory();
+                  }}
+                >
+                  Save
+                </Button>
+              </div>
+
+              {memoryData && memoryData.preferences.length > 0 ? (
+                <div className="max-h-52 space-y-1.5 overflow-y-auto">
+                  {memoryData.preferences.map((pref) => (
+                    <div
+                      key={pref.id}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate font-semibold text-ink-900">
+                          {pref.label}
+                        </p>
+                        <p className="text-[10px] text-ink-500">
+                          {pref.kind} • {pref.source}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await apiFetch(`/api/preferences/memory/${pref.id}`, {
+                            method: 'DELETE',
+                          });
+                          await loadMemory();
+                        }}
+                        className="text-rose-600 hover:text-rose-800"
+                        title="Delete preference"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-ink-400">
+                  No stored preferences yet. Place an order or save an explicit note above.
+                </p>
+              )}
+            </div>
+          )}
+        </Card>
+
+        <Card className="p-6">
         <div className="flex items-center gap-2">
           <KeyRound className="h-5 w-5 text-brand-600" />
           <h2 className="text-lg font-extrabold text-ink-900">
@@ -302,7 +495,8 @@ export default function ProfilePage() {
             </div>
           )}
         </div>
-      </Card>
+        </Card>
+      </div>
     </div>
   );
 }
