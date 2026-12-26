@@ -1,6 +1,6 @@
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
-import type { LanguageModelV1 } from 'ai';
+import type { LanguageModel } from 'ai';
 
 export interface LlmConfig {
   provider: 'gemini' | 'openai' | 'groq' | 'openrouter';
@@ -17,10 +17,10 @@ export function resolveLlmConfig(): LlmConfig {
       : 'gemini';
 
   const defaultModels: Record<LlmConfig['provider'], string> = {
-    gemini: 'gemini-2.5-flash',
+    gemini: 'gemini-3.5-flash-lite',
     openai: 'gpt-4o-mini',
     groq: 'llama-3.3-70b-versatile',
-    openrouter: 'google/gemini-2.5-flash',
+    openrouter: 'google/gemini-3.5-flash-lite',
   };
 
   const envModel =
@@ -54,7 +54,7 @@ export function resolveLlmConfig(): LlmConfig {
 }
 
 export function createLanguageModel(): {
-  model: LanguageModelV1;
+  model: LanguageModel;
   config: LlmConfig;
 } {
   const config = resolveLlmConfig();

@@ -16,7 +16,7 @@ import {
   type OrderOutput,
   type PreviewOrderOutput,
 } from '@twiggy/shared';
-import { streamText, type CoreMessage } from 'ai';
+import { stepCountIs, streamText, type ModelMessage } from 'ai';
 import { buildGenieSystemPrompt, type UserOrderMemoryItem } from './prompt.js';
 import { createLanguageModel, estimateCostUsd } from './provider.js';
 import { createGenieTools, type ToolExecutionTrace } from './tools.js';
@@ -440,7 +440,7 @@ export async function runGenieTurn(params: {
   // Never even expose place_order to the LLM during non-confirmation turns
   const { place_order: _omittedPlaceOrder, ...activeTools } = allTools;
 
-  const historyMessages: CoreMessage[] = conversation.messages.map((m) => ({
+  const historyMessages: ModelMessage[] = conversation.messages.map((m) => ({
     role: m.role === 'assistant' ? 'assistant' : 'user',
     content: m.content,
   }));
@@ -453,21 +453,26 @@ export async function runGenieTurn(params: {
     system: systemPrompt,
     messages: historyMessages,
     tools: activeTools,
-    maxSteps: 8,
+    stopWhen: stepCountIs(8),
     temperature: 0.2,
+    abortSignal: AbortSignal.timeout(45_000),
   });
 
   let replyText = '';
   for await (const part of streamResult.fullStream) {
     if (part.type === 'text-delta') {
-      replyText += part.textDelta;
-      callbacks?.onTextDelta?.(part.textDelta);
+      replyText += part.text;
+      callbacks?.onTextDelta?.(part.text);
+    } else if (part.type === 'error') {
+      throw part.error instanceof Error
+        ? part.error
+        : new Error(`LLM stream error: ${String(part.error)}`);
     }
   }
 
-  const finalUsage = await streamResult.usage;
-  const promptTokens = finalUsage?.promptTokens ?? 0;
-  const completionTokens = finalUsage?.completionTokens ?? 0;
+  const finalUsage = await streamResult.totalUsage;
+  const promptTokens = finalUsage?.inputTokens ?? 0;
+  const completionTokens = finalUsage?.outputTokens ?? 0;
   const totalTokens = finalUsage?.totalTokens ?? promptTokens + completionTokens;
   const estimatedCostUsd = estimateCostUsd(promptTokens, completionTokens, config);
 

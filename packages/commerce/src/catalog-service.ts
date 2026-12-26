@@ -273,6 +273,158 @@ export async function searchRestaurants(
 
   const limited = results.slice(0, input.limit ?? 10);
 
+  let searchHint: string | null = null;
+  if (limited.length === 0) {
+    const parts: string[] = [];
+    const closedMatches: string[] = [];
+    let closedPolicyBlocked = 0;
+
+    for (const restaurant of candidates) {
+      const availability = checkRestaurantAvailability(
+        restaurant.isOpen,
+        restaurant.openingHours,
+        now,
+      );
+      if (!availability.available) {
+        closedMatches.push(
+          `${restaurant.name} (${restaurant.originalId}: ${availability.reason})`,
+        );
+        for (const dish of restaurant.dishes) {
+          const evalRes = evaluateDishPolicy(
+            auth.profile,
+            {
+              id: dish.originalId,
+              name: dish.name,
+              vegType: dish.vegType as VegType,
+              jainFriendly: dish.jainFriendly,
+              allergens: dish.allergens,
+              price: dish.price,
+            },
+            extraExcluded,
+          );
+          if (!evalRes.allowed) {
+            closedPolicyBlocked += 1;
+          }
+        }
+      }
+    }
+
+    if (closedMatches.length > 0) {
+      parts.push(
+        `Closed/outside-hours matches: ${closedMatches.slice(0, 3).join('; ')}.`,
+      );
+    }
+
+    const totalBlocked = blockedByPolicyCount + closedPolicyBlocked;
+    if (totalBlocked > 0) {
+      parts.push(
+        `${totalBlocked} dish(es) in matching restaurants are excluded due to your diet (${auth.profile.diet}) or allergen restrictions (${auth.profile.allergens.join(', ') || 'none'}).`,
+      );
+    }
+
+    const cityCatalog = await prisma.restaurant.findMany({
+      where: { city: { equals: targetCity, mode: 'insensitive' }, isOpen: true },
+      include: {
+        dishes: {
+          select: {
+            originalId: true,
+            name: true,
+            vegType: true,
+            jainFriendly: true,
+            allergens: true,
+            price: true,
+          },
+        },
+      },
+      take: 40,
+    });
+    const openNowCatalog = cityCatalog.filter(
+      (c) =>
+        checkRestaurantAvailability(c.isOpen, c.openingHours, now).available &&
+        c.dishes.some(
+          (d) =>
+            evaluateDishPolicy(auth.profile, {
+              id: d.originalId,
+              name: d.name,
+              vegType: d.vegType as VegType,
+              jainFriendly: d.jainFriendly,
+              allergens: d.allergens,
+              price: d.price,
+            }).allowed,
+        ),
+    );
+    const cuisines = Array.from(new Set(openNowCatalog.map((c) => c.cuisine))).sort();
+    if (input.query) {
+      const tokens = input.query
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((t) => t.length >= 3);
+      if (tokens.length > 0) {
+        const partialDishes = await prisma.dish.findMany({
+          where: {
+            restaurant: {
+              city: { equals: targetCity, mode: 'insensitive' },
+              isOpen: true,
+            },
+            OR: tokens.map((tok) => ({
+              name: { contains: tok, mode: 'insensitive' },
+            })),
+          },
+          select: {
+            originalId: true,
+            name: true,
+            price: true,
+            vegType: true,
+            jainFriendly: true,
+            allergens: true,
+            restaurant: {
+              select: {
+                originalId: true,
+                name: true,
+                isOpen: true,
+                openingHours: true,
+              },
+            },
+          },
+          take: 15,
+        });
+        const compatiblePartials = partialDishes.filter(
+          (d) =>
+            checkRestaurantAvailability(
+              d.restaurant.isOpen,
+              d.restaurant.openingHours,
+              now,
+            ).available &&
+            evaluateDishPolicy(auth.profile, {
+              id: d.originalId,
+              name: d.name,
+              vegType: d.vegType as VegType,
+              jainFriendly: d.jainFriendly,
+              allergens: d.allergens,
+              price: d.price,
+            }).allowed,
+        );
+        if (compatiblePartials.length > 0) {
+          parts.push(
+            `No exact match for "${input.query}" in ${targetCity}. Closest policy-compatible dishes: ${compatiblePartials
+              .slice(0, 4)
+              .map(
+                (d) =>
+                  `${d.name} (${d.originalId}, ₹${d.price} at ${d.restaurant.name} ${d.restaurant.originalId})`,
+              )
+              .join('; ')}.`,
+          );
+        }
+      }
+    }
+    if (cuisines.length > 0) {
+      parts.push(
+        `Open cuisines in ${targetCity} with at least one policy-compatible dish: ${cuisines.join(', ')}. Use search_restaurants to verify specific safe dishes before claiming any dish is allergen-free.`,
+      );
+    }
+    searchHint = parts.length > 0 ? parts.join(' ') : null;
+  }
+
   return {
     city: targetCity,
     istTime: checkRestaurantAvailability(true, '00:00-24:00', now).currentIstTime,
@@ -280,6 +432,7 @@ export async function searchRestaurants(
     restaurants: limited,
     blockedByPolicyCount,
     allergenNotice: ALLERGEN_LIMITATION_NOTICE,
+    searchHint,
   };
 }
 

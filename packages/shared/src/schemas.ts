@@ -255,6 +255,7 @@ export const SearchRestaurantsOutputSchema = z.object({
   blockedByPolicyCount: z.number().int(),
   restaurants: z.array(RestaurantSummarySchema),
   allergenNotice: z.string(),
+  searchHint: z.string().nullable().optional(),
 });
 
 export const GetMenuInputSchema = z.object({

@@ -24,7 +24,7 @@ import {
   UpdateCartItemInputSchema,
   ViewCartInputSchema,
 } from '@twiggy/shared';
-import { tool } from 'ai';
+import { tool, type ToolSet } from 'ai';
 import { z } from 'zod';
 
 export interface ToolExecutionTrace {
@@ -42,7 +42,7 @@ export function createGenieTools(params: {
   auth: AuthContext;
   canPlaceOrderThisTurn: boolean;
   onToolTrace?: (trace: ToolExecutionTrace) => void;
-}) {
+}): ToolSet {
   const { auth, canPlaceOrderThisTurn, onToolTrace } = params;
 
   async function executeLogged<TArgs extends Record<string, unknown>, TResult>(
@@ -97,7 +97,7 @@ export function createGenieTools(params: {
     search_restaurants: tool({
       description:
         'Search restaurants and eligible dishes by city, cuisine, keyword, veg/jain compatibility, max price, min rating, max ETA, spice level, and excluded allergens.',
-      parameters: SearchRestaurantsInputSchema,
+      inputSchema: SearchRestaurantsInputSchema,
       execute: async (args, { toolCallId }) =>
         executeLogged(
           'search_restaurants',
@@ -121,7 +121,7 @@ export function createGenieTools(params: {
     get_menu: tool({
       description:
         'Retrieve full menu for a restaurant by its original ID (e.g. R001), including prices, diet flags, allergens, spice level, ETA, and user policy compatibility.',
-      parameters: GetMenuInputSchema,
+      inputSchema: GetMenuInputSchema,
       execute: async (args, { toolCallId }) =>
         executeLogged(
           'get_menu',
@@ -148,7 +148,7 @@ export function createGenieTools(params: {
     add_to_cart: tool({
       description:
         'Add a dish by dishId (e.g. D0001) and integer quantity (1-25) to the user cart. Enforces restaurant availability, diet, allergens, and budget.',
-      parameters: AddToCartInputSchema,
+      inputSchema: AddToCartInputSchema,
       execute: async (args, { toolCallId }) =>
         executeLogged(
           'add_to_cart',
@@ -163,7 +163,7 @@ export function createGenieTools(params: {
     update_cart_item: tool({
       description:
         'Change the quantity of an item already in the cart (quantity=0 removes the item). Useful for multi-turn edits like "make it two" or "remove the dosa".',
-      parameters: UpdateCartItemInputSchema,
+      inputSchema: UpdateCartItemInputSchema,
       execute: async (args, { toolCallId }) =>
         executeLogged(
           'update_cart_item',
@@ -178,7 +178,7 @@ export function createGenieTools(params: {
     clear_cart: tool({
       description:
         'Clear all items from the current active cart, e.g. when the user wants to switch restaurants.',
-      parameters: z.object({}),
+      inputSchema: z.object({}),
       execute: async (args, { toolCallId }) =>
         executeLogged(
           'clear_cart',
@@ -191,7 +191,7 @@ export function createGenieTools(params: {
 
     view_cart: tool({
       description: 'View the authenticated user active cart, subtotal, and estimated ETA.',
-      parameters: ViewCartInputSchema,
+      inputSchema: ViewCartInputSchema,
       execute: async (args, { toolCallId }) =>
         executeLogged(
           'view_cart',
@@ -208,7 +208,7 @@ export function createGenieTools(params: {
     preview_order: tool({
       description:
         'Validate the cart, calculate authoritative subtotal and ETA, and generate a short-lived server confirmationId before asking the user to confirm.',
-      parameters: PreviewOrderInputSchema,
+      inputSchema: PreviewOrderInputSchema,
       execute: async (args, { toolCallId }) =>
         executeLogged(
           'preview_order',
@@ -223,7 +223,7 @@ export function createGenieTools(params: {
     place_order: tool({
       description:
         'Place an order using a valid confirmationId from preview_order. Only succeeds after explicit user confirmation (and secondary approval if above ₹2,000).',
-      parameters: z.object({
+      inputSchema: z.object({
         confirmationId: z.string().trim().min(8),
       }),
       execute: async (args, { toolCallId }) =>
@@ -249,7 +249,7 @@ export function createGenieTools(params: {
     track_order: tool({
       description:
         'Track the authenticated user active or recent orders, including current status and lifecycle history.',
-      parameters: TrackOrderInputSchema,
+      inputSchema: TrackOrderInputSchema,
       execute: async (args, { toolCallId }) =>
         executeLogged(
           'track_order',
@@ -266,7 +266,7 @@ export function createGenieTools(params: {
     cancel_order: tool({
       description:
         'Cancel an authenticated user order if it is still in PLACED or ACCEPTED status.',
-      parameters: CancelOrderInputSchema,
+      inputSchema: CancelOrderInputSchema,
       execute: async (args, { toolCallId }) =>
         executeLogged(
           'cancel_order',
