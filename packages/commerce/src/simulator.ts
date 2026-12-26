@@ -1,7 +1,9 @@
-import { EventEmitter } from 'node:events';
 import { prisma } from '@twiggy/database';
-import { ORDER_LIFECYCLE_NEXT, type OrderOutput, type OrderStatus } from '@twiggy/shared';
+import { ORDER_LIFECYCLE_NEXT, type OrderStatus } from '@twiggy/shared';
+import { orderEvents, type OrderUpdateEvent } from './order-events.js';
 import { formatOrderOutput } from './order-service.js';
+
+export { orderEvents, type OrderUpdateEvent };
 
 const STATUS_NOTES: Record<OrderStatus, string> = {
   PLACED: 'Order placed and awaiting restaurant acceptance.',
@@ -11,20 +13,6 @@ const STATUS_NOTES: Record<OrderStatus, string> = {
   DELIVERED: 'Order delivered. Enjoy your meal!',
   CANCELLED: 'Order was cancelled.',
 };
-
-export interface OrderUpdateEvent {
-  userId: string;
-  order: OrderOutput;
-}
-
-class OrderLifecycleEmitter extends EventEmitter {
-  emitOrderUpdate(event: OrderUpdateEvent): void {
-    this.emit(`user:${event.userId}`, event.order);
-    this.emit(`order:${event.order.orderId}`, event.order);
-  }
-}
-
-export const orderEvents = new OrderLifecycleEmitter();
 
 function getStepDurationMs(): number {
   const raw = Number(process.env.ORDER_SIM_STEP_MS ?? 15000);

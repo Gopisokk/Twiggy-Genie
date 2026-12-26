@@ -93,6 +93,40 @@ export const AGENT_STATES = [
 ] as const;
 export type AgentState = (typeof AGENT_STATES)[number];
 
+export const SUPPORTED_LANGUAGES = [
+  'auto',
+  'english',
+  'hindi',
+  'hinglish',
+] as const;
+export type PreferredLanguage = (typeof SUPPORTED_LANGUAGES)[number];
+
+export const DETECTED_LANGUAGES = ['english', 'hindi', 'hinglish'] as const;
+export type DetectedLanguage = (typeof DETECTED_LANGUAGES)[number];
+
+export const MEAL_SLOTS = [
+  'morning',
+  'afternoon',
+  'evening',
+  'night',
+  'late_night',
+] as const;
+export type MealSlot = (typeof MEAL_SLOTS)[number];
+
+export const GROUP_ORDER_STATUSES = [
+  'OPEN',
+  'LOCKED',
+  'CHECKOUT_READY',
+  'PLACED',
+  'CANCELLED',
+  'EXPIRED',
+] as const;
+export type GroupOrderStatus = (typeof GROUP_ORDER_STATUSES)[number];
+
+export const DEFAULT_GROUP_ORDER_TTL_MINUTES = 120;
+export const MAX_GROUP_PARTICIPANTS = 20;
+export const MAX_GROUP_ITEM_QTY = 25;
+
 export function normalizeCityName(input: string): SupportedCity | null {
   const cleaned = input.trim().toLowerCase();
   const aliases: Record<string, SupportedCity> = {

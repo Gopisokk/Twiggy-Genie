@@ -32,6 +32,7 @@ export const ALLOWED_AGENT_TRANSITIONS: Record<AgentState, readonly AgentState[]
     'ERROR',
   ],
   SEARCHING: [
+    'UNDERSTANDING_REQUEST',
     'SELECTING',
     'CLARIFYING',
     'CART_EDITING',
@@ -40,6 +41,7 @@ export const ALLOWED_AGENT_TRANSITIONS: Record<AgentState, readonly AgentState[]
     'ERROR',
   ],
   SELECTING: [
+    'UNDERSTANDING_REQUEST',
     'CART_EDITING',
     'SEARCHING',
     'CLARIFYING',
@@ -48,6 +50,7 @@ export const ALLOWED_AGENT_TRANSITIONS: Record<AgentState, readonly AgentState[]
     'ERROR',
   ],
   CART_EDITING: [
+    'UNDERSTANDING_REQUEST',
     'CART_EDITING',
     'SEARCHING',
     'SELECTING',
@@ -57,6 +60,7 @@ export const ALLOWED_AGENT_TRANSITIONS: Record<AgentState, readonly AgentState[]
     'ERROR',
   ],
   PREVIEW_READY: [
+    'UNDERSTANDING_REQUEST',
     'AWAITING_CONFIRMATION',
     'AWAITING_HIGH_VALUE_APPROVAL',
     'CART_EDITING',

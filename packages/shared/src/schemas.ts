@@ -1,9 +1,12 @@
 import { z } from 'zod';
 import { normalizeAllergenList } from './allergens.js';
 import {
+  GROUP_ORDER_STATUSES,
+  MEAL_SLOTS,
   ORDER_STATUSES,
   SUPPORTED_CITIES,
   SUPPORTED_DIETS,
+  SUPPORTED_LANGUAGES,
   VEG_TYPES,
   normalizeCityName,
 } from './constants.js';
@@ -12,6 +15,9 @@ export const DietSchema = z.enum(SUPPORTED_DIETS);
 export const VegTypeSchema = z.enum(VEG_TYPES);
 export const CitySchema = z.enum(SUPPORTED_CITIES);
 export const OrderStatusSchema = z.enum(ORDER_STATUSES);
+export const PreferredLanguageSchema = z.enum(SUPPORTED_LANGUAGES);
+export const MealSlotSchema = z.enum(MEAL_SLOTS);
+export const GroupOrderStatusSchema = z.enum(GROUP_ORDER_STATUSES);
 
 export const RestaurantIdSchema = z
   .string()
@@ -123,6 +129,10 @@ export const ProfileUpdateSchema = z
     diet: DietSchema.optional(),
     allergens: NormalizedAllergensSchema.optional(),
     defaultBudget: z.number().int().positive().max(100000).nullable().optional(),
+    preferredLanguage: PreferredLanguageSchema.optional(),
+    memoryOptOut: z.boolean().optional(),
+    enableContextualRecommendations: z.boolean().optional(),
+    enableWeatherRecommendations: z.boolean().optional(),
   })
   .strict();
 
@@ -391,6 +401,7 @@ export const PlaceOrderInputSchema = z.object({
 });
 
 export const OrderStatusEventSchema = z.object({
+  seq: z.number().int().optional(),
   status: OrderStatusSchema,
   note: z.string(),
   timestamp: z.string(),
@@ -454,3 +465,69 @@ export type TrackOrderInput = z.infer<typeof TrackOrderInputSchema>;
 export type TrackOrderOutput = z.infer<typeof TrackOrderOutputSchema>;
 export type CancelOrderInput = z.infer<typeof CancelOrderInputSchema>;
 export type CancelOrderOutput = z.infer<typeof CancelOrderOutputSchema>;
+
+// ---------------------------------------------------------------------------
+// G2: Preference Memory Schemas
+// ---------------------------------------------------------------------------
+export const PreferenceKindSchema = z.enum([
+  'CUISINE',
+  'RESTAURANT',
+  'DISH',
+  'AVOID_RESTAURANT',
+  'AVOID_DISH',
+  'SPICE_LEVEL',
+  'BUDGET_RANGE',
+  'COMBO',
+  'TIME_PATTERN',
+  'EXPLICIT_NOTE',
+]);
+
+export const UpsertExplicitPreferenceSchema = z.object({
+  kind: PreferenceKindSchema,
+  key: z.string().trim().min(1).max(120),
+  label: z.string().trim().min(1).max(200),
+  value: z.record(z.unknown()).default({}),
+});
+
+// ---------------------------------------------------------------------------
+// Bonus 3: Group Ordering Schemas
+// ---------------------------------------------------------------------------
+export const CreateGroupOrderInputSchema = z.object({
+  title: z.string().trim().min(1).max(120).default('Group Food Order'),
+  restaurantId: RestaurantIdSchema.optional(),
+  ttlMinutes: z.number().int().min(10).max(720).default(120),
+  maxParticipants: z.number().int().min(2).max(20).default(20),
+});
+
+export const JoinGroupOrderInputSchema = z.object({
+  invitationToken: z.string().trim().min(8).max(256),
+  displayName: z.string().trim().min(1).max(60),
+  diet: DietSchema.default('veg'),
+  allergens: NormalizedAllergensSchema.default([]),
+});
+
+export const GroupAddItemInputSchema = z.object({
+  dishId: DishIdSchema,
+  quantity: z.number().int().min(1).max(25).default(1),
+  isShared: z.boolean().default(false),
+  sharedWithParticipantIds: z.array(z.string().min(1)).max(20).optional().default([]),
+  idempotencyKey: z.string().trim().min(4).max(120).optional(),
+});
+
+export const GroupUpdateItemInputSchema = z.object({
+  quantity: z.number().int().min(0).max(25),
+  isShared: z.boolean().optional(),
+  sharedWithParticipantIds: z.array(z.string().min(1)).max(20).optional(),
+});
+
+export const GroupModerateParticipantSchema = z.object({
+  participantId: z.string().trim().min(1),
+  action: z.enum(['REMOVE_PARTICIPANT', 'CLEAR_PARTICIPANT_ITEMS']),
+});
+
+export type UpsertExplicitPreferenceInput = z.infer<typeof UpsertExplicitPreferenceSchema>;
+export type CreateGroupOrderInput = z.infer<typeof CreateGroupOrderInputSchema>;
+export type JoinGroupOrderInput = z.infer<typeof JoinGroupOrderInputSchema>;
+export type GroupAddItemInput = z.infer<typeof GroupAddItemInputSchema>;
+export type GroupUpdateItemInput = z.infer<typeof GroupUpdateItemInputSchema>;
+export type GroupModerateParticipantInput = z.infer<typeof GroupModerateParticipantSchema>;

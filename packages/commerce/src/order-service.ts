@@ -3,6 +3,7 @@ import {
   ALLERGEN_LIMITATION_NOTICE,
   computeCartHash,
   evaluateCartPolicy,
+  evaluateDishPolicy,
   generateConfirmationId,
   generateOrderId,
   recordAuditEvent,
@@ -15,6 +16,7 @@ import {
   checkRestaurantAvailability,
   type CancelOrderInput,
   type CancelOrderOutput,
+  type DietType,
   type OrderOutput,
   type OrderStatus,
   type PlaceOrderInput,
@@ -28,6 +30,9 @@ import type { AuthContext } from './auth-service.js';
 import { formatCartOutput } from './cart-service.js';
 import { getDeliveryModelConfig } from './catalog-service.js';
 import { AppError } from './errors.js';
+import { formatGroupOrderView } from './group-order-service.js';
+import { groupOrderEvents, orderEvents } from './order-events.js';
+import { recomputeOrderDerivedPreferences } from './preference-service.js';
 
 function getConfirmationTtlMs(): number {
   const seconds = Number(
@@ -85,8 +90,9 @@ export function formatOrderOutput(order: OrderWithRelations): OrderOutput {
     deliveryCity: addrSnapshot.city ?? 'Unknown',
     deliveryAddress: addrSnapshot.address ?? null,
     history: [...order.history]
-      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+      .sort((a, b) => a.seq - b.seq || a.createdAt.getTime() - b.createdAt.getTime())
       .map((evt) => ({
+        seq: evt.seq,
         status: evt.status as OrderStatus,
         note: evt.note,
         timestamp: evt.createdAt.toISOString(),
@@ -316,7 +322,12 @@ export async function approveHighValueConfirmation(
     },
   });
 
-  if (!cart || cart.status !== 'ACTIVE' || cart.version !== confirmation.cartVersion || !cart.restaurant) {
+  if (
+    !cart ||
+    (cart.status !== 'ACTIVE' && cart.status !== 'GROUP_CHECKOUT') ||
+    cart.version !== confirmation.cartVersion ||
+    !cart.restaurant
+  ) {
     throw new AppError(
       'CART_MODIFIED',
       409,
@@ -461,7 +472,7 @@ export async function placeOrder(
       if (
         !cart ||
         cart.userId !== auth.userId ||
-        cart.status !== 'ACTIVE' ||
+        (cart.status !== 'ACTIVE' && cart.status !== 'GROUP_CHECKOUT') ||
         cart.items.length === 0 ||
         !cart.restaurant
       ) {
@@ -519,31 +530,79 @@ export async function placeOrder(
         );
       }
 
-      const policyEval = evaluateCartPolicy(
-        auth.profile,
-        cart.items.map((item) => ({
-          dish: {
-            id: item.dish.originalId,
-            name: item.dish.name,
-            vegType: item.dish.vegType as VegType,
-            jainFriendly: item.dish.jainFriendly,
-            allergens: item.dish.allergens,
-            price: item.dish.price,
+      if (cart.status === 'GROUP_CHECKOUT') {
+        const group = await tx.groupOrder.findFirst({
+          where: { confirmationId: confirmation.id, organizerId: auth.userId },
+          include: {
+            participants: true,
+            items: {
+              include: {
+                dish: true,
+                participant: true,
+              },
+            },
           },
-          quantity: item.quantity,
-        })),
-        { enforceProfileBudget: options.enforceBudget !== false },
-      );
-
-      if (!policyEval.allowed) {
-        const message =
-          policyEval.budgetReason ??
-          policyEval.itemViolations.flatMap((v) => v.reasons).join(' ');
-        throw new AppError(
-          policyEval.budgetViolation ? 'BUDGET_EXCEEDED' : 'POLICY_VIOLATION',
-          422,
-          message,
+        });
+        if (!group || group.revokedAt !== null || group.status === 'CANCELLED') {
+          throw new AppError('GROUP_REVOKED', 403, 'Associated group order is revoked or invalid.');
+        }
+        if (group.expiresAt.getTime() <= now.getTime()) {
+          throw new AppError('GROUP_EXPIRED', 410, 'Associated group order has expired.');
+        }
+        for (const gi of group.items) {
+          const consumers = gi.isShared
+            ? gi.sharedWithParticipantIds.length > 0
+              ? group.participants.filter((p) => gi.sharedWithParticipantIds.includes(p.id))
+              : group.participants
+            : [gi.participant];
+          for (const consumer of consumers) {
+            const check = evaluateDishPolicy(
+              { diet: consumer.diet as DietType, allergens: consumer.allergens },
+              {
+                id: gi.dish.originalId,
+                name: gi.dish.name,
+                vegType: gi.dish.vegType as VegType,
+                jainFriendly: gi.dish.jainFriendly,
+                allergens: gi.dish.allergens,
+                price: gi.dish.price,
+              },
+            );
+            if (!check.allowed) {
+              throw new AppError(
+                'GROUP_POLICY_CONFLICT',
+                422,
+                `${gi.dish.name} violates ${consumer.displayName}'s profile: ${check.reasons.join(' ')}`,
+              );
+            }
+          }
+        }
+      } else {
+        const policyEval = evaluateCartPolicy(
+          auth.profile,
+          cart.items.map((item) => ({
+            dish: {
+              id: item.dish.originalId,
+              name: item.dish.name,
+              vegType: item.dish.vegType as VegType,
+              jainFriendly: item.dish.jainFriendly,
+              allergens: item.dish.allergens,
+              price: item.dish.price,
+            },
+            quantity: item.quantity,
+          })),
+          { enforceProfileBudget: options.enforceBudget !== false },
         );
+
+        if (!policyEval.allowed) {
+          const message =
+            policyEval.budgetReason ??
+            policyEval.itemViolations.flatMap((v) => v.reasons).join(' ');
+          throw new AppError(
+            policyEval.budgetViolation ? 'BUDGET_EXCEEDED' : 'POLICY_VIOLATION',
+            422,
+            message,
+          );
+        }
       }
 
       if (
@@ -649,19 +708,72 @@ export async function placeOrder(
         },
       });
 
-      return order;
+      let updatedGroupView: ReturnType<typeof formatGroupOrderView> | null = null;
+      if (cart.status === 'GROUP_CHECKOUT') {
+        const matchingGroup = await tx.groupOrder.findFirst({
+          where: { confirmationId: confirmation.id, organizerId: auth.userId },
+        });
+        if (matchingGroup) {
+          await tx.groupOrder.update({
+            where: { id: matchingGroup.id },
+            data: {
+              status: 'PLACED',
+              placedOrderId: order.id,
+              version: { increment: 1 },
+            },
+          });
+          await tx.groupOrderEvent.create({
+            data: {
+              groupOrderId: matchingGroup.id,
+              actorId: auth.userId,
+              eventType: 'PLACED',
+              metadata: { orderId: order.id, subtotal: order.subtotal },
+            },
+          });
+          const fullGroup = await tx.groupOrder.findUniqueOrThrow({
+            where: { id: matchingGroup.id },
+            include: {
+              restaurant: true,
+              participants: { orderBy: { joinedAt: 'asc' } },
+              items: {
+                include: {
+                  dish: { include: { restaurant: true } },
+                  participant: true,
+                },
+                orderBy: { createdAt: 'asc' },
+              },
+              events: { orderBy: { seq: 'asc' } },
+            },
+          });
+          updatedGroupView = formatGroupOrderView(fullGroup);
+        }
+      }
+
+      return { order, updatedGroupView };
     },
   );
 
   await recordAuditEvent({
     userId: auth.userId,
     action: 'ORDER_PLACED',
-    resourceId: placed.id,
+    resourceId: placed.order.id,
     outcome: 'ALLOWED',
-    details: { subtotal: placed.subtotal, restaurantId: placed.restaurant.originalId },
+    details: {
+      subtotal: placed.order.subtotal,
+      restaurantId: placed.order.restaurant.originalId,
+    },
   });
 
-  return formatOrderOutput(placed);
+  const formatted = formatOrderOutput(placed.order);
+  orderEvents.emitOrderUpdate({ userId: auth.userId, order: formatted });
+  if (placed.updatedGroupView) {
+    groupOrderEvents.emitGroupUpdate(
+      placed.updatedGroupView.id,
+      placed.updatedGroupView,
+    );
+  }
+  void recomputeOrderDerivedPreferences(auth.userId).catch(() => {});
+  return formatted;
 }
 
 export async function trackOrder(
@@ -787,11 +899,60 @@ export async function cancelOrder(
     outcome: 'ALLOWED',
   });
 
+  const formattedCancelled = formatOrderOutput(updated);
+  orderEvents.emitOrderUpdate({ userId: auth.userId, order: formattedCancelled });
+
   return {
-    order: formatOrderOutput(updated),
+    order: formattedCancelled,
     cancelled: true,
     message: `Order ${updated.id} has been cancelled.`,
   };
+}
+
+export async function getMissedOrderEvents(
+  auth: AuthContext,
+  sinceSeq: number,
+  orderId?: string,
+): Promise<Array<{ seq: number; order: OrderOutput }>> {
+  if (orderId) {
+    const owned = await prisma.order.findFirst({
+      where: { id: orderId, userId: auth.userId },
+      select: { id: true },
+    });
+    if (!owned) {
+      throw new AppError(
+        'ORDER_NOT_FOUND',
+        404,
+        `Order "${orderId}" was not found for your account.`,
+      );
+    }
+  }
+
+  const events = await prisma.orderStatusEvent.findMany({
+    where: {
+      seq: { gt: sinceSeq },
+      order: {
+        userId: auth.userId,
+        ...(orderId ? { id: orderId } : {}),
+      },
+    },
+    orderBy: { seq: 'asc' },
+    take: 50,
+    include: {
+      order: {
+        include: {
+          restaurant: true,
+          items: { include: { dish: true } },
+          history: true,
+        },
+      },
+    },
+  });
+
+  return events.map((evt) => ({
+    seq: evt.seq,
+    order: formatOrderOutput(evt.order),
+  }));
 }
 
 export async function getLatestPendingConfirmation(

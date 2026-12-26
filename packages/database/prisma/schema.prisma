@@ -17,11 +17,14 @@ model User {
 
   profile       UserProfile?
   sessions      AuthSession[]
-  carts         Cart[]
-  orders        Order[]
-  confirmations OrderConfirmation[]
-  conversations Conversation[]
-  auditEvents   AuditEvent[]
+  carts          Cart[]
+  orders         Order[]
+  confirmations  OrderConfirmation[]
+  conversations  Conversation[]
+  auditEvents    AuditEvent[]
+  preferences    UserPreference[]
+  organizedGroupOrders GroupOrder[]     @relation("GroupOrganizer")
+  groupParticipations  GroupParticipant[]
 
   @@map("users")
 }
@@ -43,16 +46,20 @@ model AuthSession {
 }
 
 model UserProfile {
-  userId        String   @id @map("user_id")
-  name          String
-  address       String?
-  city          String
-  latitude      Float
-  longitude     Float
-  diet          String
-  allergens     String[]
-  defaultBudget Int?     @map("default_budget")
-  updatedAt     DateTime @updatedAt @map("updated_at")
+  userId                           String   @id @map("user_id")
+  name                             String
+  address                          String?
+  city                             String
+  latitude                         Float
+  longitude                        Float
+  diet                             String
+  allergens                        String[]
+  defaultBudget                    Int?     @map("default_budget")
+  preferredLanguage                String   @default("auto") @map("preferred_language")
+  memoryOptOut                     Boolean  @default(false) @map("memory_opt_out")
+  enableContextualRecommendations  Boolean  @default(true) @map("enable_contextual_recommendations")
+  enableWeatherRecommendations     Boolean  @default(true) @map("enable_weather_recommendations")
+  updatedAt                        DateTime @updatedAt @map("updated_at")
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -75,9 +82,10 @@ model Restaurant {
   createdAt    DateTime @default(now()) @map("created_at")
   updatedAt    DateTime @updatedAt @map("updated_at")
 
-  dishes Dish[]
-  carts  Cart[]
-  orders Order[]
+  dishes          Dish[]
+  carts           Cart[]
+  orders          Order[]
+  groupOrders     GroupOrder[]
 
   @@index([city])
   @@index([cuisine])
@@ -100,9 +108,10 @@ model Dish {
   createdAt    DateTime @default(now()) @map("created_at")
   updatedAt    DateTime @updatedAt @map("updated_at")
 
-  restaurant Restaurant  @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
-  cartItems  CartItem[]
-  orderItems OrderItem[]
+  restaurant     Restaurant      @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  cartItems      CartItem[]
+  orderItems     OrderItem[]
+  groupCartItems GroupCartItem[]
 
   @@index([restaurantId])
   @@index([vegType])
@@ -211,6 +220,7 @@ model OrderItem {
 
 model OrderStatusEvent {
   id        String   @id @default(cuid())
+  seq       Int      @default(autoincrement())
   orderId   String   @map("order_id")
   status    String
   note      String
@@ -219,6 +229,7 @@ model OrderStatusEvent {
   order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
 
   @@index([orderId, createdAt])
+  @@index([seq])
   @@map("order_status_events")
 }
 
@@ -266,4 +277,111 @@ model AuditEvent {
   @@index([userId, createdAt])
   @@index([action, outcome])
   @@map("audit_events")
+}
+
+model UserPreference {
+  id             String   @id @default(cuid())
+  userId         String   @map("user_id")
+  kind           String
+  key            String
+  label          String
+  valueJson      Json     @map("value_json")
+  source         String
+  confidence     Float    @default(1.0)
+  orderCount     Int      @default(0) @map("order_count")
+  lastObservedAt DateTime @default(now()) @map("last_observed_at")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, kind, key])
+  @@index([userId, source])
+  @@map("user_preferences")
+}
+
+model GroupOrder {
+  id                  String    @id
+  organizerId         String    @map("organizer_id")
+  title               String    @default("Group Food Order")
+  invitationTokenHash String    @unique @map("invitation_token_hash")
+  restaurantId        String?   @map("restaurant_id")
+  cartId              String?   @map("cart_id")
+  confirmationId      String?   @map("confirmation_id")
+  placedOrderId       String?   @map("placed_order_id")
+  status              String    @default("OPEN")
+  version             Int       @default(1)
+  maxParticipants     Int       @default(20) @map("max_participants")
+  expiresAt           DateTime  @map("expires_at")
+  revokedAt           DateTime? @map("revoked_at")
+  createdAt           DateTime  @default(now()) @map("created_at")
+  updatedAt           DateTime  @updatedAt @map("updated_at")
+
+  organizer    User               @relation("GroupOrganizer", fields: [organizerId], references: [id], onDelete: Cascade)
+  restaurant   Restaurant?        @relation(fields: [restaurantId], references: [id], onDelete: SetNull)
+  participants GroupParticipant[]
+  items        GroupCartItem[]
+  events       GroupOrderEvent[]
+
+  @@index([organizerId, status])
+  @@index([expiresAt])
+  @@map("group_orders")
+}
+
+model GroupParticipant {
+  id                    String   @id @default(cuid())
+  groupOrderId          String   @map("group_order_id")
+  userId                String?  @map("user_id")
+  guestSessionTokenHash String?  @unique @map("guest_session_token_hash")
+  displayName           String   @map("display_name")
+  diet                  String   @default("veg")
+  allergens             String[]
+  role                  String   @default("PARTICIPANT")
+  joinedAt              DateTime @default(now()) @map("joined_at")
+
+  groupOrder GroupOrder      @relation(fields: [groupOrderId], references: [id], onDelete: Cascade)
+  user       User?           @relation(fields: [userId], references: [id], onDelete: SetNull)
+  items      GroupCartItem[]
+
+  @@unique([groupOrderId, userId])
+  @@index([groupOrderId])
+  @@map("group_participants")
+}
+
+model GroupCartItem {
+  id                         String   @id @default(cuid())
+  groupOrderId               String   @map("group_order_id")
+  participantId              String   @map("participant_id")
+  dishId                     String   @map("dish_id")
+  quantity                   Int
+  unitPriceSnapshot          Int      @map("unit_price_snapshot")
+  isShared                   Boolean  @default(false) @map("is_shared")
+  sharedWithParticipantIds String[] @default([]) @map("shared_with_participant_ids")
+  idempotencyKey             String?  @map("idempotency_key")
+  createdAt                  DateTime @default(now()) @map("created_at")
+  updatedAt                  DateTime @updatedAt @map("updated_at")
+
+  groupOrder  GroupOrder       @relation(fields: [groupOrderId], references: [id], onDelete: Cascade)
+  participant GroupParticipant @relation(fields: [participantId], references: [id], onDelete: Cascade)
+  dish        Dish             @relation(fields: [dishId], references: [id], onDelete: Cascade)
+
+  @@unique([groupOrderId, participantId, dishId, isShared])
+  @@unique([groupOrderId, participantId, idempotencyKey])
+  @@index([groupOrderId])
+  @@map("group_cart_items")
+}
+
+model GroupOrderEvent {
+  id           String   @id @default(cuid())
+  seq          Int      @default(autoincrement())
+  groupOrderId String   @map("group_order_id")
+  actorId      String   @map("actor_id")
+  eventType    String   @map("event_type")
+  metadata     Json?
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  groupOrder GroupOrder @relation(fields: [groupOrderId], references: [id], onDelete: Cascade)
+
+  @@index([groupOrderId, seq])
+  @@map("group_order_events")
 }

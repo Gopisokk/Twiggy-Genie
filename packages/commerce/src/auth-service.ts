@@ -13,6 +13,7 @@ import {
   type DietType,
   type EvalTokenRequest,
   type LoginRequest,
+  type PreferredLanguage,
   type ProfileUpdate,
   type RegisterRequest,
 } from '@twiggy/shared';
@@ -35,6 +36,10 @@ export interface AuthContext {
     allergens: string[];
     defaultBudget: number | null;
     isCityCentreFallback: boolean;
+    preferredLanguage: PreferredLanguage;
+    memoryOptOut: boolean;
+    enableContextualRecommendations: boolean;
+    enableWeatherRecommendations: boolean;
   };
 }
 
@@ -56,6 +61,10 @@ function formatProfile(profile: UserProfile): AuthContext['profile'] {
     allergens: profile.allergens,
     defaultBudget: profile.defaultBudget,
     isCityCentreFallback: profile.address === null,
+    preferredLanguage: (profile.preferredLanguage as PreferredLanguage) ?? 'auto',
+    memoryOptOut: profile.memoryOptOut ?? false,
+    enableContextualRecommendations: profile.enableContextualRecommendations ?? true,
+    enableWeatherRecommendations: profile.enableWeatherRecommendations ?? true,
   };
 }
 
@@ -348,6 +357,15 @@ export async function updateUserProfile(
     }
   }
 
+  const checkoutCriticalChange =
+    patch.address !== undefined ||
+    patch.city !== undefined ||
+    patch.latitude !== undefined ||
+    patch.longitude !== undefined ||
+    patch.diet !== undefined ||
+    patch.allergens !== undefined ||
+    patch.defaultBudget !== undefined;
+
   const updated = await prisma.$transaction(async (tx) => {
     const saved = await tx.userProfile.update({
       where: { userId: auth.userId },
@@ -366,20 +384,30 @@ export async function updateUserProfile(
           patch.defaultBudget !== undefined
             ? patch.defaultBudget
             : current.defaultBudget,
+        preferredLanguage: patch.preferredLanguage ?? current.preferredLanguage,
+        memoryOptOut: patch.memoryOptOut ?? current.memoryOptOut,
+        enableContextualRecommendations:
+          patch.enableContextualRecommendations ??
+          current.enableContextualRecommendations,
+        enableWeatherRecommendations:
+          patch.enableWeatherRecommendations ??
+          current.enableWeatherRecommendations,
       },
     });
 
-    // Any profile change invalidates unconsumed confirmations so changed address/diet/allergens
-    // can never be silently used under an older preview.
-    await tx.orderConfirmation.updateMany({
-      where: {
-        userId: auth.userId,
-        consumedAt: null,
-      },
-      data: {
-        expiresAt: new Date(0),
-      },
-    });
+    // Any delivery/diet/allergen/budget profile change invalidates unconsumed confirmations so
+    // changed address/diet/allergens can never be silently used under an older preview.
+    if (checkoutCriticalChange) {
+      await tx.orderConfirmation.updateMany({
+        where: {
+          userId: auth.userId,
+          consumedAt: null,
+        },
+        data: {
+          expiresAt: new Date(0),
+        },
+      });
+    }
 
     return saved;
   });
