@@ -1249,6 +1249,24 @@ export default function GenieChatPage() {
                   Discard
                 </button>
               </div>
+              {voice.voiceModeNotice && (
+                <p className="mt-1 text-[11px] text-brand-700">
+                  {voice.voiceModeNotice}
+                </p>
+              )}
+              {voice.serverRecording && (
+                <div className="mt-1.5 flex items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="danger"
+                    onClick={voice.stopServerRecording}
+                  >
+                    <MicOff className="h-3.5 w-3.5" />
+                    Stop &amp; Transcribe
+                  </Button>
+                </div>
+              )}
               {voice.interimTranscript && (
                 <p className="mt-1 text-xs italic text-ink-500">
                   Hearing: “{voice.interimTranscript}”
@@ -1287,19 +1305,30 @@ export default function GenieChatPage() {
             <Button
               type="button"
               size="icon"
-              variant={voice.listening ? 'danger' : 'outline'}
+              variant={voice.listening || voice.serverRecording ? 'danger' : 'outline'}
+              disabled={voice.transcribingServer}
               onClick={() =>
-                voice.listening ? voice.stopListening() : void voice.startListening()
+                voice.listening
+                  ? voice.stopListening()
+                  : voice.serverRecording
+                    ? voice.stopServerRecording()
+                    : void voice.startListening()
               }
               title={
-                voice.recognitionSupported
-                  ? voice.listening
+                voice.serverRecording
+                  ? 'Stop recording & transcribe via backend STT'
+                  : voice.listening
                     ? 'Stop recording'
-                    : 'Voice ordering (mic)'
-                  : 'Voice status & fallback'
+                    : voice.serverSttAvailable
+                      ? `Voice ordering (auto-uses backend ${voice.serverSttProvider ?? 'Whisper'} STT if browser fails)`
+                      : voice.recognitionSupported
+                        ? 'Voice ordering (mic)'
+                        : 'Voice status & fallback'
               }
             >
-              {voice.listening ? (
+              {voice.transcribingServer ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : voice.listening || voice.serverRecording ? (
                 <MicOff className="h-4 w-4" />
               ) : (
                 <Mic className="h-4 w-4" />

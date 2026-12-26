@@ -155,9 +155,78 @@ export async function registerFeatureRoutes(app: FastifyInstance): Promise<void>
     };
   });
 
-  // Bonus 1: Optional Server-Side Speech-to-Text fallback (zero paid deps added).
-  // Only executes when STT_API_URL (e.g. self-hosted Whisper) or STT_PROVIDER=groq + GROQ_API_KEY
-  // is explicitly configured. Preserves Hindi/Devanagari verbatim without forced translation.
+  // Bonus 1: Live availability check for backend Speech-to-Text fallback
+  app.get('/api/voice/status', async () => {
+    const sttApiUrl = process.env.STT_API_URL?.trim();
+    const sttProvider = (process.env.STT_PROVIDER ?? '').trim().toLowerCase();
+    const groqKey = process.env.GROQ_API_KEY?.trim();
+    const geminiKey =
+      process.env.GEMINI_API_KEY?.trim() ||
+      process.env.GOOGLE_GENERATIVE_AI_API_KEY?.trim();
+
+    if (sttApiUrl) {
+      try {
+        const parsed = new URL(sttApiUrl);
+        const healthUrl = `${parsed.origin}/health`;
+        const res = await fetch(healthUrl, { signal: AbortSignal.timeout(1200) });
+        if (res.ok) {
+          const data = (await res.json().catch(() => ({}))) as {
+            provider?: string;
+            model?: string;
+          };
+          return {
+            serverSttAvailable: true,
+            provider: data.provider ?? 'local-whisper',
+            model: data.model ?? process.env.STT_MODEL ?? 'whisper',
+            supportedLocales: ['en-IN', 'hi-IN'],
+          };
+        }
+      } catch {
+        // Endpoint configured but currently unreachable; report honestly as unavailable
+      }
+      return {
+        serverSttAvailable: false,
+        provider: 'configured-offline',
+        model: null,
+        supportedLocales: ['en-IN', 'hi-IN'],
+      };
+    }
+
+    if (sttProvider === 'groq' && groqKey) {
+      return {
+        serverSttAvailable: true,
+        provider: 'groq',
+        model: process.env.STT_MODEL?.trim() || 'whisper-large-v3-turbo',
+        supportedLocales: ['en-IN', 'hi-IN'],
+      };
+    }
+
+    if (sttProvider === 'gemini' && geminiKey) {
+      return {
+        serverSttAvailable: true,
+        provider: 'gemini',
+        model:
+          process.env.STT_GEMINI_MODEL?.trim() ||
+          process.env.GEMINI_MODEL?.trim() ||
+          'gemini-2.5-flash',
+        supportedLocales: ['en-IN', 'hi-IN'],
+      };
+    }
+
+    return {
+      serverSttAvailable: false,
+      provider: null,
+      model: null,
+      supportedLocales: ['en-IN', 'hi-IN'],
+    };
+  });
+
+  // Bonus 1: Server-Side Speech-to-Text fallback (zero paid deps added).
+  // Supports:
+  //   1) STT_API_URL (e.g. local scripts/local-stt-server.py running faster-whisper offline)
+  //   2) STT_PROVIDER=groq + GROQ_API_KEY
+  //   3) STT_PROVIDER=gemini + GEMINI_API_KEY (native inline audio transcription)
+  // Always preserves spoken Hindi/Devanagari & Hinglish verbatim without forced translation.
   app.post('/api/voice/transcribe', async (request, reply) => {
     const auth = await requireAuth(request);
     const body = z
@@ -172,9 +241,97 @@ export async function registerFeatureRoutes(app: FastifyInstance): Promise<void>
       })
       .parse(request.body ?? {});
 
+    const audioBuffer = Buffer.from(body.audioBase64, 'base64');
+    if (audioBuffer.length === 0 || audioBuffer.length > 5 * 1024 * 1024) {
+      throw new AppError(
+        'INVALID_AUDIO_SIZE',
+        400,
+        'Audio clip must be non-empty and under 5 MB.',
+      );
+    }
+
     const sttApiUrl = process.env.STT_API_URL?.trim();
     const sttProvider = (process.env.STT_PROVIDER ?? '').trim().toLowerCase();
     const groqKey = process.env.GROQ_API_KEY?.trim();
+    const geminiKey =
+      process.env.GEMINI_API_KEY?.trim() ||
+      process.env.GOOGLE_GENERATIVE_AI_API_KEY?.trim();
+    const effectiveLang = body.language ?? auth.profile.preferredLanguage;
+    const timeoutMs = Number(process.env.STT_TIMEOUT_MS ?? 25000);
+
+    // Optional native Gemini inline audio transcription (only when explicitly enabled via STT_PROVIDER=gemini)
+    if (!sttApiUrl && sttProvider === 'gemini' && geminiKey) {
+      const modelName =
+        process.env.STT_GEMINI_MODEL?.trim() ||
+        process.env.GEMINI_MODEL?.trim() ||
+        'gemini-2.5-flash';
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`;
+      const instruction =
+        effectiveLang === 'hindi'
+          ? 'Transcribe this spoken audio verbatim in Hindi Devanagari script. Do NOT translate or answer the request. Output only the exact spoken words.'
+          : effectiveLang === 'hinglish'
+            ? 'Transcribe this spoken English/Hindi/Hinglish food order verbatim without translating or answering. Output only the exact spoken words.'
+            : 'Transcribe this spoken audio verbatim without translating or answering. Output only the exact spoken words.';
+
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': geminiKey,
+        },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { text: instruction },
+                {
+                  inlineData: {
+                    mimeType: body.mimeType.split(';')[0] ?? 'audio/webm',
+                    data: body.audioBase64,
+                  },
+                },
+              ],
+            },
+          ],
+          generationConfig: { temperature: 0 },
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+
+      if (res.status === 429) {
+        return reply.status(429).send({
+          error: 'STT_QUOTA_EXCEEDED',
+          message: 'Gemini speech-to-text quota reached. Use local Whisper STT (scripts/local-stt-server.py) or type manually.',
+        });
+      }
+      if (!res.ok) {
+        return reply.status(502).send({
+          error: 'STT_PROVIDER_ERROR',
+          message: 'Gemini speech-to-text failed. Please retry or type manually.',
+        });
+      }
+
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const transcript =
+        data.candidates?.[0]?.content?.parts
+          ?.map((p) => p.text ?? '')
+          .join(' ')
+          .trim() ?? '';
+      const constraints = extractNormalizedFoodConstraints(transcript);
+      const approvalSafety = evaluateVoiceTranscriptApproval(transcript);
+      return {
+        transcript,
+        detectedLanguage: constraints.detectedLanguage,
+        voiceLocale: getVoiceRecognitionLocale(
+          effectiveLang === 'auto' ? constraints.detectedLanguage : effectiveLang,
+        ),
+        constraints,
+        approvalSafety,
+        provider: 'gemini',
+      };
+    }
 
     let targetUrl: string | null = null;
     let bearerKey: string | null = process.env.STT_API_KEY?.trim() || null;
@@ -192,23 +349,13 @@ export async function registerFeatureRoutes(app: FastifyInstance): Promise<void>
       throw new AppError(
         'STT_UNCONFIGURED',
         503,
-        'Server-side speech-to-text fallback is not configured on this server. Configure STT_API_URL (e.g. self-hosted Whisper) or STT_PROVIDER=groq with GROQ_API_KEY in .env, use Chrome/Edge for browser dictation, or edit your message manually.',
+        'Server-side speech-to-text fallback is not configured on this server. Configure STT_API_URL (e.g. local scripts/local-stt-server.py) or STT_PROVIDER=groq/gemini in .env, use Chrome/Edge for browser dictation, or edit your message manually.',
         {
           supportedLocales: ['en-IN', 'hi-IN'],
         },
       );
     }
 
-    const audioBuffer = Buffer.from(body.audioBase64, 'base64');
-    if (audioBuffer.length === 0 || audioBuffer.length > 5 * 1024 * 1024) {
-      throw new AppError(
-        'INVALID_AUDIO_SIZE',
-        400,
-        'Audio clip must be non-empty and under 5 MB.',
-      );
-    }
-
-    const effectiveLang = body.language ?? auth.profile.preferredLanguage;
     const ext = body.mimeType.includes('ogg')
       ? 'ogg'
       : body.mimeType.includes('wav')
@@ -220,7 +367,7 @@ export async function registerFeatureRoutes(app: FastifyInstance): Promise<void>
     const form = new FormData();
     form.append(
       'file',
-      new Blob([audioBuffer], { type: body.mimeType }),
+      new Blob([audioBuffer], { type: body.mimeType.split(';')[0] ?? body.mimeType }),
       `voice-clip.${ext}`,
     );
     form.append('model', modelName);
@@ -236,13 +383,20 @@ export async function registerFeatureRoutes(app: FastifyInstance): Promise<void>
       headers.Authorization = `Bearer ${bearerKey}`;
     }
 
-    const timeoutMs = Number(process.env.STT_TIMEOUT_MS ?? 15000);
-    const res = await fetch(targetUrl, {
-      method: 'POST',
-      headers,
-      body: form,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    let res: Response;
+    try {
+      res = await fetch(targetUrl, {
+        method: 'POST',
+        headers,
+        body: form,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch {
+      return reply.status(503).send({
+        error: 'STT_UNAVAILABLE',
+        message: 'Local or configured speech-to-text server could not be reached. Please start scripts/local-stt-server.py or type manually.',
+      });
+    }
 
     if (!res.ok) {
       return reply.status(502).send({

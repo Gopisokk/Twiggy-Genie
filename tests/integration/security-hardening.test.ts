@@ -253,9 +253,16 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
     }
     expect(hit429).toBe(true);
 
-    // Unconfigured server-side STT returns honest 503 STT_UNCONFIGURED
+    // Unconfigured server-side STT returns honest false on /api/voice/status & 503 STT_UNCONFIGURED on transcribe
     delete process.env.STT_API_URL;
     delete process.env.STT_PROVIDER;
+    const statusUnconfigured = await fetch(`${baseUrl}/api/voice/status`);
+    expect(statusUnconfigured.status).toBe(200);
+    expect((await statusUnconfigured.json()) as { serverSttAvailable: boolean }).toMatchObject({
+      serverSttAvailable: false,
+      provider: null,
+    });
+
     const sttRes = await fetch(`${baseUrl}/api/voice/transcribe`, {
       method: 'POST',
       headers: {
@@ -272,11 +279,49 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
     const sttJson = (await sttRes.json()) as { error?: string };
     expect(sttJson.error).toBe('STT_UNCONFIGURED');
 
-    // Configured STT server: verifies Hindi Devanagari preservation, Hinglish, English & voice safety gate
+    // Configured but unreachable STT endpoint reports offline honestly and returns 503 STT_UNAVAILABLE
+    process.env.STT_API_URL = 'http://127.0.0.1:1/audio/transcriptions';
+    try {
+      const statusOffline = await fetch(`${baseUrl}/api/voice/status`);
+      expect(statusOffline.status).toBe(200);
+      expect((await statusOffline.json()) as { serverSttAvailable: boolean; provider: string }).toMatchObject({
+        serverSttAvailable: false,
+        provider: 'configured-offline',
+      });
+      const deadRes = await fetch(`${baseUrl}/api/voice/transcribe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          audioBase64: Buffer.from('mock-audio-bytes-dead-port-check').toString('base64'),
+          mimeType: 'audio/webm',
+          language: 'english',
+        }),
+      });
+      expect(deadRes.status).toBe(503);
+      expect(((await deadRes.json()) as { error?: string }).error).toBe('STT_UNAVAILABLE');
+    } finally {
+      delete process.env.STT_API_URL;
+    }
+
+    // Configured STT server: verifies /api/voice/status health, Hindi Devanagari preservation, Hinglish, English & voice safety gate
     const { createServer } = await import('node:http');
     let nextTranscript = 'मुझे बिना मूंगफली का तीखा पनीर खाना चाहिए';
     let lastLanguageField = '';
     const sttMock = createServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'ok',
+            provider: 'local-faster-whisper',
+            model: 'small',
+          }),
+        );
+        return;
+      }
       const chunks: Buffer[] = [];
       req.on('data', (c: Buffer) => chunks.push(c));
       req.on('end', () => {
@@ -291,6 +336,14 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
     const sttAddr = sttMock.address() as { port: number };
     process.env.STT_API_URL = `http://127.0.0.1:${sttAddr.port}/audio/transcriptions`;
     try {
+      const statusOk = await fetch(`${baseUrl}/api/voice/status`);
+      expect(statusOk.status).toBe(200);
+      expect(await statusOk.json()).toMatchObject({
+        serverSttAvailable: true,
+        provider: 'local-faster-whisper',
+        model: 'small',
+      });
+
       const hindiRes = await fetch(`${baseUrl}/api/voice/transcribe`, {
         method: 'POST',
         headers: {
