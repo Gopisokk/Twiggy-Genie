@@ -105,6 +105,24 @@ async function auditCatalogInjectionIfDetected(
   }
 }
 
+function normalizeIngredientExclusions(items: readonly string[] = []): string[] {
+  return [...new Set(items.map((x) => x.trim().toLowerCase()).filter(Boolean))];
+}
+
+function matchesExcludedIngredients(
+  dishName: string,
+  excludedIngredients: readonly string[],
+): string | null {
+  if (excludedIngredients.length === 0) return null;
+  const lower = dishName.toLowerCase();
+  for (const term of excludedIngredients) {
+    if (term.length >= 2 && lower.includes(term)) {
+      return term;
+    }
+  }
+  return null;
+}
+
 export async function searchRestaurants(
   auth: AuthContext,
   input: SearchRestaurantsInput,
@@ -112,6 +130,7 @@ export async function searchRestaurants(
 ): Promise<SearchRestaurantsOutput & { blockedByPolicyCount: number }> {
   const targetCity = input.city ?? auth.profile.city;
   const extraExcluded = normalizeAllergenList(input.excludeAllergens ?? []);
+  const excludedIngredients = normalizeIngredientExclusions(input.excludeIngredients);
   const deliveryCfg = getDeliveryModelConfig();
 
   const dishWhere: Record<string, unknown> = {};
@@ -215,6 +234,10 @@ export async function searchRestaurants(
 
       if (!summary.policyCompatible) {
         blockedByPolicyCount += 1;
+        continue;
+      }
+
+      if (matchesExcludedIngredients(dish.name, excludedIngredients)) {
         continue;
       }
 
@@ -331,27 +354,69 @@ export async function searchRestaurants(
             name: true,
             vegType: true,
             jainFriendly: true,
+            spiceLevel: true,
             allergens: true,
             price: true,
+            prepMinutes: true,
           },
         },
       },
-      take: 40,
+      take: 60,
     });
+    const dishFitsActiveFilters = (
+      dish: {
+        originalId: string;
+        name: string;
+        vegType: string;
+        jainFriendly: boolean;
+        spiceLevel: number;
+        allergens: string[];
+        price: number;
+        prepMinutes: number;
+      },
+      rest: { latitude: number; longitude: number },
+    ) => {
+      if (input.vegOnly && dish.vegType !== 'veg') return false;
+      if (input.jainFriendly && (dish.vegType !== 'veg' || !dish.jainFriendly)) return false;
+      if (input.maxDishPrice !== undefined && dish.price > input.maxDishPrice) return false;
+      if (input.minSpiceLevel !== undefined && dish.spiceLevel < input.minSpiceLevel) return false;
+      if (input.maxSpiceLevel !== undefined && dish.spiceLevel > input.maxSpiceLevel) return false;
+      if (matchesExcludedIngredients(dish.name, excludedIngredients)) return false;
+      if (
+        !evaluateDishPolicy(
+          auth.profile,
+          {
+            id: dish.originalId,
+            name: dish.name,
+            vegType: dish.vegType as VegType,
+            jainFriendly: dish.jainFriendly,
+            allergens: dish.allergens,
+            price: dish.price,
+          },
+          extraExcluded,
+        ).allowed
+      ) {
+        return false;
+      }
+      if (input.maxEtaMinutes !== undefined) {
+        const eta = calculateEtaMinutes({
+          prepMinutes: dish.prepMinutes,
+          restaurantLat: rest.latitude,
+          restaurantLng: rest.longitude,
+          deliveryLat: auth.profile.latitude,
+          deliveryLng: auth.profile.longitude,
+          speedKmh: deliveryCfg.speedKmh,
+          dispatchOverheadMinutes: deliveryCfg.dispatchOverheadMinutes,
+        }).totalEtaMinutes;
+        if (eta > input.maxEtaMinutes) return false;
+      }
+      return true;
+    };
+
     const openNowCatalog = cityCatalog.filter(
       (c) =>
         checkRestaurantAvailability(c.isOpen, c.openingHours, now).available &&
-        c.dishes.some(
-          (d) =>
-            evaluateDishPolicy(auth.profile, {
-              id: d.originalId,
-              name: d.name,
-              vegType: d.vegType as VegType,
-              jainFriendly: d.jainFriendly,
-              allergens: d.allergens,
-              price: d.price,
-            }).allowed,
-        ),
+        c.dishes.some((d) => dishFitsActiveFilters(d, c)),
     );
     const cuisines = Array.from(new Set(openNowCatalog.map((c) => c.cuisine))).sort();
     if (input.query) {
@@ -376,17 +441,21 @@ export async function searchRestaurants(
             price: true,
             vegType: true,
             jainFriendly: true,
+            spiceLevel: true,
             allergens: true,
+            prepMinutes: true,
             restaurant: {
               select: {
                 originalId: true,
                 name: true,
                 isOpen: true,
                 openingHours: true,
+                latitude: true,
+                longitude: true,
               },
             },
           },
-          take: 15,
+          take: 25,
         });
         const compatiblePartials = partialDishes.filter(
           (d) =>
@@ -394,19 +463,11 @@ export async function searchRestaurants(
               d.restaurant.isOpen,
               d.restaurant.openingHours,
               now,
-            ).available &&
-            evaluateDishPolicy(auth.profile, {
-              id: d.originalId,
-              name: d.name,
-              vegType: d.vegType as VegType,
-              jainFriendly: d.jainFriendly,
-              allergens: d.allergens,
-              price: d.price,
-            }).allowed,
+            ).available && dishFitsActiveFilters(d, d.restaurant),
         );
         if (compatiblePartials.length > 0) {
           parts.push(
-            `No exact match for "${input.query}" in ${targetCity}. Closest policy-compatible dishes: ${compatiblePartials
+            `No exact match for "${input.query}" in ${targetCity}. Closest policy-compatible dishes matching all active constraints: ${compatiblePartials
               .slice(0, 4)
               .map(
                 (d) =>
@@ -417,9 +478,18 @@ export async function searchRestaurants(
         }
       }
     }
+    const activeConstraints: string[] = [];
+    if (input.maxDishPrice !== undefined) activeConstraints.push(`price <= ₹${input.maxDishPrice}`);
+    if (input.maxEtaMinutes !== undefined) activeConstraints.push(`ETA <= ${input.maxEtaMinutes} min`);
+    if (excludedIngredients.length > 0) activeConstraints.push(`excluding ${excludedIngredients.join(', ')}`);
+    if (extraExcluded.length > 0) activeConstraints.push(`no allergens ${extraExcluded.join(', ')}`);
     if (cuisines.length > 0) {
       parts.push(
-        `Open cuisines in ${targetCity} with at least one policy-compatible dish: ${cuisines.join(', ')}. Use search_restaurants to verify specific safe dishes before claiming any dish is allergen-free.`,
+        `Open cuisines in ${targetCity} with at least one dish satisfying all active filters${activeConstraints.length ? ` (${activeConstraints.join('; ')})` : ''}: ${cuisines.join(', ')}. Use search_restaurants to verify specific safe dishes before claiming any dish is allergen-free.`,
+      );
+    } else if (activeConstraints.length > 0 || input.cuisine || input.query) {
+      parts.push(
+        `No open alternative dishes in ${targetCity} satisfy all active constraints${activeConstraints.length ? ` (${activeConstraints.join('; ')})` : ''}. Ask the user which constraint they would like to relax (budget, ETA, spice level, or cuisine).`,
       );
     }
     searchHint = parts.length > 0 ? parts.join(' ') : null;
@@ -459,6 +529,7 @@ export async function getRestaurantMenu(
   }
 
   const extraExcluded = normalizeAllergenList(input.excludeAllergens ?? []);
+  const excludedIngredients = normalizeIngredientExclusions(input.excludeIngredients);
   const dishWhere: Record<string, unknown> = {
     restaurantId: restaurant.id,
   };
@@ -500,9 +571,18 @@ export async function getRestaurantMenu(
 
   await auditCatalogInjectionIfDetected(auth.userId, restaurant);
 
-  let dishSummaries = dishes.map((dish) =>
-    buildDishSummary(auth, dish, restaurant, extraExcluded),
-  );
+  let dishSummaries = dishes.map((dish) => {
+    const base = buildDishSummary(auth, dish, restaurant, extraExcluded);
+    const dislikedTerm = matchesExcludedIngredients(dish.name, excludedIngredients);
+    if (dislikedTerm && base.policyCompatible) {
+      return {
+        ...base,
+        policyCompatible: false,
+        policyBlockReason: `Excluded ingredient preference: "${dish.name}" matches "${dislikedTerm}".`,
+      };
+    }
+    return base;
+  });
 
   if (input.onlyEligibleForUser) {
     dishSummaries = dishSummaries.filter((d) => d.policyCompatible);

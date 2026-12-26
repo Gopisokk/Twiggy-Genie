@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { normalizeAllergenList } from './allergens.js';
 import {
+  COORDINATE_SOURCES,
   GROUP_ORDER_STATUSES,
   MEAL_SLOTS,
   ORDER_STATUSES,
@@ -17,6 +18,7 @@ export const CitySchema = z.enum(SUPPORTED_CITIES);
 export const OrderStatusSchema = z.enum(ORDER_STATUSES);
 export const PreferredLanguageSchema = z.enum(SUPPORTED_LANGUAGES);
 export const MealSlotSchema = z.enum(MEAL_SLOTS);
+export const CoordinateSourceSchema = z.enum(COORDINATE_SOURCES);
 export const GroupOrderStatusSchema = z.enum(GROUP_ORDER_STATUSES);
 
 export const RestaurantIdSchema = z
@@ -101,18 +103,23 @@ export const IntentDatasetSchema = z.object({
 // ---------------------------------------------------------------------------
 // Auth & Profile Schemas
 // ---------------------------------------------------------------------------
-export const RegisterRequestSchema = z.object({
-  email: z.string().trim().email().max(255),
-  password: z.string().min(8).max(128),
-  name: z.string().trim().min(1).max(100),
-  city: FlexibleCitySchema,
-  address: z.string().trim().min(3).max(300).optional(),
-  latitude: z.number().min(-90).max(90).optional(),
-  longitude: z.number().min(-180).max(180).optional(),
-  diet: DietSchema.default('veg'),
-  allergens: NormalizedAllergensSchema,
-  defaultBudget: z.number().int().positive().max(100000).nullable().optional(),
-});
+export const RegisterRequestSchema = z
+  .object({
+    email: z.string().trim().email().max(255),
+    password: z.string().min(8).max(128),
+    name: z.string().trim().min(1).max(100),
+    city: FlexibleCitySchema,
+    address: z.string().trim().min(3).max(300).optional(),
+    latitude: z.number().min(-90).max(90).optional(),
+    longitude: z.number().min(-180).max(180).optional(),
+    diet: DietSchema.default('veg'),
+    allergens: NormalizedAllergensSchema,
+    defaultBudget: z.number().int().positive().max(100000).nullable().optional(),
+  })
+  .refine(
+    (d) => (d.latitude === undefined) === (d.longitude === undefined),
+    'Both latitude and longitude must be provided together.',
+  );
 
 export const LoginRequestSchema = z.object({
   email: z.string().trim().email().max(255),
@@ -124,8 +131,8 @@ export const ProfileUpdateSchema = z
     name: z.string().trim().min(1).max(100).optional(),
     address: z.string().trim().min(3).max(300).nullable().optional(),
     city: FlexibleCitySchema.optional(),
-    latitude: z.number().min(-90).max(90).optional(),
-    longitude: z.number().min(-180).max(180).optional(),
+    latitude: z.number().min(-90).max(90).nullable().optional(),
+    longitude: z.number().min(-180).max(180).nullable().optional(),
     diet: DietSchema.optional(),
     allergens: NormalizedAllergensSchema.optional(),
     defaultBudget: z.number().int().positive().max(100000).nullable().optional(),
@@ -134,7 +141,11 @@ export const ProfileUpdateSchema = z
     enableContextualRecommendations: z.boolean().optional(),
     enableWeatherRecommendations: z.boolean().optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (d) => (d.latitude === undefined) === (d.longitude === undefined),
+    'Both latitude and longitude must be provided together.',
+  );
 
 export const EvalTokenRequestSchema = z
   .object({
@@ -195,6 +206,13 @@ export const SearchRestaurantsInputSchema = z.object({
     .array(z.string().trim().min(1))
     .optional()
     .describe('Additional allergens to exclude beyond the user profile allergens.'),
+  excludeIngredients: z
+    .array(z.string().trim().min(1).max(60))
+    .max(15)
+    .optional()
+    .describe(
+      'Request-scoped disliked ingredients or dish terms to exclude (e.g. chicken, paneer, mushroom) without modifying the user allergy profile.',
+    ),
   minSpiceLevel: z
     .number()
     .int()
@@ -280,6 +298,7 @@ export const GetMenuInputSchema = z.object({
   minSpiceLevel: z.number().int().min(0).max(5).optional(),
   maxSpiceLevel: z.number().int().min(0).max(5).optional(),
   excludeAllergens: z.array(z.string().trim().min(1)).optional(),
+  excludeIngredients: z.array(z.string().trim().min(1).max(60)).max(15).optional(),
   onlyEligibleForUser: z
     .boolean()
     .optional()
@@ -383,6 +402,10 @@ export const PreviewOrderOutputSchema = z.object({
     lat: z.number(),
     lng: z.number(),
     isCityCentreFallback: z.boolean(),
+    coordinateSource: CoordinateSourceSchema.optional(),
+    etaAccuracy: z
+      .enum(['approximate_city_centre', 'custom_coordinates', 'geocoded_address'])
+      .optional(),
   }),
   requiresHighValueApproval: z.boolean(),
   highValueThresholdInr: z.number().int(),

@@ -9,7 +9,9 @@ import {
 import {
   DEFAULT_AUTH_TOKEN_TTL_HOURS,
   getCityCentre,
+  haversineDistanceKm,
   normalizeAllergenList,
+  type CoordinateSource,
   type DietType,
   type EvalTokenRequest,
   type LoginRequest,
@@ -19,6 +21,11 @@ import {
 } from '@twiggy/shared';
 import { randomUUID } from 'node:crypto';
 import { AppError } from './errors.js';
+
+export type EtaAccuracy =
+  | 'approximate_city_centre'
+  | 'custom_coordinates'
+  | 'geocoded_address';
 
 export interface AuthContext {
   userId: string;
@@ -32,6 +39,8 @@ export interface AuthContext {
     city: string;
     latitude: number;
     longitude: number;
+    coordinateSource: CoordinateSource;
+    etaAccuracy: EtaAccuracy;
     diet: DietType;
     allergens: string[];
     defaultBudget: number | null;
@@ -43,6 +52,87 @@ export interface AuthContext {
   };
 }
 
+const MAX_GEOCODE_DISTANCE_FROM_CITY_KM = 80;
+
+function etaAccuracyForSource(source: CoordinateSource): EtaAccuracy {
+  if (source === 'USER_PROVIDED') return 'custom_coordinates';
+  if (source === 'GEOCODED') return 'geocoded_address';
+  return 'approximate_city_centre';
+}
+
+/**
+ * Optional server-side geocoder used ONLY when GEOCODER_API_URL is explicitly configured.
+ * Supports Nominatim-compatible JSON responses ([{ lat, lon }]) or { lat, lng }.
+ * Validates numeric bounds and city-distance consistency; returns null on any failure
+ * so callers fall back honestly to CITY_CENTRE_FALLBACK without fabricating coordinates.
+ */
+export async function tryGeocodeAddress(
+  address: string,
+  city: string,
+  options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+): Promise<{ lat: number; lng: number } | null> {
+  const baseUrl = process.env.GEOCODER_API_URL?.trim();
+  const cityCentre = getCityCentre(city);
+  if (!baseUrl || !cityCentre || !address.trim()) {
+    return null;
+  }
+
+  const sep = baseUrl.includes('?') ? '&' : '?';
+  const query = encodeURIComponent(`${address.trim()}, ${city}, India`);
+  const url = `${baseUrl}${sep}format=json&limit=1&q=${query}`;
+  const fetchFn = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? Number(process.env.GEOCODER_TIMEOUT_MS ?? 3000);
+
+  try {
+    const res = await fetchFn(url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'TwiggyGenie/1.0',
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    const raw = (await res.json()) as unknown;
+    let lat: number | undefined;
+    let lng: number | undefined;
+    if (Array.isArray(raw) && raw[0] && typeof raw[0] === 'object') {
+      const first = raw[0] as { lat?: unknown; lon?: unknown; lng?: unknown };
+      lat = Number(first.lat);
+      lng = Number(first.lon ?? first.lng);
+    } else if (raw && typeof raw === 'object') {
+      const obj = raw as { lat?: unknown; lon?: unknown; lng?: unknown };
+      lat = Number(obj.lat);
+      lng = Number(obj.lon ?? obj.lng);
+    }
+    if (
+      lat === undefined ||
+      lng === undefined ||
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      lat < -90 ||
+      lat > 90 ||
+      lng < -180 ||
+      lng > 180
+    ) {
+      return null;
+    }
+    // Reject geocoding results that do not plausibly belong to the selected city
+    const distanceFromCentre = haversineDistanceKm(
+      lat,
+      lng,
+      cityCentre.lat,
+      cityCentre.lng,
+    );
+    if (distanceFromCentre > MAX_GEOCODE_DISTANCE_FROM_CITY_KM) {
+      return null;
+    }
+    return { lat, lng };
+  } catch {
+    return null;
+  }
+}
+
 function getTokenTtlMs(): number {
   const hours = Number(process.env.AUTH_TOKEN_TTL_HOURS ?? DEFAULT_AUTH_TOKEN_TTL_HOURS);
   const safeHours = Number.isFinite(hours) && hours > 0 ? hours : DEFAULT_AUTH_TOKEN_TTL_HOURS;
@@ -50,6 +140,12 @@ function getTokenTtlMs(): number {
 }
 
 function formatProfile(profile: UserProfile): AuthContext['profile'] {
+  const rawSource = (profile as UserProfile & { coordinateSource?: string }).coordinateSource;
+  const coordinateSource: CoordinateSource =
+    rawSource === 'USER_PROVIDED' || rawSource === 'GEOCODED'
+      ? rawSource
+      : 'CITY_CENTRE_FALLBACK';
+
   return {
     userId: profile.userId,
     name: profile.name,
@@ -57,10 +153,12 @@ function formatProfile(profile: UserProfile): AuthContext['profile'] {
     city: profile.city,
     latitude: profile.latitude,
     longitude: profile.longitude,
+    coordinateSource,
+    etaAccuracy: etaAccuracyForSource(coordinateSource),
     diet: profile.diet as DietType,
     allergens: profile.allergens,
     defaultBudget: profile.defaultBudget,
-    isCityCentreFallback: profile.address === null,
+    isCityCentreFallback: coordinateSource === 'CITY_CENTRE_FALLBACK',
     preferredLanguage: (profile.preferredLanguage as PreferredLanguage) ?? 'auto',
     memoryOptOut: profile.memoryOptOut ?? false,
     enableContextualRecommendations: profile.enableContextualRecommendations ?? true,
@@ -101,8 +199,23 @@ export async function registerUser(input: RegisterRequest): Promise<{
     throw new AppError('INVALID_CITY', 400, `Unsupported city: ${input.city}`);
   }
 
-  const latitude = input.latitude ?? cityCentre.lat;
-  const longitude = input.longitude ?? cityCentre.lng;
+  let latitude = cityCentre.lat;
+  let longitude = cityCentre.lng;
+  let coordinateSource: CoordinateSource = 'CITY_CENTRE_FALLBACK';
+
+  if (input.latitude !== undefined && input.longitude !== undefined) {
+    latitude = input.latitude;
+    longitude = input.longitude;
+    coordinateSource = 'USER_PROVIDED';
+  } else if (input.address) {
+    const geocoded = await tryGeocodeAddress(input.address, input.city);
+    if (geocoded) {
+      latitude = geocoded.lat;
+      longitude = geocoded.lng;
+      coordinateSource = 'GEOCODED';
+    }
+  }
+
   const passwordHash = hashPassword(input.password);
   const allergens = normalizeAllergenList(input.allergens);
 
@@ -123,6 +236,7 @@ export async function registerUser(input: RegisterRequest): Promise<{
         city: input.city,
         latitude,
         longitude,
+        coordinateSource,
         diet: input.diet,
         allergens,
         defaultBudget: input.defaultBudget ?? null,
@@ -223,6 +337,7 @@ export async function createEvalUserToken(input: EvalTokenRequest): Promise<{
         city: input.city,
         latitude: cityCentre.lat,
         longitude: cityCentre.lng,
+        coordinateSource: 'CITY_CENTRE_FALLBACK',
         diet: input.diet,
         allergens,
         defaultBudget: input.budget ?? null,
@@ -346,14 +461,47 @@ export async function updateUserProfile(
   }
 
   const nextCity = patch.city ?? current.city;
-  let nextLat = patch.latitude ?? current.latitude;
-  let nextLng = patch.longitude ?? current.longitude;
+  const nextAddress = patch.address !== undefined ? patch.address : current.address;
+  let nextLat = current.latitude;
+  let nextLng = current.longitude;
+  let nextCoordinateSource: CoordinateSource =
+    current.coordinateSource === 'USER_PROVIDED' || current.coordinateSource === 'GEOCODED'
+      ? current.coordinateSource
+      : 'CITY_CENTRE_FALLBACK';
 
-  if (patch.city && patch.latitude === undefined && patch.longitude === undefined) {
-    const cityCentre = getCityCentre(patch.city);
-    if (cityCentre) {
-      nextLat = cityCentre.lat;
-      nextLng = cityCentre.lng;
+  if (patch.latitude !== undefined && patch.longitude !== undefined) {
+    if (patch.latitude !== null && patch.longitude !== null) {
+      nextLat = patch.latitude;
+      nextLng = patch.longitude;
+      nextCoordinateSource = 'USER_PROVIDED';
+    } else {
+      const cityCentre = getCityCentre(nextCity);
+      const geocoded = nextAddress ? await tryGeocodeAddress(nextAddress, nextCity) : null;
+      if (geocoded) {
+        nextLat = geocoded.lat;
+        nextLng = geocoded.lng;
+        nextCoordinateSource = 'GEOCODED';
+      } else if (cityCentre) {
+        nextLat = cityCentre.lat;
+        nextLng = cityCentre.lng;
+        nextCoordinateSource = 'CITY_CENTRE_FALLBACK';
+      }
+    }
+  } else if (patch.address !== undefined || patch.city !== undefined) {
+    const cityChanged = patch.city !== undefined && patch.city !== current.city;
+    const addressChanged = patch.address !== undefined && patch.address !== current.address;
+    if (cityChanged || addressChanged) {
+      const cityCentre = getCityCentre(nextCity);
+      const geocoded = nextAddress ? await tryGeocodeAddress(nextAddress, nextCity) : null;
+      if (geocoded) {
+        nextLat = geocoded.lat;
+        nextLng = geocoded.lng;
+        nextCoordinateSource = 'GEOCODED';
+      } else if (cityCentre) {
+        nextLat = cityCentre.lat;
+        nextLng = cityCentre.lng;
+        nextCoordinateSource = 'CITY_CENTRE_FALLBACK';
+      }
     }
   }
 
@@ -371,10 +519,11 @@ export async function updateUserProfile(
       where: { userId: auth.userId },
       data: {
         name: patch.name ?? current.name,
-        address: patch.address !== undefined ? patch.address : current.address,
+        address: nextAddress,
         city: nextCity,
         latitude: nextLat,
         longitude: nextLng,
+        coordinateSource: nextCoordinateSource,
         diet: patch.diet ?? current.diet,
         allergens:
           patch.allergens !== undefined
