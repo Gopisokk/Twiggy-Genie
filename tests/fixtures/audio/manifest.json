@@ -1,0 +1,45 @@
+{
+  "description": "Compact synthetic TTS food-ordering fixtures for Groq Whisper STT testing (zero PII, zero personal voice recordings).",
+  "generator": "edge-tts (hi-IN-SwaraNeural / en-IN-NeerjaNeural)",
+  "fixtures": [
+    {
+      "id": "hi-01",
+      "file": "hi-spicy-veg-no-peanut.mp3",
+      "language": "hindi",
+      "mimeType": "audio/mpeg",
+      "groundTruthText": "मुझे बिना मूंगफली का तीखा शाकाहारी खाना चाहिए।",
+      "expectedTokens": ["मूंगफली", "तीखा", "शाकाहारी"],
+      "expectedConstraints": {
+        "vegOnly": true,
+        "excludedAllergens": ["peanut"],
+        "minSpiceLevel": 3
+      }
+    },
+    {
+      "id": "hl-01",
+      "file": "hl-spicy-veg-300.mp3",
+      "language": "hinglish",
+      "mimeType": "audio/mpeg",
+      "groundTruthText": "Yaar, mujhe spicy vegetarian food chahiye 300 ke andar.",
+      "expectedTokens": ["spicy", "300"],
+      "expectedConstraints": {
+        "vegOnly": true,
+        "minSpiceLevel": 3,
+        "maxPriceInr": 300
+      }
+    },
+    {
+      "id": "en-01",
+      "file": "en-spicy-no-peanut-300.mp3",
+      "language": "english",
+      "mimeType": "audio/mpeg",
+      "groundTruthText": "Order something spicy under 300 rupees without peanuts.",
+      "expectedTokens": ["spicy", "300", "peanut"],
+      "expectedConstraints": {
+        "minSpiceLevel": 3,
+        "maxPriceInr": 300,
+        "excludedAllergens": ["peanut"]
+      }
+    }
+  ]
+}

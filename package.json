@@ -15,6 +15,7 @@
     "test": "vitest run",
     "test:unit": "vitest run --project unit",
     "test:integration": "vitest run --project integration",
+    "test:live:stt": "node -e \"import('node:child_process').then(cp=>{const r=cp.spawnSync(process.execPath,['./node_modules/vitest/vitest.mjs','run','tests/integration/groq-stt-live.test.ts'],{stdio:'inherit',env:{...process.env,RUN_LIVE_STT_TESTS:'1'}});process.exit(r.status??1);})\"",
     "db:generate": "node scripts/run-prisma.mjs generate",
     "db:migrate": "node scripts/run-prisma.mjs migrate dev",
     "db:migrate:deploy": "node scripts/run-prisma.mjs migrate deploy",
