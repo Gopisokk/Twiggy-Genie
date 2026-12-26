@@ -284,8 +284,11 @@ export async function viewCart(auth: AuthContext): Promise<CartOutput> {
   return formatCartOutput(auth, cart);
 }
 
-export async function clearCart(auth: AuthContext): Promise<CartOutput> {
-  const updated = await prisma.$transaction(async (tx) => {
+export async function clearCart(
+  auth: AuthContext,
+  options: { tx?: Prisma.TransactionClient; afterCommit?: Array<() => void> } = {},
+): Promise<CartOutput> {
+  const runInTx = async (tx: Prisma.TransactionClient) => {
     const cart = await fetchActiveCart(tx, auth.userId);
     await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
     await invalidatePendingConfirmations(tx, auth.userId, cart.id);
@@ -305,14 +308,28 @@ export async function clearCart(auth: AuthContext): Promise<CartOutput> {
         },
       },
     });
-  });
+  };
 
-  await recordAuditEvent({
-    userId: auth.userId,
-    action: 'CART_CLEAR',
-    resourceId: updated.id,
-    outcome: 'ALLOWED',
-  });
+  const updated = options.tx ? await runInTx(options.tx) : await prisma.$transaction(runInTx);
+
+  const emit = () => {
+    void recordAuditEvent({
+      userId: auth.userId,
+      action: 'CART_CLEAR',
+      resourceId: updated.id,
+      outcome: 'ALLOWED',
+    });
+  };
+  if (options.tx && options.afterCommit) {
+    options.afterCommit.push(emit);
+  } else if (!options.tx) {
+    await recordAuditEvent({
+      userId: auth.userId,
+      action: 'CART_CLEAR',
+      resourceId: updated.id,
+      outcome: 'ALLOWED',
+    });
+  }
 
   return formatCartOutput(auth, updated);
 }
@@ -325,6 +342,8 @@ export async function addToCart(
     replaceRestaurantCart?: boolean;
     ignoreProfileBudget?: boolean;
     constraints?: TurnConstraints;
+    tx?: Prisma.TransactionClient;
+    afterCommit?: Array<() => void>;
   } = {},
 ): Promise<CartOutput> {
   if (!Number.isInteger(input.quantity) || input.quantity < 1 || input.quantity > 25) {
@@ -335,7 +354,8 @@ export async function addToCart(
     );
   }
 
-  const dish = await prisma.dish.findFirst({
+  const db = options.tx ?? prisma;
+  const dish = await db.dish.findFirst({
     where: {
       OR: [
         { originalId: { equals: input.dishId, mode: 'insensitive' } },
@@ -365,13 +385,15 @@ export async function addToCart(
   );
 
   if (!availability.available) {
-    await recordAuditEvent({
-      userId: auth.userId,
-      action: 'CART_ADD_BLOCKED_CLOSED',
-      resourceId: dish.originalId,
-      outcome: 'BLOCKED',
-      details: { restaurantId: dish.restaurant.originalId, reason: availability.reason },
-    });
+    if (!options.tx) {
+      await recordAuditEvent({
+        userId: auth.userId,
+        action: 'CART_ADD_BLOCKED_CLOSED',
+        resourceId: dish.originalId,
+        outcome: 'BLOCKED',
+        details: { restaurantId: dish.restaurant.originalId, reason: availability.reason },
+      });
+    }
     throw new AppError(
       'RESTAURANT_CLOSED',
       409,
@@ -389,13 +411,15 @@ export async function addToCart(
     options.constraints?.excludedIngredients,
   );
   if (excludedIngHits.length > 0) {
-    await recordAuditEvent({
-      userId: auth.userId,
-      action: 'CART_ADD_BLOCKED_EXCLUDED_INGREDIENT',
-      resourceId: dish.originalId,
-      outcome: 'BLOCKED',
-      details: { excludedIngHits },
-    });
+    if (!options.tx) {
+      await recordAuditEvent({
+        userId: auth.userId,
+        action: 'CART_ADD_BLOCKED_EXCLUDED_INGREDIENT',
+        resourceId: dish.originalId,
+        outcome: 'BLOCKED',
+        details: { excludedIngHits },
+      });
+    }
     throw new AppError(
       'POLICY_VIOLATION',
       422,
@@ -414,17 +438,19 @@ export async function addToCart(
   });
 
   if (!dishPolicy.allowed) {
-    await recordAuditEvent({
-      userId: auth.userId,
-      action: 'CART_ADD_BLOCKED_POLICY',
-      resourceId: dish.originalId,
-      outcome: 'BLOCKED',
-      details: {
-        diet: effectiveProfile.diet,
-        allergens: effectiveProfile.allergens,
-        reasons: dishPolicy.reasons,
-      },
-    });
+    if (!options.tx) {
+      await recordAuditEvent({
+        userId: auth.userId,
+        action: 'CART_ADD_BLOCKED_POLICY',
+        resourceId: dish.originalId,
+        outcome: 'BLOCKED',
+        details: {
+          diet: effectiveProfile.diet,
+          allergens: effectiveProfile.allergens,
+          reasons: dishPolicy.reasons,
+        },
+      });
+    }
     throw new AppError('POLICY_VIOLATION', 422, dishPolicy.reasons.join(' '), {
       dietViolation: dishPolicy.dietViolation,
       allergenViolation: dishPolicy.allergenViolation,
@@ -432,133 +458,146 @@ export async function addToCart(
     });
   }
 
-  const updated = await prisma.$transaction(
-    async (tx) => {
-      const cart = await fetchActiveCart(tx, auth.userId);
+  const runInTx = async (tx: Prisma.TransactionClient) => {
+    const cart = await fetchActiveCart(tx, auth.userId);
 
-      if (
-        cart.restaurantId &&
-        cart.restaurantId !== dish.restaurantId &&
-        cart.items.length > 0
-      ) {
-        if (options.replaceRestaurantCart) {
-          await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
-          cart.items = [];
-        } else {
-          throw new AppError(
-            'MIXED_RESTAURANT_CART',
-            409,
-            `Your cart already contains items from "${cart.restaurant?.name ?? cart.restaurantId}". Clear the cart before ordering from "${dish.restaurant.name}".`,
-          );
-        }
-      }
-
-      const existingItem = cart.items.find((item) => item.dishId === dish.id);
-      const nextQuantity = (existingItem?.quantity ?? 0) + input.quantity;
-      if (nextQuantity > 25) {
+    if (
+      cart.restaurantId &&
+      cart.restaurantId !== dish.restaurantId &&
+      cart.items.length > 0
+    ) {
+      if (options.replaceRestaurantCart) {
+        await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
+        cart.items = [];
+      } else {
         throw new AppError(
-          'INVALID_QUANTITY',
-          400,
-          `Total quantity for "${dish.name}" cannot exceed 25 (requested total: ${nextQuantity}).`,
+          'MIXED_RESTAURANT_CART',
+          409,
+          `Your cart already contains items from "${cart.restaurant?.name ?? cart.restaurantId}". Clear the cart before ordering from "${dish.restaurant.name}".`,
         );
       }
+    }
 
-      const prospectiveItems = [
-        ...cart.items
-          .filter((item) => item.dishId !== dish.id)
-          .map((item) => ({
-            dish: {
-              id: item.dish.originalId,
-              name: item.dish.name,
-              vegType: item.dish.vegType as VegType,
-              jainFriendly: item.dish.jainFriendly,
-              allergens: item.dish.allergens,
-              price: item.dish.price,
-            },
-            quantity: item.quantity,
-          })),
-        {
+    const existingItem = cart.items.find((item) => item.dishId === dish.id);
+    const nextQuantity = (existingItem?.quantity ?? 0) + input.quantity;
+    if (nextQuantity > 25) {
+      throw new AppError(
+        'INVALID_QUANTITY',
+        400,
+        `Total quantity for "${dish.name}" cannot exceed 25 (requested total: ${nextQuantity}).`,
+      );
+    }
+
+    const prospectiveItems = [
+      ...cart.items
+        .filter((item) => item.dishId !== dish.id)
+        .map((item) => ({
           dish: {
-            id: dish.originalId,
-            name: dish.name,
-            vegType: dish.vegType as VegType,
-            jainFriendly: dish.jainFriendly,
-            allergens: dish.allergens,
-            price: dish.price,
+            id: item.dish.originalId,
+            name: item.dish.name,
+            vegType: item.dish.vegType as VegType,
+            jainFriendly: item.dish.jainFriendly,
+            allergens: item.dish.allergens,
+            price: item.dish.price,
           },
-          quantity: nextQuantity,
+          quantity: item.quantity,
+        })),
+      {
+        dish: {
+          id: dish.originalId,
+          name: dish.name,
+          vegType: dish.vegType as VegType,
+          jainFriendly: dish.jainFriendly,
+          allergens: dish.allergens,
+          price: dish.price,
         },
-      ];
+        quantity: nextQuantity,
+      },
+    ];
 
-      const enforceBudget =
-        !options.ignoreProfileBudget ||
-        options.constraints?.maxTotalBudgetInr !== undefined;
-      const cartPolicy = evaluateCartPolicy(effectiveProfile, prospectiveItems, {
-        enforceProfileBudget: enforceBudget,
-      });
+    const enforceBudget =
+      !options.ignoreProfileBudget ||
+      options.constraints?.maxTotalBudgetInr !== undefined;
+    const cartPolicy = evaluateCartPolicy(effectiveProfile, prospectiveItems, {
+      enforceProfileBudget: enforceBudget,
+    });
 
-      if (!cartPolicy.allowed) {
-        const message =
-          cartPolicy.budgetReason ??
-          cartPolicy.itemViolations.flatMap((v) => v.reasons).join(' ');
-        throw new AppError(
-          cartPolicy.budgetViolation ? 'BUDGET_EXCEEDED' : 'POLICY_VIOLATION',
-          422,
-          message,
-          {
-            subtotal: cartPolicy.subtotal,
-            budgetLimit: effectiveProfile.defaultBudget,
-            requiresHighValueApproval: cartPolicy.requiresHighValueApproval,
-          },
-        );
-      }
-
-      await tx.cartItem.upsert({
-        where: {
-          cartId_dishId: {
-            cartId: cart.id,
-            dishId: dish.id,
-          },
+    if (!cartPolicy.allowed) {
+      const message =
+        cartPolicy.budgetReason ??
+        cartPolicy.itemViolations.flatMap((v) => v.reasons).join(' ');
+      throw new AppError(
+        cartPolicy.budgetViolation ? 'BUDGET_EXCEEDED' : 'POLICY_VIOLATION',
+        422,
+        message,
+        {
+          subtotal: cartPolicy.subtotal,
+          budgetLimit: effectiveProfile.defaultBudget,
+          requiresHighValueApproval: cartPolicy.requiresHighValueApproval,
         },
-        update: {
-          quantity: nextQuantity,
-          unitPrice: dish.price,
-        },
-        create: {
+      );
+    }
+
+    await tx.cartItem.upsert({
+      where: {
+        cartId_dishId: {
           cartId: cart.id,
           dishId: dish.id,
-          quantity: nextQuantity,
-          unitPrice: dish.price,
         },
-      });
+      },
+      update: {
+        quantity: nextQuantity,
+        unitPrice: dish.price,
+      },
+      create: {
+        cartId: cart.id,
+        dishId: dish.id,
+        quantity: nextQuantity,
+        unitPrice: dish.price,
+      },
+    });
 
-      await invalidatePendingConfirmations(tx, auth.userId, cart.id);
+    await invalidatePendingConfirmations(tx, auth.userId, cart.id);
 
-      return tx.cart.update({
-        where: { id: cart.id },
-        data: {
-          restaurantId: dish.restaurantId,
-          version: { increment: 1 },
-        },
-        include: {
-          restaurant: true,
-          items: {
-            include: {
-              dish: { include: { restaurant: true } },
-            },
+    return tx.cart.update({
+      where: { id: cart.id },
+      data: {
+        restaurantId: dish.restaurantId,
+        version: { increment: 1 },
+      },
+      include: {
+        restaurant: true,
+        items: {
+          include: {
+            dish: { include: { restaurant: true } },
           },
         },
-      });
-    },
-  );
+      },
+    });
+  };
 
-  await recordAuditEvent({
-    userId: auth.userId,
-    action: 'CART_ADD',
-    resourceId: dish.originalId,
-    outcome: 'ALLOWED',
-    details: { quantity: input.quantity, cartVersion: updated.version },
-  });
+  const updated = options.tx ? await runInTx(options.tx) : await prisma.$transaction(runInTx);
+
+  const emit = () => {
+    void recordAuditEvent({
+      userId: auth.userId,
+      action: 'CART_ADD',
+      resourceId: dish.originalId,
+      outcome: 'ALLOWED',
+      details: { quantity: input.quantity, cartVersion: updated.version },
+    });
+  };
+  if (options.tx && options.afterCommit) {
+    options.afterCommit.push(emit);
+  } else if (!options.tx) {
+    await recordAuditEvent({
+      userId: auth.userId,
+      action: 'CART_ADD',
+      resourceId: dish.originalId,
+      outcome: 'ALLOWED',
+      details: { quantity: input.quantity, cartVersion: updated.version },
+    });
+  }
 
   return formatCartOutput(auth, updated);
 }
@@ -567,7 +606,12 @@ export async function updateCartItem(
   auth: AuthContext,
   input: UpdateCartItemInput,
   now: Date = new Date(),
-  options: { ignoreProfileBudget?: boolean; constraints?: TurnConstraints } = {},
+  options: {
+    ignoreProfileBudget?: boolean;
+    constraints?: TurnConstraints;
+    tx?: Prisma.TransactionClient;
+    afterCommit?: Array<() => void>;
+  } = {},
 ): Promise<CartOutput> {
   if (!Number.isInteger(input.quantity) || input.quantity < 0 || input.quantity > 25) {
     throw new AppError(
@@ -577,7 +621,8 @@ export async function updateCartItem(
     );
   }
 
-  const dish = await prisma.dish.findFirst({
+  const db = options.tx ?? prisma;
+  const dish = await db.dish.findFirst({
     where: {
       OR: [
         { originalId: { equals: input.dishId, mode: 'insensitive' } },
@@ -606,141 +651,154 @@ export async function updateCartItem(
     options.constraints,
   );
 
-  const updated = await prisma.$transaction(
-    async (tx) => {
-      const cart = await fetchActiveCart(tx, auth.userId);
-      const existingItem = cart.items.find((item) => item.dishId === dish.id);
+  const runInTx = async (tx: Prisma.TransactionClient) => {
+    const cart = await fetchActiveCart(tx, auth.userId);
+    const existingItem = cart.items.find((item) => item.dishId === dish.id);
 
-      if (!existingItem && input.quantity === 0) {
-        return cart;
+    if (!existingItem && input.quantity === 0) {
+      return cart;
+    }
+
+    if (input.quantity > 0) {
+      const availability = checkRestaurantAvailability(
+        dish.restaurant.isOpen,
+        dish.restaurant.openingHours,
+        now,
+      );
+      if (!availability.available) {
+        throw new AppError(
+          'RESTAURANT_CLOSED',
+          409,
+          `Cannot update cart for "${dish.restaurant.name}": ${availability.reason}`,
+        );
       }
 
-      if (input.quantity > 0) {
-        const availability = checkRestaurantAvailability(
-          dish.restaurant.isOpen,
-          dish.restaurant.openingHours,
-          now,
+      const excludedIngHits = findExcludedIngredientMatches(
+        dish.name,
+        options.constraints?.excludedIngredients,
+      );
+      if (excludedIngHits.length > 0) {
+        throw new AppError(
+          'POLICY_VIOLATION',
+          422,
+          `"${dish.name}" matches your excluded ingredient(s): ${excludedIngHits.join(', ')}.`,
         );
-        if (!availability.available) {
-          throw new AppError(
-            'RESTAURANT_CLOSED',
-            409,
-            `Cannot update cart for "${dish.restaurant.name}": ${availability.reason}`,
-          );
-        }
+      }
 
-        const excludedIngHits = findExcludedIngredientMatches(
-          dish.name,
-          options.constraints?.excludedIngredients,
+      if (
+        cart.restaurantId &&
+        cart.restaurantId !== dish.restaurantId &&
+        cart.items.length > 0
+      ) {
+        throw new AppError(
+          'MIXED_RESTAURANT_CART',
+          409,
+          `Your cart contains items from "${cart.restaurant?.name ?? cart.restaurantId}".`,
         );
-        if (excludedIngHits.length > 0) {
-          throw new AppError(
-            'POLICY_VIOLATION',
-            422,
-            `"${dish.name}" matches your excluded ingredient(s): ${excludedIngHits.join(', ')}.`,
-          );
-        }
+      }
 
-        if (
-          cart.restaurantId &&
-          cart.restaurantId !== dish.restaurantId &&
-          cart.items.length > 0
-        ) {
-          throw new AppError(
-            'MIXED_RESTAURANT_CART',
-            409,
-            `Your cart contains items from "${cart.restaurant?.name ?? cart.restaurantId}".`,
-          );
-        }
-
-        const prospectiveItems = [
-          ...cart.items
-            .filter((item) => item.dishId !== dish.id)
-            .map((item) => ({
-              dish: {
-                id: item.dish.originalId,
-                name: item.dish.name,
-                vegType: item.dish.vegType as VegType,
-                jainFriendly: item.dish.jainFriendly,
-                allergens: item.dish.allergens,
-                price: item.dish.price,
-              },
-              quantity: item.quantity,
-            })),
-          {
+      const prospectiveItems = [
+        ...cart.items
+          .filter((item) => item.dishId !== dish.id)
+          .map((item) => ({
             dish: {
-              id: dish.originalId,
-              name: dish.name,
-              vegType: dish.vegType as VegType,
-              jainFriendly: dish.jainFriendly,
-              allergens: dish.allergens,
-              price: dish.price,
+              id: item.dish.originalId,
+              name: item.dish.name,
+              vegType: item.dish.vegType as VegType,
+              jainFriendly: item.dish.jainFriendly,
+              allergens: item.dish.allergens,
+              price: item.dish.price,
             },
-            quantity: input.quantity,
+            quantity: item.quantity,
+          })),
+        {
+          dish: {
+            id: dish.originalId,
+            name: dish.name,
+            vegType: dish.vegType as VegType,
+            jainFriendly: dish.jainFriendly,
+            allergens: dish.allergens,
+            price: dish.price,
           },
-        ];
+          quantity: input.quantity,
+        },
+      ];
 
-        const enforceBudget =
-          !options.ignoreProfileBudget ||
-          options.constraints?.maxTotalBudgetInr !== undefined;
-        const cartPolicy = evaluateCartPolicy(effectiveProfile, prospectiveItems, {
-          enforceProfileBudget: enforceBudget,
-        });
-        if (!cartPolicy.allowed) {
-          const message =
-            cartPolicy.budgetReason ??
-            cartPolicy.itemViolations.flatMap((v) => v.reasons).join(' ');
-          throw new AppError(
-            cartPolicy.budgetViolation ? 'BUDGET_EXCEEDED' : 'POLICY_VIOLATION',
-            422,
-            message,
-          );
-        }
-
-        await tx.cartItem.upsert({
-          where: { cartId_dishId: { cartId: cart.id, dishId: dish.id } },
-          update: { quantity: input.quantity, unitPrice: dish.price },
-          create: {
-            cartId: cart.id,
-            dishId: dish.id,
-            quantity: input.quantity,
-            unitPrice: dish.price,
-          },
-        });
-      } else if (existingItem) {
-        await tx.cartItem.delete({
-          where: { id: existingItem.id },
-        });
+      const enforceBudget =
+        !options.ignoreProfileBudget ||
+        options.constraints?.maxTotalBudgetInr !== undefined;
+      const cartPolicy = evaluateCartPolicy(effectiveProfile, prospectiveItems, {
+        enforceProfileBudget: enforceBudget,
+      });
+      if (!cartPolicy.allowed) {
+        const message =
+          cartPolicy.budgetReason ??
+          cartPolicy.itemViolations.flatMap((v) => v.reasons).join(' ');
+        throw new AppError(
+          cartPolicy.budgetViolation ? 'BUDGET_EXCEEDED' : 'POLICY_VIOLATION',
+          422,
+          message,
+        );
       }
 
-      const remainingCount = await tx.cartItem.count({ where: { cartId: cart.id } });
-      await invalidatePendingConfirmations(tx, auth.userId, cart.id);
-
-      return tx.cart.update({
-        where: { id: cart.id },
-        data: {
-          restaurantId: remainingCount > 0 ? dish.restaurantId : null,
-          version: { increment: 1 },
-        },
-        include: {
-          restaurant: true,
-          items: {
-            include: {
-              dish: { include: { restaurant: true } },
-            },
-          },
+      await tx.cartItem.upsert({
+        where: { cartId_dishId: { cartId: cart.id, dishId: dish.id } },
+        update: { quantity: input.quantity, unitPrice: dish.price },
+        create: {
+          cartId: cart.id,
+          dishId: dish.id,
+          quantity: input.quantity,
+          unitPrice: dish.price,
         },
       });
-    },
-  );
+    } else if (existingItem) {
+      await tx.cartItem.delete({
+        where: { id: existingItem.id },
+      });
+    }
 
-  await recordAuditEvent({
-    userId: auth.userId,
-    action: 'CART_UPDATE_ITEM',
-    resourceId: dish.originalId,
-    outcome: 'ALLOWED',
-    details: { quantity: input.quantity, cartVersion: updated.version },
-  });
+    const remainingCount = await tx.cartItem.count({ where: { cartId: cart.id } });
+    await invalidatePendingConfirmations(tx, auth.userId, cart.id);
+
+    return tx.cart.update({
+      where: { id: cart.id },
+      data: {
+        restaurantId: remainingCount > 0 ? dish.restaurantId : null,
+        version: { increment: 1 },
+      },
+      include: {
+        restaurant: true,
+        items: {
+          include: {
+            dish: { include: { restaurant: true } },
+          },
+        },
+      },
+    });
+  };
+
+  const updated = options.tx ? await runInTx(options.tx) : await prisma.$transaction(runInTx);
+
+  const emit = () => {
+    void recordAuditEvent({
+      userId: auth.userId,
+      action: 'CART_UPDATE_ITEM',
+      resourceId: dish.originalId,
+      outcome: 'ALLOWED',
+      details: { quantity: input.quantity, cartVersion: updated.version },
+    });
+  };
+  if (options.tx && options.afterCommit) {
+    options.afterCommit.push(emit);
+  } else if (!options.tx) {
+    await recordAuditEvent({
+      userId: auth.userId,
+      action: 'CART_UPDATE_ITEM',
+      resourceId: dish.originalId,
+      outcome: 'ALLOWED',
+      details: { quantity: input.quantity, cartVersion: updated.version },
+    });
+  }
 
   return formatCartOutput(auth, updated);
 }

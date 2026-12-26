@@ -99,6 +99,14 @@ export interface PersistedToolExecution {
 export interface ToolExecutionStore {
   listByOperation(userId: string, operationId: string): Promise<PersistedToolExecution[]>;
   save(record: PersistedToolExecution): Promise<void>;
+  /**
+   * Executes inside the caller's active PostgreSQL transaction so the commerce
+   * mutation and execution record commit or roll back atomically (zero dual-write window).
+   */
+  saveInTransaction?(
+    tx: Prisma.TransactionClient,
+    record: PersistedToolExecution,
+  ): Promise<void>;
 }
 
 const TOOL_EXECUTION_TTL_MS = 24 * 60 * 60 * 1000;
@@ -135,16 +143,12 @@ export class PostgresToolExecutionStore implements ToolExecutionStore {
     }));
   }
 
-  public async save(record: PersistedToolExecution): Promise<void> {
-    await prisma.toolExecutionRecord.upsert({
-      where: {
-        operationId_invocationKey: {
-          operationId: record.operationId,
-          invocationKey: record.invocationKey,
-        },
-      },
-      update: {},
-      create: {
+  public async saveInTransaction(
+    tx: Prisma.TransactionClient,
+    record: PersistedToolExecution,
+  ): Promise<void> {
+    await tx.toolExecutionRecord.create({
+      data: {
         userId: record.userId,
         operationId: record.operationId,
         invocationKey: record.invocationKey,
@@ -157,6 +161,23 @@ export class PostgresToolExecutionStore implements ToolExecutionStore {
         resultJson: record.result as unknown as Prisma.InputJsonValue,
         expiresAt: new Date(Date.now() + TOOL_EXECUTION_TTL_MS),
       },
+    });
+  }
+
+  public async save(record: PersistedToolExecution): Promise<void> {
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${record.operationId}, 0))`;
+      const existing = await tx.toolExecutionRecord.findUnique({
+        where: {
+          operationId_invocationKey: {
+            operationId: record.operationId,
+            invocationKey: record.invocationKey,
+          },
+        },
+      });
+      if (!existing) {
+        await this.saveInTransaction(tx, record);
+      }
     });
   }
 }
@@ -288,7 +309,7 @@ export function createGenieTools(params: {
     toolName: string,
     toolCallId: string,
     args: TArgs,
-    fn: () => Promise<TResult>,
+    fn: (txCtx?: { tx: Prisma.TransactionClient; afterCommit: Array<() => void> }) => Promise<TResult>,
     summarize: (res: TResult) => string,
   ): Promise<TResult | { ok: false; errorCode: string; message: string }> {
     const start = Date.now();
@@ -300,69 +321,21 @@ export function createGenieTools(params: {
         ? args.dishId
         : null;
     const isGuarded = IDEMPOTENT_GUARDED_TOOLS.has(toolName);
+    const useAtomicDbTx = Boolean(isGuarded && operationId && toolExecutionStore);
 
-    // For preview_order, incorporate cartVersion so editing the cart permits a fresh preview
-    // while retrying preview_order at the same cartVersion returns the exact same confirmationId.
-    let keyArgs: Record<string, unknown> = args;
-    if (toolName === 'preview_order' && isGuarded && getCartVersion) {
-      try {
-        const version = await getCartVersion();
-        keyArgs = { ...args, _cartVersion: version };
-      } catch {
-        keyArgs = args;
-      }
-    }
-
-    const invKey = buildToolInvocationKey(toolName, keyArgs);
-    const argsHash = buildToolArgsHash(keyArgs);
-
-    // CRITICAL FAILOVER IDEMPOTENCY:
-    // 1) Never execute a side-effecting tool twice for identical args in the same operationId
-    //    (checked both in fast memory ledger and optional durable PostgreSQL ToolExecutionStore).
-    if (isGuarded) {
-      let prior = executedLedger?.get(invKey);
-      let priorDishAdd = dishKey ? executedDishAdds?.get(dishKey) : undefined;
-
-      if (!prior && operationId && toolExecutionStore) {
-        const persisted = await toolExecutionStore.listByOperation(auth.userId, operationId);
-        for (const rec of persisted) {
-          executedLedger?.set(rec.invocationKey, {
-            toolCallId: `persisted_${rec.invocationKey}`,
-            summary: rec.summary,
-            result: rec.result,
-          });
-          if (rec.toolName === 'add_to_cart' && rec.dishKey) {
-            const recQty =
-              typeof rec.args.quantity === 'number' ? rec.args.quantity : 1;
-            executedDishAdds?.set(rec.dishKey, {
-              quantity: recQty,
-              summary: rec.summary,
-              result: rec.result,
-            });
-          }
-          if (rec.invocationKey === invKey) {
-            prior = {
-              toolCallId: `persisted_${rec.invocationKey}`,
-              summary: rec.summary,
-              result: rec.result,
-            };
-          }
-          if (
-            dishKey &&
-            rec.toolName === 'add_to_cart' &&
-            rec.dishKey === dishKey
-          ) {
-            const recQty =
-              typeof rec.args.quantity === 'number' ? rec.args.quantity : 1;
-            priorDishAdd = {
-              quantity: recQty,
-              summary: rec.summary,
-              result: rec.result,
-            };
-          }
+    // Fast pre-check when running purely in-memory (no DB operationId/store, e.g. unit tests)
+    if (isGuarded && !useAtomicDbTx) {
+      let keyArgs: Record<string, unknown> = args;
+      if (toolName === 'preview_order' && getCartVersion) {
+        try {
+          const version = await getCartVersion();
+          keyArgs = { ...args, _cartVersion: version };
+        } catch {
+          keyArgs = args;
         }
       }
-
+      const invKey = buildToolInvocationKey(toolName, keyArgs);
+      const prior = executedLedger?.get(invKey);
       if (prior) {
         const dedupTrace: ToolExecutionTrace = {
           toolCallId,
@@ -380,13 +353,10 @@ export function createGenieTools(params: {
         return prior.result as TResult;
       }
 
-      // 2) Changed-argument anti-stacking guard during failover:
-      //    If Provider A already ran add_to_cart(D0001, qty=1) and failed mid-turn,
-      //    block Provider B from re-calling add_to_cart(D0001, qty=2) (which would stack 1+2=3).
-      //    Intentional quantity changes MUST use update_cart_item (or a new user turn).
+      const priorDishAdd = dishKey ? executedDishAdds?.get(dishKey) : undefined;
       if (toolName === 'add_to_cart' && dishKey && priorDishAdd && isFailoverAttempt?.()) {
         const msg = `add_to_cart already succeeded for dish ${dishKey} (quantity ${priorDishAdd.quantity}) in this turn. Skipping changed add_to_cart retry during provider failover to prevent quantity stacking; use update_cart_item only if the user explicitly asked to change the quantity.`;
-        const blockedTrace: ToolExecutionTrace = {
+        onToolTrace?.({
           toolCallId,
           toolName,
           args,
@@ -396,13 +366,8 @@ export function createGenieTools(params: {
           durationMs: 0,
           summary: `DUPLICATE_MUTATION_BLOCKED: ${msg}`,
           error: msg,
-        };
-        onToolTrace?.(blockedTrace);
-        return {
-          ok: false,
-          errorCode: 'DUPLICATE_MUTATION_BLOCKED',
-          message: msg,
-        };
+        });
+        return { ok: false, errorCode: 'DUPLICATE_MUTATION_BLOCKED', message: msg };
       }
     }
 
@@ -420,30 +385,199 @@ export function createGenieTools(params: {
     );
 
     try {
+      if (useAtomicDbTx && operationId && toolExecutionStore) {
+        const afterCommit: Array<() => void> = [];
+        const txOutcome = await prisma.$transaction(
+          async (tx) => {
+            // Serialize ALL concurrent calls for the same operationId before checking or mutating.
+            // Paired with the unique (operation_id, invocation_key) constraint, this eliminates
+            // TOCTOU races, P2002 failures, duplicate cart adds, and dual-write crash windows.
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${operationId}, 0))`;
+
+            let keyArgs: Record<string, unknown> = args;
+            if (toolName === 'preview_order') {
+              const activeCart = await tx.cart.findFirst({
+                where: { userId: auth.userId, status: 'ACTIVE' },
+                select: { version: true },
+              });
+              if (activeCart) {
+                keyArgs = { ...args, _cartVersion: activeCart.version };
+              }
+            }
+
+            const invKey = buildToolInvocationKey(toolName, keyArgs);
+            const argsHash = buildToolArgsHash(keyArgs);
+
+            const existing = await tx.toolExecutionRecord.findUnique({
+              where: {
+                operationId_invocationKey: {
+                  operationId,
+                  invocationKey: invKey,
+                },
+              },
+            });
+            if (existing && existing.userId === auth.userId && existing.expiresAt > new Date()) {
+              return {
+                kind: 'reused' as const,
+                invKey,
+                summary: existing.summary,
+                result: existing.resultJson as TResult,
+                args: (existing.argsJson ?? args) as Record<string, unknown>,
+              };
+            }
+
+            if (toolName === 'add_to_cart' && dishKey && isFailoverAttempt?.()) {
+              const priorDish = await tx.toolExecutionRecord.findFirst({
+                where: {
+                  userId: auth.userId,
+                  operationId,
+                  toolName: 'add_to_cart',
+                  dishKey,
+                  expiresAt: { gt: new Date() },
+                },
+                orderBy: { createdAt: 'asc' },
+              });
+              if (priorDish) {
+                const priorArgs = (priorDish.argsJson ?? {}) as Record<string, unknown>;
+                const priorQty = typeof priorArgs.quantity === 'number' ? priorArgs.quantity : 1;
+                return { kind: 'blocked_dish' as const, priorQty };
+              }
+            }
+
+            // Execute commerce mutation ON THE EXACT SAME Prisma transaction client `tx`
+            // so mutation and execution record commit or roll back together atomically.
+            const result = await fn({ tx, afterCommit });
+            const summary = summarize(result);
+            const record: PersistedToolExecution = {
+              userId: auth.userId,
+              operationId,
+              invocationKey: invKey,
+              toolName,
+              dishKey,
+              argsHash,
+              args: keyArgs,
+              status: 'success',
+              summary,
+              result,
+            };
+
+            if (toolExecutionStore.saveInTransaction) {
+              await toolExecutionStore.saveInTransaction(tx, record);
+            } else {
+              await tx.toolExecutionRecord.create({
+                data: {
+                  userId: record.userId,
+                  operationId: record.operationId,
+                  invocationKey: record.invocationKey,
+                  toolName: record.toolName,
+                  dishKey: record.dishKey,
+                  argsHash: record.argsHash,
+                  argsJson: record.args as unknown as Prisma.InputJsonValue,
+                  status: record.status,
+                  summary: record.summary,
+                  resultJson: record.result as unknown as Prisma.InputJsonValue,
+                  expiresAt: new Date(Date.now() + TOOL_EXECUTION_TTL_MS),
+                },
+              });
+            }
+
+            return { kind: 'executed' as const, invKey, summary, result };
+          },
+          { timeout: 15000 },
+        );
+
+        if (txOutcome.kind === 'reused') {
+          executedLedger?.set(txOutcome.invKey, {
+            toolCallId: `persisted_${txOutcome.invKey}`,
+            summary: txOutcome.summary,
+            result: txOutcome.result,
+          });
+          if (toolName === 'add_to_cart' && dishKey) {
+            const qty = typeof txOutcome.args.quantity === 'number' ? txOutcome.args.quantity : 1;
+            executedDishAdds?.set(dishKey, {
+              quantity: qty,
+              summary: txOutcome.summary,
+              result: txOutcome.result,
+            });
+          }
+          onToolTrace?.({
+            toolCallId,
+            toolName,
+            args,
+            status: 'success',
+            phase,
+            startedAt,
+            durationMs: 0,
+            deduplicated: true,
+            summary: `${txOutcome.summary} (reused from earlier step; skipped duplicate execution)`,
+            result: txOutcome.result,
+          });
+          return txOutcome.result;
+        }
+
+        if (txOutcome.kind === 'blocked_dish') {
+          const msg = `add_to_cart already succeeded for dish ${dishKey} (quantity ${txOutcome.priorQty}) in this turn. Skipping changed add_to_cart retry during provider failover to prevent quantity stacking; use update_cart_item only if the user explicitly asked to change the quantity.`;
+          onToolTrace?.({
+            toolCallId,
+            toolName,
+            args,
+            status: 'blocked',
+            phase,
+            startedAt,
+            durationMs: 0,
+            summary: `DUPLICATE_MUTATION_BLOCKED: ${msg}`,
+            error: msg,
+          });
+          return { ok: false, errorCode: 'DUPLICATE_MUTATION_BLOCKED', message: msg };
+        }
+
+        // Flush deferred audit / SSE side effects and in-memory ledgers ONLY AFTER commit succeeded
+        for (const cb of afterCommit) {
+          try {
+            cb();
+          } catch {
+            // Post-commit observer errors must never fail a committed commerce mutation
+          }
+        }
+        executedLedger?.set(txOutcome.invKey, {
+          summary: txOutcome.summary,
+          result: txOutcome.result,
+          toolCallId,
+        });
+        if (toolName === 'add_to_cart' && dishKey) {
+          const qty = typeof args.quantity === 'number' ? args.quantity : 1;
+          executedDishAdds?.set(dishKey, {
+            quantity: qty,
+            summary: txOutcome.summary,
+            result: txOutcome.result,
+          });
+        }
+        onToolTrace?.({
+          toolCallId,
+          toolName,
+          args,
+          status: 'success',
+          phase,
+          startedAt,
+          durationMs: Date.now() - start,
+          summary: txOutcome.summary,
+          result: txOutcome.result,
+        });
+        return txOutcome.result;
+      }
+
+      // Non-guarded read-only tools or purely in-memory unit-test invocations
       const result = await fn();
       const summary = summarize(result);
       if (isGuarded) {
+        const invKey = buildToolInvocationKey(toolName, args);
         executedLedger?.set(invKey, { summary, result, toolCallId });
         if (toolName === 'add_to_cart' && dishKey) {
           const qty = typeof args.quantity === 'number' ? args.quantity : 1;
           executedDishAdds?.set(dishKey, { quantity: qty, summary, result });
         }
-        if (operationId && toolExecutionStore) {
-          await toolExecutionStore.save({
-            userId: auth.userId,
-            operationId,
-            invocationKey: invKey,
-            toolName,
-            dishKey,
-            argsHash,
-            args: keyArgs,
-            status: 'success',
-            summary,
-            result,
-          });
-        }
       }
-      const trace: ToolExecutionTrace = {
+      onToolTrace?.({
         toolCallId,
         toolName,
         args,
@@ -453,8 +587,7 @@ export function createGenieTools(params: {
         durationMs: Date.now() - start,
         summary,
         result,
-      };
-      onToolTrace?.(trace);
+      });
       return result;
     } catch (err) {
       const safe = toSafeErrorPayload(err);
@@ -465,7 +598,7 @@ export function createGenieTools(params: {
         safe.code === 'HIGH_VALUE_APPROVAL_REQUIRED' ||
         safe.code === 'CONFIRMATION_REQUIRED_FROM_USER';
 
-      const trace: ToolExecutionTrace = {
+      onToolTrace?.({
         toolCallId,
         toolName,
         args,
@@ -475,8 +608,7 @@ export function createGenieTools(params: {
         durationMs: Date.now() - start,
         summary: `${safe.code}: ${safe.message}`,
         error: safe.message,
-      };
-      onToolTrace?.(trace);
+      });
       return {
         ok: false,
         errorCode: safe.code,
@@ -546,7 +678,11 @@ export function createGenieTools(params: {
           'add_to_cart',
           toolCallId,
           args,
-          () => addToCart(auth, args, new Date(), { constraints: turnConstraints }),
+          (txCtx) =>
+            addToCart(auth, args, new Date(), {
+              constraints: turnConstraints,
+              ...(txCtx ? { tx: txCtx.tx, afterCommit: txCtx.afterCommit } : {}),
+            }),
           (cart) =>
             `Cart v${cart.version}: ${cart.itemCount} item(s), subtotal ₹${cart.subtotal}`,
         ),
@@ -561,7 +697,11 @@ export function createGenieTools(params: {
           'update_cart_item',
           toolCallId,
           args,
-          () => updateCartItem(auth, args, new Date(), { constraints: turnConstraints }),
+          (txCtx) =>
+            updateCartItem(auth, args, new Date(), {
+              constraints: turnConstraints,
+              ...(txCtx ? { tx: txCtx.tx, afterCommit: txCtx.afterCommit } : {}),
+            }),
           (cart) =>
             `Updated cart v${cart.version}: ${cart.itemCount} item(s), subtotal ₹${cart.subtotal}`,
         ),
@@ -576,7 +716,11 @@ export function createGenieTools(params: {
           'clear_cart',
           toolCallId,
           args,
-          () => clearCart(auth),
+          (txCtx) =>
+            clearCart(
+              auth,
+              txCtx ? { tx: txCtx.tx, afterCommit: txCtx.afterCommit } : undefined,
+            ),
           (cart) => `Cleared cart (v${cart.version})`,
         ),
     }),
@@ -606,7 +750,11 @@ export function createGenieTools(params: {
           'preview_order',
           toolCallId,
           args,
-          () => previewOrder(auth, args, new Date(), { constraints: turnConstraints }),
+          (txCtx) =>
+            previewOrder(auth, args, new Date(), {
+              constraints: turnConstraints,
+              ...(txCtx ? { tx: txCtx.tx, afterCommit: txCtx.afterCommit } : {}),
+            }),
           (preview) =>
             `Preview ready: ₹${preview.subtotal}, ETA ${preview.estimatedEtaMinutes}m`,
         ),
@@ -623,7 +771,7 @@ export function createGenieTools(params: {
           'place_order',
           toolCallId,
           args,
-          async () => {
+          async (txCtx) => {
             if (!canPlaceOrderThisTurn) {
               throw new AppError(
                 'CONFIRMATION_REQUIRED_FROM_USER',
@@ -635,7 +783,10 @@ export function createGenieTools(params: {
               auth,
               { confirmationId: args.confirmationId },
               new Date(),
-              { constraints: turnConstraints },
+              {
+                constraints: turnConstraints,
+                ...(txCtx ? { tx: txCtx.tx, afterCommit: txCtx.afterCommit } : {}),
+              },
             );
           },
           (order) =>
@@ -669,7 +820,13 @@ export function createGenieTools(params: {
           'cancel_order',
           toolCallId,
           args,
-          () => cancelOrder(auth, args),
+          (txCtx) =>
+            cancelOrder(
+              auth,
+              args,
+              new Date(),
+              txCtx ? { tx: txCtx.tx, afterCommit: txCtx.afterCommit } : undefined,
+            ),
           (res) => res.message,
         ),
     }),
