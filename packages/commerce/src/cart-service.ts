@@ -4,14 +4,130 @@ import {
   HIGH_VALUE_THRESHOLD_INR,
   calculateEtaMinutes,
   checkRestaurantAvailability,
+  normalizeAllergenList,
   type AddToCartInput,
   type CartOutput,
+  type DietType,
+  type TurnConstraints,
   type UpdateCartItemInput,
   type VegType,
 } from '@twiggy/shared';
 import type { AuthContext } from './auth-service.js';
 import { getDeliveryModelConfig } from './catalog-service.js';
 import { AppError } from './errors.js';
+
+const DIET_STRICTNESS: Record<DietType, number> = {
+  nonveg: 0,
+  eggetarian: 1,
+  veg: 2,
+  jain: 3,
+};
+
+/**
+ * Merges optional turn/request constraints into an effective read-only policy profile.
+ * Strictly tightening-only: never loosens diet, removes allergens, or raises budget.
+ */
+export function applyTurnConstraintsToProfile(
+  profile: { diet: DietType; allergens: string[]; defaultBudget: number | null },
+  constraints?: TurnConstraints,
+): { diet: DietType; allergens: string[]; defaultBudget: number | null } {
+  if (!constraints) {
+    return profile;
+  }
+
+  let diet: DietType = profile.diet;
+  if (constraints.jainFriendly === true && DIET_STRICTNESS.jain > DIET_STRICTNESS[diet]) {
+    diet = 'jain';
+  } else if (constraints.vegOnly === true && DIET_STRICTNESS.veg > DIET_STRICTNESS[diet]) {
+    diet = 'veg';
+  }
+
+  const allergens = normalizeAllergenList([
+    ...profile.allergens,
+    ...(constraints.excludedAllergens ?? []),
+  ]);
+
+  let defaultBudget = profile.defaultBudget;
+  if (
+    constraints.maxTotalBudgetInr !== undefined &&
+    constraints.maxTotalBudgetInr !== null
+  ) {
+    defaultBudget =
+      defaultBudget === null
+        ? constraints.maxTotalBudgetInr
+        : Math.min(defaultBudget, constraints.maxTotalBudgetInr);
+  }
+
+  return { diet, allergens, defaultBudget };
+}
+
+export function mergeTighterTurnConstraints(
+  prev?: TurnConstraints,
+  next?: TurnConstraints,
+): TurnConstraints | undefined {
+  if (!prev && !next) return undefined;
+  const maxBudgetCandidates = [prev?.maxTotalBudgetInr, next?.maxTotalBudgetInr].filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0,
+  );
+  return {
+    vegOnly: Boolean(prev?.vegOnly || next?.vegOnly) || undefined,
+    jainFriendly: Boolean(prev?.jainFriendly || next?.jainFriendly) || undefined,
+    excludedAllergens: normalizeAllergenList([
+      ...(prev?.excludedAllergens ?? []),
+      ...(next?.excludedAllergens ?? []),
+    ]),
+    excludedIngredients: [
+      ...new Set([
+        ...(prev?.excludedIngredients ?? []).map((x) => x.trim().toLowerCase()),
+        ...(next?.excludedIngredients ?? []).map((x) => x.trim().toLowerCase()),
+      ]),
+    ].filter(Boolean),
+    maxTotalBudgetInr:
+      maxBudgetCandidates.length > 0 ? Math.min(...maxBudgetCandidates) : null,
+  };
+}
+
+export function findExcludedIngredientMatches(
+  dishName: string,
+  excludedIngredients?: readonly string[],
+): string[] {
+  if (!excludedIngredients || excludedIngredients.length === 0) return [];
+  const lowerName = dishName.toLowerCase();
+  const hits: string[] = [];
+  for (const rawTerm of excludedIngredients) {
+    const term = rawTerm.trim().toLowerCase();
+    if (!term) continue;
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(`\\b${escaped}s?\\b`, 'i');
+    if (regex.test(lowerName) && !hits.includes(term)) {
+      hits.push(term);
+    }
+  }
+  return hits;
+}
+
+export async function assertSameCityOrder(
+  userId: string,
+  userCity: string,
+  restaurantCity: string,
+  restaurantName: string,
+  restaurantOriginalId: string,
+): Promise<void> {
+  if (restaurantCity.trim().toLowerCase() !== userCity.trim().toLowerCase()) {
+    await recordAuditEvent({
+      userId,
+      action: 'CROSS_CITY_ORDER_BLOCKED',
+      resourceId: restaurantOriginalId,
+      outcome: 'BLOCKED',
+      details: { userCity, restaurantCity },
+    });
+    throw new AppError(
+      'CROSS_CITY_ORDER',
+      422,
+      `Cannot order from "${restaurantName}" in ${restaurantCity} while your delivery city is ${userCity}. Change your delivery city in Profile first or pick a restaurant in ${userCity}.`,
+    );
+  }
+}
 
 type CartWithItems = Prisma.CartGetPayload<{
   include: {
@@ -100,6 +216,9 @@ async function fetchActiveCart(
   tx: Prisma.TransactionClient,
   userId: string,
 ): Promise<CartWithItems> {
+  // Serialize active-cart creation and mutation per user (paired with PostgreSQL partial unique index)
+  await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
+
   const existing = await tx.cart.findFirst({
     where: { userId, status: 'ACTIVE' },
     orderBy: { updatedAt: 'desc' },
@@ -118,6 +237,7 @@ async function fetchActiveCart(
   });
 
   if (existing) {
+    await tx.$queryRaw`SELECT id FROM carts WHERE id = ${existing.id} FOR UPDATE`;
     return existing;
   }
 
@@ -201,7 +321,11 @@ export async function addToCart(
   auth: AuthContext,
   input: AddToCartInput,
   now: Date = new Date(),
-  options: { replaceRestaurantCart?: boolean; ignoreProfileBudget?: boolean } = {},
+  options: {
+    replaceRestaurantCart?: boolean;
+    ignoreProfileBudget?: boolean;
+    constraints?: TurnConstraints;
+  } = {},
 ): Promise<CartOutput> {
   if (!Number.isInteger(input.quantity) || input.quantity < 1 || input.quantity > 25) {
     throw new AppError(
@@ -225,6 +349,15 @@ export async function addToCart(
     throw new AppError('DISH_NOT_FOUND', 404, `Dish "${input.dishId}" was not found.`);
   }
 
+  // Finding 4: Reject cross-city orders deterministically
+  await assertSameCityOrder(
+    auth.userId,
+    auth.profile.city,
+    dish.restaurant.city,
+    dish.restaurant.name,
+    dish.restaurant.originalId,
+  );
+
   const availability = checkRestaurantAvailability(
     dish.restaurant.isOpen,
     dish.restaurant.openingHours,
@@ -246,7 +379,32 @@ export async function addToCart(
     );
   }
 
-  const dishPolicy = evaluateDishPolicy(auth.profile, {
+  // Finding 3: Apply current-message/turn diet, allergen, ingredient & budget restrictions
+  const effectiveProfile = applyTurnConstraintsToProfile(
+    auth.profile,
+    options.constraints,
+  );
+  const excludedIngHits = findExcludedIngredientMatches(
+    dish.name,
+    options.constraints?.excludedIngredients,
+  );
+  if (excludedIngHits.length > 0) {
+    await recordAuditEvent({
+      userId: auth.userId,
+      action: 'CART_ADD_BLOCKED_EXCLUDED_INGREDIENT',
+      resourceId: dish.originalId,
+      outcome: 'BLOCKED',
+      details: { excludedIngHits },
+    });
+    throw new AppError(
+      'POLICY_VIOLATION',
+      422,
+      `"${dish.name}" matches your excluded ingredient(s): ${excludedIngHits.join(', ')}.`,
+      { excludedIngredients: excludedIngHits },
+    );
+  }
+
+  const dishPolicy = evaluateDishPolicy(effectiveProfile, {
     id: dish.originalId,
     name: dish.name,
     vegType: dish.vegType as VegType,
@@ -262,8 +420,8 @@ export async function addToCart(
       resourceId: dish.originalId,
       outcome: 'BLOCKED',
       details: {
-        diet: auth.profile.diet,
-        allergens: auth.profile.allergens,
+        diet: effectiveProfile.diet,
+        allergens: effectiveProfile.allergens,
         reasons: dishPolicy.reasons,
       },
     });
@@ -277,7 +435,6 @@ export async function addToCart(
   const updated = await prisma.$transaction(
     async (tx) => {
       const cart = await fetchActiveCart(tx, auth.userId);
-      await tx.$queryRaw`SELECT id FROM carts WHERE id = ${cart.id} FOR UPDATE`;
 
       if (
         cart.restaurantId &&
@@ -333,8 +490,11 @@ export async function addToCart(
         },
       ];
 
-      const cartPolicy = evaluateCartPolicy(auth.profile, prospectiveItems, {
-        enforceProfileBudget: !options.ignoreProfileBudget,
+      const enforceBudget =
+        !options.ignoreProfileBudget ||
+        options.constraints?.maxTotalBudgetInr !== undefined;
+      const cartPolicy = evaluateCartPolicy(effectiveProfile, prospectiveItems, {
+        enforceProfileBudget: enforceBudget,
       });
 
       if (!cartPolicy.allowed) {
@@ -347,7 +507,7 @@ export async function addToCart(
           message,
           {
             subtotal: cartPolicy.subtotal,
-            budgetLimit: auth.profile.defaultBudget,
+            budgetLimit: effectiveProfile.defaultBudget,
             requiresHighValueApproval: cartPolicy.requiresHighValueApproval,
           },
         );
@@ -407,7 +567,7 @@ export async function updateCartItem(
   auth: AuthContext,
   input: UpdateCartItemInput,
   now: Date = new Date(),
-  options: { ignoreProfileBudget?: boolean } = {},
+  options: { ignoreProfileBudget?: boolean; constraints?: TurnConstraints } = {},
 ): Promise<CartOutput> {
   if (!Number.isInteger(input.quantity) || input.quantity < 0 || input.quantity > 25) {
     throw new AppError(
@@ -431,10 +591,24 @@ export async function updateCartItem(
     throw new AppError('DISH_NOT_FOUND', 404, `Dish "${input.dishId}" was not found.`);
   }
 
+  if (input.quantity > 0) {
+    await assertSameCityOrder(
+      auth.userId,
+      auth.profile.city,
+      dish.restaurant.city,
+      dish.restaurant.name,
+      dish.restaurant.originalId,
+    );
+  }
+
+  const effectiveProfile = applyTurnConstraintsToProfile(
+    auth.profile,
+    options.constraints,
+  );
+
   const updated = await prisma.$transaction(
     async (tx) => {
       const cart = await fetchActiveCart(tx, auth.userId);
-      await tx.$queryRaw`SELECT id FROM carts WHERE id = ${cart.id} FOR UPDATE`;
       const existingItem = cart.items.find((item) => item.dishId === dish.id);
 
       if (!existingItem && input.quantity === 0) {
@@ -452,6 +626,18 @@ export async function updateCartItem(
             'RESTAURANT_CLOSED',
             409,
             `Cannot update cart for "${dish.restaurant.name}": ${availability.reason}`,
+          );
+        }
+
+        const excludedIngHits = findExcludedIngredientMatches(
+          dish.name,
+          options.constraints?.excludedIngredients,
+        );
+        if (excludedIngHits.length > 0) {
+          throw new AppError(
+            'POLICY_VIOLATION',
+            422,
+            `"${dish.name}" matches your excluded ingredient(s): ${excludedIngHits.join(', ')}.`,
           );
         }
 
@@ -494,8 +680,11 @@ export async function updateCartItem(
           },
         ];
 
-        const cartPolicy = evaluateCartPolicy(auth.profile, prospectiveItems, {
-          enforceProfileBudget: !options.ignoreProfileBudget,
+        const enforceBudget =
+          !options.ignoreProfileBudget ||
+          options.constraints?.maxTotalBudgetInr !== undefined;
+        const cartPolicy = evaluateCartPolicy(effectiveProfile, prospectiveItems, {
+          enforceProfileBudget: enforceBudget,
         });
         if (!cartPolicy.allowed) {
           const message =

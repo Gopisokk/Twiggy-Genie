@@ -122,6 +122,9 @@ model Dish {
   @@map("dishes")
 }
 
+// Note: A PostgreSQL partial unique index ("carts_one_active_per_user_idx")
+// enforces at most one status='ACTIVE' cart per user_id (see migration
+// 20261227000000_one_active_cart_per_user). GROUP_CHECKOUT carts remain isolated.
 model Cart {
   id           String   @id @default(cuid())
   userId       String   @map("user_id")

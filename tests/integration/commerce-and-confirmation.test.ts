@@ -54,21 +54,51 @@ describe('Commerce services, availability, confirmation state machine, and order
       addToCart(auth, { dishId: 'D0301', quantity: 1 }, DAYTIME_IST),
     ).rejects.toMatchObject({ code: 'RESTAURANT_CLOSED' });
 
-    // R010 is 18:00-02:00 in Hyderabad (D0226..D0250) -> closed at 14:00 IST, open at 23:30 IST
+    // Finding 4: Bengaluru user CANNOT add Hyderabad dish D0226 (R010) even during late-night hours
     await expect(
       addToCart(auth, { dishId: 'D0226', quantity: 1 }, DAYTIME_IST),
+    ).rejects.toMatchObject({ code: 'CROSS_CITY_ORDER' });
+    await expect(
+      addToCart(auth, { dishId: 'D0226', quantity: 1 }, LATE_NIGHT_IST),
+    ).rejects.toMatchObject({ code: 'CROSS_CITY_ORDER' });
+
+    // Hyderabad user verifies R010 (18:00-02:00 IST) is closed at 14:00 IST and open at 23:30 IST
+    const hydTok = await createEvalUserToken({
+      diet: 'nonveg',
+      allergens: [],
+      city: 'Hyderabad',
+      budget: 5000,
+    });
+    const hydAuth = await authenticateBearerToken(`Bearer ${hydTok.token}`);
+    await expect(
+      addToCart(hydAuth, { dishId: 'D0226', quantity: 1 }, DAYTIME_IST),
     ).rejects.toMatchObject({ code: 'RESTAURANT_CLOSED' });
 
     const lateCart = await addToCart(
-      auth,
+      hydAuth,
       { dishId: 'D0226', quantity: 1 },
       LATE_NIGHT_IST,
     );
     expect(lateCart.restaurantId).toBe('R010');
 
-    // Trying to add dish from R001 without clearing triggers MIXED_RESTAURANT_CART
+    // Trying to add a Bengaluru dish (D0001) to a Hyderabad user's cart is rejected with CROSS_CITY_ORDER
     await expect(
-      addToCart(auth, { dishId: 'D0001', quantity: 1 }, DAYTIME_IST),
+      addToCart(hydAuth, { dishId: 'D0001', quantity: 1 }, DAYTIME_IST),
+    ).rejects.toMatchObject({ code: 'CROSS_CITY_ORDER' });
+
+    // Trying to add a dish from another Bengaluru restaurant without clearing triggers MIXED_RESTAURANT_CART
+    await addToCart(auth, { dishId: 'D0001', quantity: 1 }, DAYTIME_IST);
+    const otherBlrDish = await prisma.dish.findFirstOrThrow({
+      where: {
+        restaurant: {
+          city: 'Bengaluru',
+          isOpen: true,
+          originalId: { not: 'R001' },
+        },
+      },
+    });
+    await expect(
+      addToCart(auth, { dishId: otherBlrDish.originalId, quantity: 1 }, DAYTIME_IST),
     ).rejects.toMatchObject({ code: 'MIXED_RESTAURANT_CART' });
 
     await clearCart(auth);

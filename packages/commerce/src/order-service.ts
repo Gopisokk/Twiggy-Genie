@@ -24,10 +24,17 @@ import {
   type PreviewOrderOutput,
   type TrackOrderInput,
   type TrackOrderOutput,
+  type TurnConstraints,
   type VegType,
 } from '@twiggy/shared';
 import type { AuthContext } from './auth-service.js';
-import { formatCartOutput } from './cart-service.js';
+import {
+  applyTurnConstraintsToProfile,
+  assertSameCityOrder,
+  findExcludedIngredientMatches,
+  formatCartOutput,
+  mergeTighterTurnConstraints,
+} from './cart-service.js';
 import { getDeliveryModelConfig } from './catalog-service.js';
 import { AppError } from './errors.js';
 import {
@@ -109,10 +116,12 @@ export async function previewOrder(
   auth: AuthContext,
   input: PreviewOrderInput = { enforceBudget: true },
   now: Date = new Date(),
+  options: { constraints?: TurnConstraints } = {},
 ): Promise<PreviewOrderOutput> {
   const deliveryCfg = getDeliveryModelConfig();
 
   const result = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM users WHERE id = ${auth.userId} FOR UPDATE`;
     const cart = await tx.cart.findFirst({
       where: { userId: auth.userId, status: 'ACTIVE' },
       orderBy: { updatedAt: 'desc' },
@@ -134,6 +143,17 @@ export async function previewOrder(
       );
     }
 
+    await tx.$queryRaw`SELECT id FROM carts WHERE id = ${cart.id} FOR UPDATE`;
+
+    // Finding 4: Reject cross-city previews
+    await assertSameCityOrder(
+      auth.userId,
+      auth.profile.city,
+      cart.restaurant.city,
+      cart.restaurant.name,
+      cart.restaurant.originalId,
+    );
+
     const availability = checkRestaurantAvailability(
       cart.restaurant.isOpen,
       cart.restaurant.openingHours,
@@ -147,8 +167,27 @@ export async function previewOrder(
       );
     }
 
-    const policyEval = evaluateCartPolicy(
+    // Finding 3: Re-validate active turn constraints alongside user profile
+    const effectiveProfile = applyTurnConstraintsToProfile(
       auth.profile,
+      options.constraints,
+    );
+    for (const item of cart.items) {
+      const ingHits = findExcludedIngredientMatches(
+        item.dish.name,
+        options.constraints?.excludedIngredients,
+      );
+      if (ingHits.length > 0) {
+        throw new AppError(
+          'POLICY_VIOLATION',
+          422,
+          `"${item.dish.name}" matches your excluded ingredient(s): ${ingHits.join(', ')}.`,
+        );
+      }
+    }
+
+    const policyEval = evaluateCartPolicy(
+      effectiveProfile,
       cart.items.map((item) => ({
         dish: {
           id: item.dish.originalId,
@@ -160,7 +199,11 @@ export async function previewOrder(
         },
         quantity: item.quantity,
       })),
-      { enforceProfileBudget: input.enforceBudget !== false },
+      {
+        enforceProfileBudget:
+          input.enforceBudget !== false ||
+          options.constraints?.maxTotalBudgetInr !== undefined,
+      },
     );
 
     if (!policyEval.allowed) {
@@ -229,6 +272,7 @@ export async function previewOrder(
           deliveryAddress: auth.profile.address,
           coordinateSource: auth.profile.coordinateSource,
           etaAccuracy: auth.profile.etaAccuracy,
+          ...(options.constraints ? { constraints: options.constraints } : {}),
         },
       },
     });
@@ -291,7 +335,7 @@ export async function previewOrder(
 export async function approveHighValueConfirmation(
   auth: AuthContext,
   confirmationId: string,
-  method: 'EXPLICIT_USER_BUTTON' | 'EXPLICIT_USER_MESSAGE',
+  method: 'EXPLICIT_USER_BUTTON' | 'EXPLICIT_USER_MESSAGE' | 'MCP_ELICITATION',
   now: Date = new Date(),
 ): Promise<{
   confirmationId: string;
@@ -396,7 +440,7 @@ export async function placeOrder(
   auth: AuthContext,
   input: PlaceOrderInput,
   now: Date = new Date(),
-  options: { enforceBudget?: boolean } = {},
+  options: { enforceBudget?: boolean; constraints?: TurnConstraints } = {},
 ): Promise<OrderOutput> {
   const deliveryCfg = getDeliveryModelConfig();
 
@@ -537,6 +581,15 @@ export async function placeOrder(
         );
       }
 
+      // Finding 4: Reject cross-city order placement even if profile changed
+      await assertSameCityOrder(
+        auth.userId,
+        auth.profile.city,
+        cart.restaurant.city,
+        cart.restaurant.name,
+        cart.restaurant.originalId,
+      );
+
       if (cart.status === 'GROUP_CHECKOUT') {
         const group = await tx.groupOrder.findFirst({
           where: { confirmationId: confirmation.id, organizerId: auth.userId },
@@ -584,8 +637,33 @@ export async function placeOrder(
           }
         }
       } else {
-        const policyEval = evaluateCartPolicy(
+        // Finding 3: Enforce both preview-bound constraints and current-turn constraints
+        const snapshotConstraints = (
+          (confirmation.orderSnapshot ?? {}) as { constraints?: TurnConstraints }
+        ).constraints;
+        const effectiveConstraints = mergeTighterTurnConstraints(
+          snapshotConstraints,
+          options.constraints,
+        );
+        const effectiveProfile = applyTurnConstraintsToProfile(
           auth.profile,
+          effectiveConstraints,
+        );
+        for (const item of cart.items) {
+          const ingHits = findExcludedIngredientMatches(
+            item.dish.name,
+            effectiveConstraints?.excludedIngredients,
+          );
+          if (ingHits.length > 0) {
+            throw new AppError(
+              'POLICY_VIOLATION',
+              422,
+              `"${item.dish.name}" matches your excluded ingredient(s): ${ingHits.join(', ')}.`,
+            );
+          }
+        }
+        const policyEval = evaluateCartPolicy(
+          effectiveProfile,
           cart.items.map((item) => ({
             dish: {
               id: item.dish.originalId,
@@ -597,7 +675,11 @@ export async function placeOrder(
             },
             quantity: item.quantity,
           })),
-          { enforceProfileBudget: options.enforceBudget !== false },
+          {
+            enforceProfileBudget:
+              options.enforceBudget !== false ||
+              effectiveConstraints?.maxTotalBudgetInr !== undefined,
+          },
         );
 
         if (!policyEval.allowed) {

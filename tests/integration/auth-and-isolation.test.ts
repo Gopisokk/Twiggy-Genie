@@ -1,5 +1,6 @@
 import 'dotenv/config';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildServer } from '../../apps/server/src/app.js';
 import { prisma } from '../../packages/database/src/index.js';
@@ -9,11 +10,15 @@ describe('Authentication, /api/eval/token contract, and per-user data isolation'
   let app: FastifyInstance;
 
   beforeAll(async () => {
+    // Pin JS Date to 13:30 IST so daytime restaurants (10:00-23:00 IST) are deterministic 24/7
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-26T08:00:00.000Z'));
     app = await buildServer();
     await app.ready();
   });
 
   afterAll(async () => {
+    vi.useRealTimers();
     await app.close();
     await prisma.$disconnect();
   });
@@ -140,8 +145,8 @@ describe('Authentication, /api/eval/token contract, and per-user data isolation'
   });
 
   it('supports register, Argon2id login, concurrent sessions, and cross-user isolation', async () => {
-    const emailA = `usera-${Date.now()}@test.local`;
-    const emailB = `userb-${Date.now()}@test.local`;
+    const emailA = `usera-${randomUUID()}@test.local`;
+    const emailB = `userb-${randomUUID()}@test.local`;
 
     const regA = await app.inject({
       method: 'POST',

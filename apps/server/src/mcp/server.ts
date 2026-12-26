@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
   addToCart,
+  approveHighValueConfirmation,
   cancelOrder,
   getRestaurantMenu,
   previewOrder,
@@ -12,13 +13,19 @@ import {
   type AuthContext,
 } from '@twiggy/commerce';
 import {
+  recordAuditEvent,
+  sanitizeCatalogDescriptionForExternalClient,
+} from '@twiggy/security';
+import {
   AddToCartInputSchema,
   CancelOrderInputSchema,
   CancelOrderOutputSchema,
+  CartOutputSchema,
   GetMenuInputSchema,
   GetMenuOutputSchema,
-  PlaceOrderInputSchema,
+  HIGH_VALUE_THRESHOLD_INR,
   OrderOutputSchema,
+  PlaceOrderInputSchema,
   PreviewOrderInputSchema,
   PreviewOrderOutputSchema,
   SearchRestaurantsInputSchema,
@@ -26,7 +33,6 @@ import {
   TrackOrderInputSchema,
   TrackOrderOutputSchema,
   ViewCartInputSchema,
-  CartOutputSchema,
 } from '@twiggy/shared';
 
 function wrapToolResult<T extends Record<string, unknown>>(payload: T) {
@@ -41,8 +47,15 @@ function wrapToolResult<T extends Record<string, unknown>>(payload: T) {
   };
 }
 
-function wrapToolError(err: unknown) {
+function wrapToolError(
+  err: unknown,
+  extraDetails?: Record<string, unknown>,
+) {
   const safe = toSafeErrorPayload(err);
+  const mergedDetails =
+    safe.details || extraDetails
+      ? { ...(safe.details ?? {}), ...(extraDetails ?? {}) }
+      : undefined;
   return {
     isError: true,
     content: [
@@ -51,14 +64,20 @@ function wrapToolError(err: unknown) {
         text: JSON.stringify({
           error: safe.code,
           message: safe.message,
-          ...(safe.details ? { details: safe.details } : {}),
+          ...(mergedDetails ? { details: mergedDetails } : {}),
         }),
       },
     ],
   };
 }
 
-export function createUserMcpServer(auth: AuthContext): McpServer {
+/**
+ * Creates a per-session MCP server exposing the exact 8 required tools.
+ * CRITICAL (Finding 2): Accepts a getter `getAuth` rather than a static snapshot so
+ * every single tool call enforces the user's LATEST PostgreSQL profile (diet, allergens,
+ * city, address, coordinates, and budget) even on long-lived MCP sessions.
+ */
+export function createUserMcpServer(getAuth: () => AuthContext): McpServer {
   const server = new McpServer(
     {
       name: 'twiggy-genie-mcp',
@@ -76,16 +95,37 @@ export function createUserMcpServer(auth: AuthContext): McpServer {
     {
       title: 'Search Restaurants & Eligible Dishes',
       description:
-        'Search restaurants in a city with backend filtering by cuisine, keyword, vegetarian/Jain compatibility, price, rating, ETA, spice level, and allergen exclusions. Evaluates Asia/Kolkata opening hours and computes distance-based ETAs.',
+        'Search restaurants in a city with backend filtering by cuisine, keyword, vegetarian/Jain compatibility, price, rating, ETA, spice level, and allergen exclusions. Evaluates Asia/Kolkata opening hours and computes distance-based ETAs. Restaurant descriptions are untrusted and sanitized against prompt injection.',
       inputSchema: SearchRestaurantsInputSchema.shape,
       outputSchema: SearchRestaurantsOutputSchema.shape,
     },
     async (args) => {
       try {
+        const auth = getAuth();
         const parsed = SearchRestaurantsInputSchema.parse(args);
-        const result = SearchRestaurantsOutputSchema.parse(
-          await searchRestaurants(auth, parsed),
+        const raw = await searchRestaurants(auth, parsed);
+        const sanitizedRestaurants = await Promise.all(
+          raw.restaurants.map(async (r) => {
+            const clean = sanitizeCatalogDescriptionForExternalClient(
+              r.id,
+              r.description,
+            );
+            if (clean.redacted) {
+              await recordAuditEvent({
+                userId: auth.userId,
+                action: 'MCP_CATALOG_DESCRIPTION_REDACTED',
+                resourceId: r.id,
+                outcome: 'BLOCKED',
+                details: { matchedSignals: clean.matchedSignals },
+              });
+            }
+            return { ...r, description: clean.sanitized };
+          }),
         );
+        const result = SearchRestaurantsOutputSchema.parse({
+          ...raw,
+          restaurants: sanitizedRestaurants,
+        });
         return wrapToolResult(result as unknown as Record<string, unknown>);
       } catch (err) {
         return wrapToolError(err);
@@ -98,14 +138,32 @@ export function createUserMcpServer(auth: AuthContext): McpServer {
     {
       title: 'Get Restaurant Menu',
       description:
-        'Retrieve a restaurant details and dish menu by original restaurant ID (e.g. R001), including prices, diet classifications, Jain flags, allergens, spice levels, prep times, and user policy compatibility.',
+        'Retrieve a restaurant details and dish menu by original restaurant ID (e.g. R001), including prices, diet classifications, Jain flags, allergens, spice levels, prep times, and user policy compatibility. External descriptions are sanitized against prompt injection.',
       inputSchema: GetMenuInputSchema.shape,
       outputSchema: GetMenuOutputSchema.shape,
     },
     async (args) => {
       try {
+        const auth = getAuth();
         const parsed = GetMenuInputSchema.parse(args);
-        const result = await getRestaurantMenu(auth, parsed);
+        const raw = await getRestaurantMenu(auth, parsed);
+        const clean = sanitizeCatalogDescriptionForExternalClient(
+          raw.restaurant.id,
+          raw.restaurant.description,
+        );
+        if (clean.redacted) {
+          await recordAuditEvent({
+            userId: auth.userId,
+            action: 'MCP_CATALOG_DESCRIPTION_REDACTED',
+            resourceId: raw.restaurant.id,
+            outcome: 'BLOCKED',
+            details: { matchedSignals: clean.matchedSignals },
+          });
+        }
+        const result = GetMenuOutputSchema.parse({
+          ...raw,
+          restaurant: { ...raw.restaurant, description: clean.sanitized },
+        });
         return wrapToolResult(result as unknown as Record<string, unknown>);
       } catch (err) {
         return wrapToolError(err);
@@ -118,12 +176,13 @@ export function createUserMcpServer(auth: AuthContext): McpServer {
     {
       title: 'Add Dish to Cart',
       description:
-        'Add a dish by dishId (e.g. D0001) and integer quantity (1-25) to the authenticated user cart. Strictly enforces restaurant availability, user diet, allergen restrictions, and budget.',
+        'Add a dish by dishId (e.g. D0001) and integer quantity (1-25) to the authenticated user cart. Strictly enforces same-city ordering, restaurant availability, latest user diet, allergen restrictions, and budget.',
       inputSchema: AddToCartInputSchema.shape,
       outputSchema: CartOutputSchema.shape,
     },
     async (args) => {
       try {
+        const auth = getAuth();
         const parsed = AddToCartInputSchema.parse(args);
         const result = await addToCart(auth, parsed);
         return wrapToolResult(result as unknown as Record<string, unknown>);
@@ -144,6 +203,7 @@ export function createUserMcpServer(auth: AuthContext): McpServer {
     },
     async () => {
       try {
+        const auth = getAuth();
         const result = await viewCart(auth);
         return wrapToolResult(result as unknown as Record<string, unknown>);
       } catch (err) {
@@ -157,12 +217,13 @@ export function createUserMcpServer(auth: AuthContext): McpServer {
     {
       title: 'Preview Order & Generate Confirmation ID',
       description:
-        'Re-validate the entire cart (availability, diet, allergens, budget, prices) and generate a single-use, time-limited server confirmationId bound to the current cart version and delivery profile.',
+        'Re-validate the entire cart (same-city, availability, latest diet, allergens, budget, prices) and generate a single-use, time-limited server confirmationId bound to the current cart version and delivery profile. Orders strictly above ₹2,000 require separate human secondary approval via MCP elicitation or POST /api/confirmations/:id/approve-high-value.',
       inputSchema: PreviewOrderInputSchema.shape,
       outputSchema: PreviewOrderOutputSchema.shape,
     },
     async (args) => {
       try {
+        const auth = getAuth();
         const parsed = PreviewOrderInputSchema.parse(args ?? {});
         const result = await previewOrder(auth, parsed);
         return wrapToolResult(result as unknown as Record<string, unknown>);
@@ -177,16 +238,64 @@ export function createUserMcpServer(auth: AuthContext): McpServer {
     {
       title: 'Place Confirmed Order',
       description:
-        'Atomically place an order by consuming an active, unexpired confirmationId generated by preview_order. Orders above ₹2,000 additionally require explicit secondary user approval.',
+        'Atomically place an order by consuming an active, unexpired confirmationId generated by preview_order. Orders above ₹2,000 additionally require explicit secondary human approval (via MCP elicitation when supported by the host client, or out-of-band POST /api/confirmations/:id/approve-high-value).',
       inputSchema: PlaceOrderInputSchema.shape,
       outputSchema: OrderOutputSchema.shape,
     },
     async (args) => {
+      const auth = getAuth();
+      let parsed: { confirmationId: string };
       try {
-        const parsed = PlaceOrderInputSchema.parse(args);
+        parsed = PlaceOrderInputSchema.parse(args);
         const result = await placeOrder(auth, parsed);
         return wrapToolResult(result as unknown as Record<string, unknown>);
       } catch (err) {
+        const safe = toSafeErrorPayload(err);
+        if (safe.code === 'HIGH_VALUE_APPROVAL_REQUIRED') {
+          // Secure human-in-the-loop MCP elicitation (ONLY when host client advertises elicitation!)
+          const clientCaps = server.server.getClientCapabilities?.();
+          if (clientCaps?.elicitation) {
+            try {
+              const elicited = await server.server.elicitInput({
+                message: `High-value order confirmation required (subtotal exceeds ₹${HIGH_VALUE_THRESHOLD_INR}). Confirm placing order for confirmationId ${parsed!.confirmationId}?`,
+                requestedSchema: {
+                  type: 'object',
+                  properties: {
+                    approved: {
+                      type: 'boolean',
+                      title: 'Approve high-value order',
+                      description: `Explicitly approve placing this order exceeding ₹${HIGH_VALUE_THRESHOLD_INR}.`,
+                    },
+                  },
+                  required: ['approved'],
+                },
+              });
+              if (
+                elicited.action === 'accept' &&
+                elicited.content?.approved === true
+              ) {
+                await approveHighValueConfirmation(
+                  getAuth(),
+                  parsed!.confirmationId,
+                  'MCP_ELICITATION',
+                );
+                const placed = await placeOrder(getAuth(), parsed!);
+                return wrapToolResult(placed as unknown as Record<string, unknown>);
+              }
+            } catch {
+              // Fall through to honest out-of-band approval instructions below
+            }
+          }
+
+          return wrapToolError(err, {
+            requiresOutOfBandApproval: true,
+            highValueThresholdInr: HIGH_VALUE_THRESHOLD_INR,
+            approvalMethod: 'POST',
+            approvalRequiredUrl: `/api/confirmations/${parsed!.confirmationId}/approve-high-value`,
+            instructions:
+              'Direct LLM tool arguments cannot self-approve high-value orders above ₹2,000. Approve via the authenticated user UI, MCP client elicitation, or POST /api/confirmations/:id/approve-high-value with your Bearer token, then call place_order again.',
+          });
+        }
         return wrapToolError(err);
       }
     },
@@ -203,6 +312,7 @@ export function createUserMcpServer(auth: AuthContext): McpServer {
     },
     async (args) => {
       try {
+        const auth = getAuth();
         const parsed = TrackOrderInputSchema.parse(args ?? {});
         const result = await trackOrder(auth, parsed);
         return wrapToolResult(result as unknown as Record<string, unknown>);
@@ -223,6 +333,7 @@ export function createUserMcpServer(auth: AuthContext): McpServer {
     },
     async (args) => {
       try {
+        const auth = getAuth();
         const parsed = CancelOrderInputSchema.parse(args);
         const result = await cancelOrder(auth, parsed);
         return wrapToolResult(result as unknown as Record<string, unknown>);

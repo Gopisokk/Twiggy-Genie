@@ -22,6 +22,7 @@ import {
   PreviewOrderInputSchema,
   SearchRestaurantsInputSchema,
   TERMINAL_ORDER_STATUSES,
+  TurnConstraintsSchema,
   UpdateCartItemInputSchema,
   type OrderOutput,
 } from '@twiggy/shared';
@@ -124,12 +125,16 @@ export async function registerCommerceRoutes(app: FastifyInstance): Promise<void
     const auth = await requireAuth(request);
     const body = AddToCartInputSchema.extend({
       replaceRestaurantCart: z.boolean().optional(),
+      constraints: TurnConstraintsSchema.optional(),
     }).parse(request.body);
     const cart = await addToCart(
       auth,
       { dishId: body.dishId, quantity: body.quantity },
       new Date(),
-      { replaceRestaurantCart: body.replaceRestaurantCart },
+      {
+        replaceRestaurantCart: body.replaceRestaurantCart,
+        constraints: body.constraints,
+      },
     );
     return { cart };
   });
@@ -138,7 +143,10 @@ export async function registerCommerceRoutes(app: FastifyInstance): Promise<void
     const auth = await requireAuth(request);
     const params = z.object({ dishId: z.string().min(1) }).parse(request.params);
     const body = z
-      .object({ quantity: z.number().int().min(0).max(25) })
+      .object({
+        quantity: z.number().int().min(0).max(25),
+        constraints: TurnConstraintsSchema.optional(),
+      })
       .parse(request.body);
     const cart = await updateCartItem(
       auth,
@@ -146,6 +154,8 @@ export async function registerCommerceRoutes(app: FastifyInstance): Promise<void
         dishId: params.dishId,
         quantity: body.quantity,
       }),
+      new Date(),
+      { constraints: body.constraints },
     );
     return { cart };
   });
@@ -165,8 +175,15 @@ export async function registerCommerceRoutes(app: FastifyInstance): Promise<void
 
   app.post('/api/orders/preview', async (request) => {
     const auth = await requireAuth(request);
-    const input = PreviewOrderInputSchema.parse(request.body ?? {});
-    const preview = await previewOrder(auth, input);
+    const body = PreviewOrderInputSchema.extend({
+      constraints: TurnConstraintsSchema.optional(),
+    }).parse(request.body ?? {});
+    const preview = await previewOrder(
+      auth,
+      { enforceBudget: body.enforceBudget },
+      new Date(),
+      { constraints: body.constraints },
+    );
     return { preview };
   });
 
@@ -183,8 +200,15 @@ export async function registerCommerceRoutes(app: FastifyInstance): Promise<void
 
   app.post('/api/orders', async (request, reply) => {
     const auth = await requireAuth(request);
-    const input = PlaceOrderInputSchema.parse(request.body);
-    const order = await placeOrder(auth, input);
+    const body = PlaceOrderInputSchema.extend({
+      constraints: TurnConstraintsSchema.optional(),
+    }).parse(request.body);
+    const order = await placeOrder(
+      auth,
+      { confirmationId: body.confirmationId },
+      new Date(),
+      { constraints: body.constraints },
+    );
     return reply.status(201).send({ order });
   });
 
