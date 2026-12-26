@@ -42,8 +42,15 @@ export class ProviderHealthManager {
     modelId: string,
     usage?: { promptTokens?: number; completionTokens?: number },
     now = new Date(),
+    expectedFailureEpoch?: number,
   ): void {
-    this.quotaManager.recordSuccess(providerId, modelId, usage, now);
+    this.quotaManager.recordSuccess(
+      providerId,
+      modelId,
+      usage,
+      now,
+      expectedFailureEpoch,
+    );
   }
 
   public async onSuccessAsync(
@@ -51,8 +58,15 @@ export class ProviderHealthManager {
     modelId: string,
     usage?: { promptTokens?: number; completionTokens?: number },
     now = new Date(),
+    expectedFailureEpoch?: number,
   ): Promise<void> {
-    await this.quotaManager.recordSuccessAndPersist(providerId, modelId, usage, now);
+    await this.quotaManager.recordSuccessAndPersist(
+      providerId,
+      modelId,
+      usage,
+      now,
+      expectedFailureEpoch,
+    );
   }
 
   public onFailure(

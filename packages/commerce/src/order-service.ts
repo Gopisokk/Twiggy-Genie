@@ -116,11 +116,15 @@ export async function previewOrder(
   auth: AuthContext,
   input: PreviewOrderInput = { enforceBudget: true },
   now: Date = new Date(),
-  options: { constraints?: TurnConstraints } = {},
+  options: {
+    constraints?: TurnConstraints;
+    tx?: Prisma.TransactionClient;
+    afterCommit?: Array<() => void>;
+  } = {},
 ): Promise<PreviewOrderOutput> {
   const deliveryCfg = getDeliveryModelConfig();
 
-  const result = await prisma.$transaction(async (tx) => {
+  const runInTx = async (tx: Prisma.TransactionClient) => {
     await tx.$queryRaw`SELECT id FROM users WHERE id = ${auth.userId} FOR UPDATE`;
     const cart = await tx.cart.findFirst({
       where: { userId: auth.userId, status: 'ACTIVE' },
@@ -289,19 +293,38 @@ export async function previewOrder(
       requiresHighValueApproval,
       expiresAt,
     };
-  });
+  };
 
-  await recordAuditEvent({
-    userId: auth.userId,
-    action: 'ORDER_PREVIEW_CREATED',
-    resourceId: result.confirmationId,
-    outcome: 'ALLOWED',
-    details: {
-      subtotal: result.subtotal,
-      cartVersion: result.cartVersion,
-      requiresHighValueApproval: result.requiresHighValueApproval,
-    },
-  });
+  const result = options.tx ? await runInTx(options.tx) : await prisma.$transaction(runInTx);
+
+  const emit = () => {
+    void recordAuditEvent({
+      userId: auth.userId,
+      action: 'ORDER_PREVIEW_CREATED',
+      resourceId: result.confirmationId,
+      outcome: 'ALLOWED',
+      details: {
+        subtotal: result.subtotal,
+        cartVersion: result.cartVersion,
+        requiresHighValueApproval: result.requiresHighValueApproval,
+      },
+    });
+  };
+  if (options.tx && options.afterCommit) {
+    options.afterCommit.push(emit);
+  } else if (!options.tx) {
+    await recordAuditEvent({
+      userId: auth.userId,
+      action: 'ORDER_PREVIEW_CREATED',
+      resourceId: result.confirmationId,
+      outcome: 'ALLOWED',
+      details: {
+        subtotal: result.subtotal,
+        cartVersion: result.cartVersion,
+        requiresHighValueApproval: result.requiresHighValueApproval,
+      },
+    });
+  }
 
   return {
     confirmationId: result.confirmationId,
@@ -440,12 +463,23 @@ export async function placeOrder(
   auth: AuthContext,
   input: PlaceOrderInput,
   now: Date = new Date(),
-  options: { enforceBudget?: boolean; constraints?: TurnConstraints } = {},
+  options: {
+    enforceBudget?: boolean;
+    constraints?: TurnConstraints;
+    tx?: Prisma.TransactionClient;
+    afterCommit?: Array<() => void>;
+  } = {},
 ): Promise<OrderOutput> {
   const deliveryCfg = getDeliveryModelConfig();
 
-  const placed = await prisma.$transaction(
-    async (tx) => {
+  let deferredDeniedAudit: {
+    action: string;
+    resourceId: string;
+    outcome: 'DENIED' | 'BLOCKED';
+    details?: Record<string, unknown>;
+  } | null = null;
+
+  const runInTx = async (tx: Prisma.TransactionClient) => {
       // Lock the confirmation row exclusively so concurrent place_order requests serialize deterministically
       await tx.$queryRaw`SELECT id FROM order_confirmations WHERE id = ${input.confirmationId} FOR UPDATE`;
       const confirmation = await tx.orderConfirmation.findUnique({
@@ -453,12 +487,11 @@ export async function placeOrder(
       });
 
       if (!confirmation) {
-        await recordAuditEvent({
-          userId: auth.userId,
+        deferredDeniedAudit = {
           action: 'ORDER_PLACE_INVALID_CONFIRMATION',
           resourceId: input.confirmationId,
           outcome: 'DENIED',
-        });
+        };
         throw new AppError(
           'CONFIRMATION_INVALID',
           400,
@@ -467,12 +500,11 @@ export async function placeOrder(
       }
 
       if (confirmation.userId !== auth.userId) {
-        await recordAuditEvent({
-          userId: auth.userId,
+        deferredDeniedAudit = {
           action: 'ORDER_PLACE_CROSS_USER_CONFIRMATION',
           resourceId: input.confirmationId,
           outcome: 'DENIED',
-        });
+        };
         throw new AppError(
           'CONFIRMATION_FORBIDDEN',
           403,
@@ -481,12 +513,11 @@ export async function placeOrder(
       }
 
       if (confirmation.consumedAt !== null) {
-        await recordAuditEvent({
-          userId: auth.userId,
+        deferredDeniedAudit = {
           action: 'ORDER_PLACE_REUSED_CONFIRMATION',
           resourceId: input.confirmationId,
           outcome: 'DENIED',
-        });
+        };
         throw new AppError(
           'CONFIRMATION_ALREADY_USED',
           409,
@@ -495,12 +526,11 @@ export async function placeOrder(
       }
 
       if (confirmation.expiresAt.getTime() <= now.getTime()) {
-        await recordAuditEvent({
-          userId: auth.userId,
+        deferredDeniedAudit = {
           action: 'ORDER_PLACE_EXPIRED_CONFIRMATION',
           resourceId: input.confirmationId,
           outcome: 'DENIED',
-        });
+        };
         throw new AppError(
           'CONFIRMATION_EXPIRED',
           410,
@@ -698,13 +728,12 @@ export async function placeOrder(
         formattedCart.subtotal > HIGH_VALUE_THRESHOLD_INR &&
         confirmation.approvalLevel !== 'HIGH_VALUE_APPROVED'
       ) {
-        await recordAuditEvent({
-          userId: auth.userId,
+        deferredDeniedAudit = {
           action: 'ORDER_PLACE_BLOCKED_HIGH_VALUE',
           resourceId: confirmation.id,
           outcome: 'BLOCKED',
           details: { subtotal: formattedCart.subtotal },
-        });
+        };
         throw new AppError(
           'HIGH_VALUE_APPROVAL_REQUIRED',
           409,
@@ -839,29 +868,87 @@ export async function placeOrder(
       }
 
       return { order, updatedGroupView };
-    },
-  );
+  };
 
-  await recordAuditEvent({
-    userId: auth.userId,
-    action: 'ORDER_PLACED',
-    resourceId: placed.order.id,
-    outcome: 'ALLOWED',
-    details: {
-      subtotal: placed.order.subtotal,
-      restaurantId: placed.order.restaurant.originalId,
-    },
-  });
+  let placed: Awaited<ReturnType<typeof runInTx>>;
+  try {
+    placed = options.tx
+      ? await runInTx(options.tx)
+      : await prisma.$transaction(runInTx, { maxWait: 10000, timeout: 15000 });
+  } catch (err) {
+    // Emit denied/blocked audit strictly AFTER the transaction releases its pooled DB connection
+    // to eliminate pool-starvation self-deadlock (P2024) on constrained pools (e.g. 2-vCPU CI).
+    if (deferredDeniedAudit) {
+      const evt = deferredDeniedAudit as {
+        action: string;
+        resourceId: string;
+        outcome: 'DENIED' | 'BLOCKED';
+        details?: Record<string, unknown>;
+      };
+      if (options.tx) {
+        void recordAuditEvent({
+          userId: auth.userId,
+          action: evt.action,
+          resourceId: evt.resourceId,
+          outcome: evt.outcome,
+          details: evt.details,
+        });
+      } else {
+        await recordAuditEvent({
+          userId: auth.userId,
+          action: evt.action,
+          resourceId: evt.resourceId,
+          outcome: evt.outcome,
+          details: evt.details,
+        });
+      }
+    }
+    throw err;
+  }
 
   const formatted = formatOrderOutput(placed.order);
-  orderEvents.emitOrderUpdate({ userId: auth.userId, order: formatted });
-  if (placed.updatedGroupView) {
-    groupOrderEvents.emitGroupUpdate(
-      placed.updatedGroupView.id,
-      redactGroupOrderViewForBroadcast(placed.updatedGroupView),
-    );
+  const emit = () => {
+    void recordAuditEvent({
+      userId: auth.userId,
+      action: 'ORDER_PLACED',
+      resourceId: placed.order.id,
+      outcome: 'ALLOWED',
+      details: {
+        subtotal: placed.order.subtotal,
+        restaurantId: placed.order.restaurant.originalId,
+      },
+    });
+    orderEvents.emitOrderUpdate({ userId: auth.userId, order: formatted });
+    if (placed.updatedGroupView) {
+      groupOrderEvents.emitGroupUpdate(
+        placed.updatedGroupView.id,
+        redactGroupOrderViewForBroadcast(placed.updatedGroupView),
+      );
+    }
+    void recomputeOrderDerivedPreferences(auth.userId).catch(() => {});
+  };
+  if (options.tx && options.afterCommit) {
+    options.afterCommit.push(emit);
+  } else if (!options.tx) {
+    await recordAuditEvent({
+      userId: auth.userId,
+      action: 'ORDER_PLACED',
+      resourceId: placed.order.id,
+      outcome: 'ALLOWED',
+      details: {
+        subtotal: placed.order.subtotal,
+        restaurantId: placed.order.restaurant.originalId,
+      },
+    });
+    orderEvents.emitOrderUpdate({ userId: auth.userId, order: formatted });
+    if (placed.updatedGroupView) {
+      groupOrderEvents.emitGroupUpdate(
+        placed.updatedGroupView.id,
+        redactGroupOrderViewForBroadcast(placed.updatedGroupView),
+      );
+    }
+    void recomputeOrderDerivedPreferences(auth.userId).catch(() => {});
   }
-  void recomputeOrderDerivedPreferences(auth.userId).catch(() => {});
   return formatted;
 }
 
@@ -911,9 +998,9 @@ export async function cancelOrder(
   auth: AuthContext,
   input: CancelOrderInput,
   now: Date = new Date(),
+  options: { tx?: Prisma.TransactionClient; afterCommit?: Array<() => void> } = {},
 ): Promise<CancelOrderOutput> {
-  const updated = await prisma.$transaction(
-    async (tx) => {
+  const runInTx = async (tx: Prisma.TransactionClient) => {
       await tx.$queryRaw`SELECT id FROM orders WHERE id = ${input.orderId} FOR UPDATE`;
       const order = await tx.order.findFirst({
         where: {
@@ -978,18 +1065,31 @@ export async function cancelOrder(
           history: true,
         },
       });
-    },
-  );
+  };
 
-  await recordAuditEvent({
-    userId: auth.userId,
-    action: 'ORDER_CANCELLED',
-    resourceId: updated.id,
-    outcome: 'ALLOWED',
-  });
+  const updated = options.tx ? await runInTx(options.tx) : await prisma.$transaction(runInTx);
 
   const formattedCancelled = formatOrderOutput(updated);
-  orderEvents.emitOrderUpdate({ userId: auth.userId, order: formattedCancelled });
+  const emit = () => {
+    void recordAuditEvent({
+      userId: auth.userId,
+      action: 'ORDER_CANCELLED',
+      resourceId: updated.id,
+      outcome: 'ALLOWED',
+    });
+    orderEvents.emitOrderUpdate({ userId: auth.userId, order: formattedCancelled });
+  };
+  if (options.tx && options.afterCommit) {
+    options.afterCommit.push(emit);
+  } else if (!options.tx) {
+    await recordAuditEvent({
+      userId: auth.userId,
+      action: 'ORDER_CANCELLED',
+      resourceId: updated.id,
+      outcome: 'ALLOWED',
+    });
+    orderEvents.emitOrderUpdate({ userId: auth.userId, order: formattedCancelled });
+  }
 
   return {
     order: formattedCancelled,

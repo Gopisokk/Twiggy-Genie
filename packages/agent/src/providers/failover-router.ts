@@ -259,6 +259,10 @@ export async function executeWithProviderFailover(params: {
     let movedToNextProvider = false;
     for (let tryNum = 0; tryNum < maxSameProviderTries; tryNum += 1) {
       const t0 = Date.now();
+      const observedFailureEpoch = params.quotaManager.getState(
+        entry.providerId,
+        entry.modelId,
+      ).failureEpoch;
       params.onBeforeAttempt?.(entry, i);
       try {
         const output = await params.executeAttempt({
@@ -267,10 +271,16 @@ export async function executeWithProviderFailover(params: {
           messages: attemptMessages,
           isFailover: lastFailedEntry !== null,
         });
-        await healthManager.onSuccessAsync(entry.providerId, entry.modelId, {
-          promptTokens: output.promptTokens,
-          completionTokens: output.completionTokens,
-        });
+        await healthManager.onSuccessAsync(
+          entry.providerId,
+          entry.modelId,
+          {
+            promptTokens: output.promptTokens,
+            completionTokens: output.completionTokens,
+          },
+          new Date(),
+          observedFailureEpoch,
+        );
         attempts.push({
           providerId: entry.providerId,
           modelId: entry.modelId,
