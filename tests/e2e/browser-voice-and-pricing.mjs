@@ -293,6 +293,27 @@ async function main() {
 
     // TEST 1 & 6: Finding 6 (sync lock on double-click) + Finding 1a (Discard prevents upload)
     await loadChatWithMode('default');
+
+    // TTS ("Read replies aloud") defaults ON and persists mute/unmute across reloads
+    const initialTtsLabel = await cdp.eval(`(() => {
+      const btn = document.querySelector('button[aria-label="Mute replies"], button[aria-label="Read replies aloud"]');
+      return btn ? btn.getAttribute('aria-label') : null;
+    })()`);
+    assert.equal(initialTtsLabel, 'Mute replies', `Expected TTS to default ON (aria-label="Mute replies"), got ${initialTtsLabel}`);
+    await cdp.eval(`document.querySelector('button[aria-label="Mute replies"]').click();`);
+    await waitForPage(cdp, `document.querySelector('button[aria-label="Read replies aloud"]') !== null`);
+    await cdp.send('Page.reload');
+    await waitForPage(cdp, `location.pathname === "/chat" && document.querySelector('button[aria-label="Read replies aloud"]') !== null`);
+    const persistedMuted = await cdp.eval(`localStorage.getItem('twiggy_genie_tts_enabled')`);
+    assert.equal(persistedMuted, 'false', `Expected muted preference persisted as "false", got ${persistedMuted}`);
+    await cdp.eval(`document.querySelector('button[aria-label="Read replies aloud"]').click();`);
+    await waitForPage(cdp, `document.querySelector('button[aria-label="Mute replies"]') !== null`);
+    await cdp.send('Page.reload');
+    await waitForPage(cdp, `location.pathname === "/chat" && document.querySelector('button[aria-label="Mute replies"]') !== null`);
+    const persistedOn = await cdp.eval(`localStorage.getItem('twiggy_genie_tts_enabled')`);
+    assert.equal(persistedOn, 'true', `Expected unmuted preference persisted as "true", got ${persistedOn}`);
+    console.log('PASS: TTS defaults ON on first visit and persists mute/unmute across reloads');
+
     await cdp.eval('window.__voiceTest.holdGetUserMedia = true;');
     await cdp.eval(`
       const btn = document.querySelector('button[title*="Voice ordering"]');

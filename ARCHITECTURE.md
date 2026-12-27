@@ -4,36 +4,37 @@
 
 Twiggy Genie is engineered as a **TypeScript-first monorepo** with strict separation between untrusted conversational inputs, deterministic security policies, transactional commerce state, and external protocol adapters.
 
-```text
-                ┌───────────────────────────┐
-                │   Next.js Web App (:3000) │
-                │  Discover / Genie / Cart  │
-                └─────────────┬─────────────┘
-                              │ REST + SSE (Bearer Token)
-┌───────────────────────┐     ▼
-│ External MCP Clients  │   ┌──────────────────────────────────────────┐
-│ (Inspector, Claude,   ├──▶│ Fastify API & Streamable HTTP Server     │
-│  Cursor) via /mcp     │   │ (:4000)                                  │
-└───────────────────────┘   │  ├── REST Routes (/api/*)                │
-                            │  ├── SSE Streams (/api/chat,             │
-                            │  │   /api/orders/stream)                 │
-                            │  └── MCP Streamable HTTP (/mcp — 8 tools)│
-                            └───────────────┬──────────────────────────┘
-                                            │ Calls shared services
-          ┌─────────────────────────────────┼─────────────────────────────────┐
-          ▼                                 ▼                                 ▼
-┌────────────────────┐           ┌────────────────────┐           ┌────────────────────┐
-│  @twiggy/agent     │──────────▶│ @twiggy/commerce   │◀──────────│ @twiggy/security   │
-│  State Machine +   │           │ Auth, Catalog,     │           │ Argon2id, SHA-256, │
-│  Vercel AI SDK     │           │ Cart, Confirmation │           │ Diet/Allergen/     │
-│  Tool Orchestrator │           │ & Order Simulator  │           │ Budget & Injection │
-└────────────────────┘           └─────────┬──────────┘           └────────────────────┘
-                                           │
-                                           ▼
-                                ┌────────────────────┐
-                                │ @twiggy/database   │
-                                │ Prisma + PostgreSQL│
-                                └────────────────────┘
+```mermaid
+flowchart TB
+    Web["Next.js 15 Web App (:3000)<br/>Discover · Genie · Cart · Orders · Profile"]
+    MCPClient["External MCP Clients<br/>(Inspector, Claude Desktop, Cursor)"]
+    Monitor["UptimeRobot Free (5 min)<br/>GET /live (no DB wakeup)"]
+
+    subgraph Server["Fastify 5 Server (:4000, Render Free Docker)"]
+        REST["REST API (/api/*)"]
+        SSE["SSE Streams (/api/chat, /api/orders/stream)"]
+        MCPEndpoint["MCP Streamable HTTP (/mcp — 8 exact tools)"]
+        Probes["/live (no DB) · /health (DB check)"]
+    end
+
+    Agent["@twiggy/agent<br/>State Machine + 5-Provider Free LLM Failover"]
+    Commerce["@twiggy/commerce<br/>Auth · Catalog · Cart · Confirmations · Event Simulator"]
+    Security["@twiggy/security<br/>Argon2id · SHA-256 · Policy Engine · Injection Fence"]
+    DB[("PostgreSQL 16 (Neon Free)<br/>Pooled DATABASE_URL + Direct DIRECT_URL")]
+    Weather["Open-Meteo API<br/>(City-level forecast cache)"]
+
+    Monitor -->|"HTTP GET /live"| Probes
+    Web -->|"REST + SSE (Bearer Token)"| REST
+    Web -->|"SSE"| SSE
+    MCPClient -->|"Streamable HTTP + Bearer"| MCPEndpoint
+    REST --> Commerce
+    SSE --> Agent
+    SSE --> Commerce
+    MCPEndpoint --> Commerce
+    Agent --> Commerce
+    Commerce --> Security
+    Commerce --> DB
+    Commerce --> Weather
 ```
 
 ### Core Design Principle: Single Authoritative Security Boundary
@@ -45,22 +46,46 @@ REST endpoints (`/api/*`), the Streamable HTTP MCP endpoint (`/mcp`), and the Ge
 
 All commerce, session, conversation, and audit records live in PostgreSQL with explicit foreign keys, unique constraints, and transactional boundaries:
 
+```mermaid
+erDiagram
+    users ||--|| user_profiles : has
+    users ||--o{ auth_sessions : owns
+    users ||--o{ carts : owns
+    users ||--o{ order_confirmations : creates
+    users ||--o{ orders : places
+    users ||--o{ conversations : starts
+    users ||--o{ user_preferences : remembers
+    users ||--o{ audit_events : logs
+    restaurants ||--o{ dishes : serves
+    restaurants ||--o{ carts : selected_in
+    restaurants ||--o{ orders : fulfills
+    carts ||--o{ cart_items : contains
+    carts ||--o{ order_confirmations : locks
+    dishes ||--o{ cart_items : added_as
+    dishes ||--o{ order_items : snapshotted_as
+    orders ||--o{ order_items : includes
+    orders ||--o{ order_status_events : transitions
+    conversations ||--o{ conversation_messages : stores
+```
+
 | Table | Purpose | Key Constraints & Isolation |
 | --- | --- | --- |
-| `users` | Account credentials (`email`, `password_hash`) | Unique `email`; eval users use non-verifiable sentinel |
+| `users` | Account credentials (`email`, `password_hash`, `is_eval_user`) | Unique `email`; eval users use non-verifiable sentinel & TTL cleanup |
 | `auth_sessions` | Opaque bearer token sessions | Stores `token_hash` (SHA-256) only, `expires_at`, `revoked_at` |
-| `user_profiles` | City, coordinates, diet, allergens, `default_budget`, `preferred_language`, `memory_opt_out`, `enable_contextual_recommendations`, `enable_weather_recommendations` | `address` nullable (never invented for eval users) |
+| `user_profiles` | City, coordinates, `coordinate_source`, diet, allergens, `default_budget`, `preferred_language` (`english` default), opt-outs | `address` nullable (never invented for eval users) |
 | `user_preferences` | Per-user order-derived (`ORDER_DERIVED`) and explicit (`EXPLICIT_USER`) memory | Scoped strictly by `user_id`; unique `(user_id, kind, key)`; deletable & opt-outable |
 | `restaurants` | 120 seeded restaurants (`R001`–`R120`) | `original_id` unique; verbatim `description` preserved |
 | `dishes` | 3,000 seeded dishes (`D0001`–`D3000`) | `original_id` unique; FK to `restaurants`; normalized `allergens[]` |
-| `carts` | Per-user shopping carts | Scoped by `user_id`; integer `version` incremented on every mutation |
+| `carts` | Per-user shopping carts | Partial unique index enforces ≤ 1 `ACTIVE` cart per `user_id`; `version` incremented on every mutation |
 | `cart_items` | Dish line items in active cart | Unique `(cart_id, dish_id)`; `unit_price` sourced from DB |
 | `order_confirmations` | Server-side confirmation locks | Random `conf_*` ID, `cart_version`, `cart_hash`, `approval_level`, `expires_at`, `consumed_at` |
 | `orders` | Confirmed food orders | Unique `confirmation_id`; `delivery_address_snapshot` JSON |
 | `order_items` | Immutable line items snapshot | Authoritative `dish_original_id`, `dish_name`, `unit_price`, `quantity` |
 | `order_status_events` | Timestamped lifecycle audit trail | Auto-increment `seq` for SSE `id:` and `Last-Event-ID` recovery |
-| `conversations` & `conversation_messages` | Persistent Genie chat & state machine | `user_id` scoped; `metadata` holds real tool-call traces |
+| `conversations` & `conversation_messages` | Persistent Genie chat & state machine | `user_id` scoped; `metadata` holds sanitized tool-call traces & `idempotencyKey` |
 | `audit_events` | Security & policy telemetry | Sensitive tokens/passwords redacted before persistence |
+| `provider_quota_states` & `provider_failover_events` | Durable multi-provider cooldowns & failover log | Atomic `ON CONFLICT` upsert with `failure_epoch` fencing; no ephemeral disk state in prod |
+| `tool_execution_records` | Idempotent tool-call ledger | Unique `(operation_id, invocation_key)` committed atomically in same DB transaction as mutation |
 
 ---
 
@@ -223,4 +248,21 @@ Twiggy Genie separates model routing from commerce security across five independ
   - During mid-turn failover, changed-quantity `add_to_cart` retries for a dish already added in the same turn are blocked (`DUPLICATE_MUTATION_BLOCKED`) to prevent quantity stacking (`1 + 2 = 3`), while intentional edits via `update_cart_item` or a new turn remain permitted. `preview_order` hashes `cartVersion` so failover before cart edits returns the exact same `confirmationId`, while edits allow fresh previews.
   - On mid-turn failover, `buildToolCheckpointMessages` attaches a provider-portable summary of already-executed tool results and emits `event: text_reset` + `event: provider_switch` over SSE. Hydrated `tool_execution_records` are also pushed into `toolTraces` (`deduplicated: true`) so execution visibility survives failover/retries.
   - **Deterministic Read-Only Catalog Grounding (`orchestrator.ts`)**: If a provider skips `search_restaurants` on a concrete dish/cuisine/diet/allergen/budget turn, returns `0` matches due to an artificially divided bulk `maxDishPrice`, or leaves an allergy-blocked zero-match search without naming the conflicting allergen, the orchestrator executes a safe read-only `searchRestaurants` lookup (never bypassing diet, allergen, or budget rules) so alternatives and `totalPayable > ₹2,000` estimates remain catalog-grounded.
+
+---
+
+## 11. Key Architectural Trade-offs
+
+| Decision | Chosen Design | Alternative Considered | Why Chosen / Trade-off |
+| --- | --- | --- | --- |
+| **Order Confirmation Authority** | Server-side `OrderConfirmation` (`conf_*`, `cartVersion`, `cartHash`, `FOR UPDATE`) | Prompt-only confirmation inside LLM memory | Eliminates prompt-injection and direct-MCP bypasses at the cost of one extra DB round-trip and preview expiry window (`300s`). |
+| **High-Value Gate (`₹2,000`)** | Evaluated on `totalPayable` (`subtotal + ₹30 + 5% GST`) | Evaluated on `subtotal` alone | Prevents fees/tax from pushing an unapproved order past `₹2,000` (e.g., `₹1,950` subtotal → `₹2,078` total payable). |
+| **MCP Session Storage** | Single-instance in-memory `Map` with idle TTL (`30m`) & caps (`200` global / `10` per user) | Redis-backed session store | Keeps deployment strictly zero-cost on Render Free with zero extra managed infra; trade-off is horizontal scaling requires sticky sessions or Redis. |
+| **Order Lifecycle Simulator** | Event-driven one-shot `setTimeout` + startup recovery | Fixed 3-second `setInterval` polling | Disarms completely when idle so Neon Free compute scales to zero instead of burning CU-hours. |
+| **Liveness vs Readiness Probes** | `/live` (no DB query) vs `/health` (DB + catalog counts) | Single `/health` endpoint | UptimeRobot & Render probes keep Render warm without waking Neon; DB outages are still caught by `/health`. |
+| **Prisma Connections** | Pooled `DATABASE_URL` + unpooled `DIRECT_URL` | Single connection URL | Compatible with Neon PgBouncer pooling in production while allowing reliable `prisma migrate deploy` schema locks. |
+| **LLM Cost & Reliability** | 5-provider free-tier failover (`gemini → groq → cloudflare → sambanova → openrouter`) with DB-persisted cooldowns | Single paid LLM API | Zero billing risk and uninterrupted demos under rate limits; trade-off is occasional higher latency and phrasing variance across fallback models. |
+| **Allergen Verification** | Strict deterministic filter over dataset `allergens[]` + honest disclaimer | Claiming dishes are "guaranteed allergen-free" | Prevents false safety assurances — catalog metadata cannot detect unlisted ingredients or kitchen cross-contact. |
+| **Scope Focus** | Retired Group Ordering (`20261227150000_remove_group_ordering`) | Keeping half-needed multi-user carts | Keeps database schema, UI navigation, and security surface focused tightly on individual ordering and the exact 8 MCP tools. |
+| **Language & Chat Style Defaults** | `english` + `en-IN` voice persisted in `localStorage` & profile; plain-text stripping | `auto` detection & raw Markdown rendering | Predictable first-visit UX and clean, natural human chat bubbles without stray `**`/`##` formatting symbols. |
 - **Diagnostics & Evaluation**: Authenticated `GET /api/llm/status` synchronizes from the durable store and exposes redacted non-secret health metadata (including `quotaStore: { kind, durable }` and `lastResetSource`, rendered in `/profile`). `scripts/eval.ts --provider=<id> [--model=<id>]` benchmarks individual providers without overwriting baseline reports.
