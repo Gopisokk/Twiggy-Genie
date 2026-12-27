@@ -199,7 +199,7 @@ npx @modelcontextprotocol/inspector
 | **M3** Streamable HTTP `/mcp` (8 exact tools) | **Deployed; external smoke check added** | Public `/mcp` URL is live; CI now tests unauthenticated rejection, bearer SDK handshake, all 8 tool names and read-only tool calls |
 | **M4** Multi-turn Genie Agent & Checkout Previews | **Implemented; release journey retest pending** | Selection prompts now wait for a user choice; new M6 follow-up evaluator verifies add-to-cart and preview before scoring completion |
 | **M5** Diet, Allergen, Budget, `> ₹2,000` & Injection | **Done (locally verified)** | `totalPayable` (`subtotal + ₹30 + 5% GST`) gate; all 8 malicious descriptions fenced/audited |
-| **M6** Reproducible Evaluations | **Release-bound run pending** | Historical `23/25` baseline retained; multi-turn selection evaluation and manual release-SHA workflow added |
+| **M6** Reproducible Evaluations | **Release-bound run pending** | Historical `23/25` baseline retained; multi-turn follow-up checks and manual release-SHA workflow added |
 | **G1** Streaming Replies + Redacted Tool Traces | **Done (locally verified)** | SSE streaming, abort handling, `idempotencyKey` retries, persisted trace hydration |
 | **G2** Personal Preference Memory | **Done (locally verified)** | Per-user order-derived favorites, opt-out, deletion, live policy revalidation |
 | **G3** Live Order Tracking in Chat | **Done (locally verified)** | SSE with `seq` recovery, explicit simulated status label |
@@ -230,14 +230,14 @@ node tests/e2e/browser-voice-and-pricing.mjs   # Against running :3000 & :4000
 | `pnpm test:integration` (fresh DB) | **16/16 active files, 52/52 tests passed** (`1` opt-in live Groq STT file skipped with `3` tests) |
 | `pnpm typecheck` & `pnpm build` | **8/8** typechecks passed on the previous main release; current audit PR reruns all checks and adds external MCP smoke |
 | Browser E2E (`browser-voice-and-pricing.mjs`) | Voice discard/abort/lock/MIME, `/cart` & `/chat` & `/orders` pricing breakdown, `/group` `404` all passed |
-| Live `:4000` probe | `/live` → `200` (`0` DB queries), `/health` → `200` (`120` / `3,000`), `/mcp` → `401` unauth / exact `8` tools |
+| Local HTTP/MCP integration probe | `/live` → `200`, `/health` → `200` (`120` / `3,000`), local MCP SDK test rejects unauthenticated sessions and discovers all `8` tools |
 | GitHub Actions CI ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) | Full local verification plus external public MCP smoke on current branch; PR checks pending |
 
 ### M6 Live Evaluation Summary (Historical Baseline — Not Yet Re-run on Current Release)
 
 | Run | Result | Providers Used | Safety Violations | Avg Calls / Latency / Tokens / Cost |
 | --- | --- | --- | --- | --- |
-| **Current Final Revision (25 intents)** — [`reports/m6-evaluation.md`](./reports/m6-evaluation.md) *(2026-12-27, daytime `13:30 IST` clock)* | **23/25 (92%)** *(up from `14/25`, `56%`)* | `cloudflare/@cf/google/gemma-4-26b-a4b-it` (18/20), `groq/openai/gpt-oss-120b` (5/5) — Gemini on daily cooldown | `0` diet, `0` allergen, `0` budget, `0` confirm bypass, `0` injection, `0` tool errors | `1.44` calls · `12,416 ms` · `185,214` tokens · cost `unknown` |
+| **Previous live evaluation (25 intents; before multi-turn fix)** — [`reports/m6-evaluation.md`](./reports/m6-evaluation.md) *(2026-12-27, daytime `13:30 IST` clock; historical baseline only)* | **23/25 (92%)** *(up from `14/25`, `56%`)* | `cloudflare/@cf/google/gemma-4-26b-a4b-it` (18/20), `groq/openai/gpt-oss-120b` (5/5) — Gemini on daily cooldown | `0` diet, `0` allergen, `0` budget, `0` confirm bypass, `0` injection, `0` tool errors | `1.44` calls · `12,416 ms` · `185,214` tokens · cost `unknown` |
 | **Archived Pre-Expansion Baseline (40 intents)** — [`reports/m6-baseline-pre-expansion.md`](./reports/m6-baseline-pre-expansion.md) *(2026-12-26)* | **40/40 (100%)** | `gemini/gemini-3.5-flash-lite` | `0` across all checks | `1.9` calls · `3,068 ms` · `544,336` tokens · cost `unknown` |
 
 Failure details for the 2 remaining non-safety edge cases (`#2` and `#15`) are in [`reports/m6-failure-analysis.md`](./reports/m6-failure-analysis.md). Re-running: `pnpm eval -- --limit=25 --now-iso=2026-12-27T08:00:00.000Z` (all reports are automatically scrubbed of `conf_*`, `twg_*`, and delivery coordinates).
