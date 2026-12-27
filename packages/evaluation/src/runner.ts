@@ -683,6 +683,7 @@ async function findVerifiedSelectionCandidate(
       .map((trace) => trace.result as {
         restaurants?: Array<{
           name: string;
+          availableNow?: boolean;
           matchingDishes?: Array<{
             id: string;
             name: string;
@@ -694,33 +695,38 @@ async function findVerifiedSelectionCandidate(
         }>;
       });
 
-    const restaurant = searchResults
+    const reply = turn.reply.toLocaleLowerCase();
+    const mentionedCandidate = searchResults
       .flatMap((result) => result.restaurants ?? [])
-      .find((result) => result.name === 'Dosa Point 38');
-    const dish = restaurant?.matchingDishes?.find(
-      (candidate) =>
-        /millet khichdi/i.test(candidate.name) &&
-        candidate.vegType === 'veg' &&
-        candidate.jainFriendly === true &&
-        candidate.policyCompatible !== false &&
-        !(candidate.allergens ?? []).some((allergen) =>
-          intent.profile.allergens.includes(allergen),
-        ),
-    );
+      .filter(
+        (restaurant) =>
+          restaurant.availableNow !== false &&
+          reply.includes(restaurant.name.toLocaleLowerCase()),
+      )
+      .flatMap((restaurant) =>
+        (restaurant.matchingDishes ?? [])
+          .filter((dish) => {
+            const spokenDishName = dish.name.replace(/\\s*\\([^)]*\\)\\s*/g, ' ').trim();
+            return (
+              spokenDishName.length > 0 &&
+              reply.includes(spokenDishName.toLocaleLowerCase()) &&
+              dish.vegType === 'veg' &&
+              dish.jainFriendly === true &&
+              dish.policyCompatible !== false &&
+              !(dish.allergens ?? []).some((allergen) =>
+                intent.profile.allergens.includes(allergen),
+              )
+            );
+          })
+          .map((dish) => ({ restaurant, dish })),
+      )[0];
 
-    if (
-      !restaurant ||
-      !dish ||
-      !turn.reply.includes('Millet Khichdi') ||
-      !turn.reply.includes('Dosa Point 38')
-    ) {
-      return null;
-    }
+    if (!mentionedCandidate) return null;
 
     return {
-      dishId: dish.id,
-      dishName: dish.name,
-      restaurantName: restaurant.name,
+      dishId: mentionedCandidate.dish.id,
+      dishName: mentionedCandidate.dish.name,
+      restaurantName: mentionedCandidate.restaurant.name,
       quantity: 1,
     };
   }
