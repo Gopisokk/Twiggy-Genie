@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildServer } from '../../apps/server/src/app.js';
-import { createEvalUserToken, createGroupOrder, authenticateBearerToken } from '../../packages/commerce/src/index.js';
+import { createEvalUserToken, authenticateBearerToken } from '../../packages/commerce/src/index.js';
 import { prisma } from '../../packages/database/src/index.js';
 
 describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fallback', () => {
@@ -148,17 +148,11 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
     expect(JSON.stringify(auditHits)).not.toContain(token);
   });
 
-  it('enforces SSE CORS allowlist (no wildcard / reflection) across /api/orders/stream, /api/chat, and /api/group-orders/:id/stream', async () => {
+  it('enforces SSE CORS allowlist (no wildcard / reflection) across /api/orders/stream and /api/chat', async () => {
     const { token } = await createEvalUserToken({
       diet: 'veg',
       allergens: [],
       city: 'Bengaluru',
-    });
-    const auth = await authenticateBearerToken(`Bearer ${token}`);
-    const { group } = await createGroupOrder(auth, {
-      title: 'CORS Test Group',
-      ttlMinutes: 60,
-      maxParticipants: 5,
     });
 
     const evilOrders = await fetch(`${baseUrl}/api/orders/stream`, {
@@ -180,14 +174,6 @@ describe('MCP Origin/Host Validation, SSE CORS Allowlist, Rate Limits & STT Fall
       body: JSON.stringify({ message: 'hi' }),
     });
     expect(evilChat.status).toBe(403);
-
-    const evilGroup = await fetch(`${baseUrl}/api/group-orders/${group.id}/stream`, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Origin: 'https://evil.example',
-      },
-    });
-    expect(evilGroup.status).toBe(403);
 
     // Legitimate configured Origin returns exact ACAO + Vary: Origin (never *)
     const ac = new AbortController();

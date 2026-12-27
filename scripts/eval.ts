@@ -15,6 +15,11 @@ async function main() {
   const delayArg = process.argv.find((a) => a.startsWith('--delay='));
   const providerArg = process.argv.find((a) => a.startsWith('--provider='));
   const modelArg = process.argv.find((a) => a.startsWith('--model='));
+  const nowIsoArg = process.argv.find((a) => a.startsWith('--now-iso='));
+  const rawNowIso = nowIsoArg?.split('=')[1]?.trim();
+  const parsedNow = rawNowIso ? new Date(rawNowIso) : undefined;
+  const now =
+    parsedNow && !Number.isNaN(parsedNow.getTime()) ? parsedNow : undefined;
   const rawProvider = providerArg?.split('=')[1]?.trim().toLowerCase();
   const providerOverride =
     rawProvider && (ALL_PROVIDER_IDS as readonly string[]).includes(rawProvider)
@@ -51,9 +56,10 @@ async function main() {
       : 4000,
     providerOverride,
     modelOverride,
+    now,
     onProgress: (index, total, res) => {
       console.log(
-        `[${index}/${total}] Intent #${res.id} (${res.city}, ${res.diet}) -> ${res.passed ? 'PASS' : 'FAIL'} | tools=${res.metrics.toolCalls} (${res.metrics.toolNames.join(',') || 'none'}) | retries=${res.metrics.retries} | ${res.metrics.latencyMs}ms${res.passed ? '' : ` | category=${res.failureCategory} | reasons=${res.failureReasons.join('; ')}`}`,
+        `[${index}/${total}] Intent #${res.id} (${res.city}, ${res.diet}, via ${res.providerUsed ?? '?'}/${res.modelUsed ?? '?'}) -> ${res.passed ? 'PASS' : 'FAIL'} | tools=${res.metrics.toolCalls} (${res.metrics.toolNames.join(',') || 'none'}) | retries=${res.metrics.retries} | ${res.metrics.latencyMs}ms${res.passed ? '' : ` | category=${res.failureCategory} | reasons=${res.failureReasons.join('; ')}`}`,
       );
     },
   });

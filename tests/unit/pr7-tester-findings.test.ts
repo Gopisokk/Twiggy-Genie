@@ -49,7 +49,7 @@ describe('PR #7 Tester Findings — Unit Regression Suite', () => {
         toolTraces: closedTraces,
       });
       expect(guarded.appendedNotice).toBeTruthy();
-      expect(guarded.text).toContain('does not support pre-ordering');
+      expect(guarded.text).toContain("can't pre-order");
       expect(guarded.text).toContain('10:00 IST today');
     });
 

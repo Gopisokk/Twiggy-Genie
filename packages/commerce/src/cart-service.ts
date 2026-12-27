@@ -300,7 +300,7 @@ export function formatCartOutput(
     taxAmount: pricing.taxAmount,
     totalPayable: pricing.totalPayable,
     estimatedEtaMinutes,
-    requiresHighValueApproval: subtotal > HIGH_VALUE_THRESHOLD_INR,
+    requiresHighValueApproval: pricing.totalPayable > HIGH_VALUE_THRESHOLD_INR,
     budgetLimit,
     exceedsBudget: budgetLimit !== null && pricing.totalPayable > budgetLimit,
     updatedAt: cart.updatedAt.toISOString(),

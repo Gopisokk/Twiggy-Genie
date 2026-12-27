@@ -11,7 +11,6 @@ import { registerAgentRoutes } from './routes/agent.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerCommerceRoutes } from './routes/commerce.js';
 import { registerFeatureRoutes } from './routes/features.js';
-import { registerGroupOrderRoutes } from './routes/group-orders.js';
 import { validateOriginHeader } from './security/origins.js';
 
 export async function buildServer(): Promise<FastifyInstance> {
@@ -28,7 +27,6 @@ export async function buildServer(): Promise<FastifyInstance> {
           'req.headers.cookie',
           'req.headers["x-api-key"]',
           'req.headers["x-goog-api-key"]',
-          'req.headers["x-group-participant-token"]',
           'req.body.password',
           'req.body.token',
           'req.body.apiKey',
@@ -84,7 +82,6 @@ export async function buildServer(): Promise<FastifyInstance> {
       'Mcp-Session-Id',
       'Last-Event-ID',
       'X-Request-Id',
-      'X-Group-Participant-Token',
       'Idempotency-Key',
     ],
     exposedHeaders: ['Mcp-Session-Id', 'X-Request-Id'],
@@ -181,7 +178,6 @@ export async function buildServer(): Promise<FastifyInstance> {
   await registerAuthRoutes(app);
   await registerCommerceRoutes(app);
   await registerFeatureRoutes(app);
-  await registerGroupOrderRoutes(app);
   await registerAgentRoutes(app);
   await registerMcpRoutes(app);
 

@@ -205,8 +205,8 @@ export function evaluateCartPolicy(
     budgetReason = `Order total ₹${pricing.totalPayable} (subtotal ₹${subtotal} + delivery ₹${pricing.deliveryFee} + GST ${pricing.taxRatePercent}% ₹${pricing.taxAmount}) exceeds spending limit of ₹${effectiveBudget}.`;
   }
 
-  // High-value secondary approval threshold (> ₹2,000) preserves subtotal semantics (₹1,999/₹2,000/₹2,001)
-  const requiresHighValueApproval = subtotal > HIGH_VALUE_THRESHOLD_INR;
+  // High-value secondary approval threshold (> ₹2,000) applies to total payable (subtotal + delivery + GST)
+  const requiresHighValueApproval = pricing.totalPayable > HIGH_VALUE_THRESHOLD_INR;
 
   return {
     allowed: itemViolations.length === 0 && !budgetViolation,

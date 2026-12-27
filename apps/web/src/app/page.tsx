@@ -1,164 +1,207 @@
 'use client';
 
-import React from 'react';
+import React, { useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
-  Sparkles,
-  ShieldCheck,
-  Terminal,
-  Clock,
-  Lock,
   ArrowRight,
+  MessageSquare,
+  Package,
+  Search,
+  ShieldCheck,
   UtensilsCrossed,
-  CheckCircle2,
 } from 'lucide-react';
 import { useAuth } from '@/components/auth-context';
-import { Badge, Button, Card } from '@/components/ui/primitives';
+import { BrandLogo } from '@/components/brand-logo';
+import { Button } from '@/components/ui/primitives';
+
+const FEATURED_CUISINES = [
+  'South Indian',
+  'North Indian',
+  'Biryani',
+  'Chinese',
+  'Street Food',
+  'Healthy',
+  'Seafood',
+  'Desserts',
+];
+
+const CITIES = ['Bengaluru', 'Mumbai', 'Delhi', 'Hyderabad', 'Pune', 'Chennai'];
 
 export default function LandingPage() {
+  const router = useRouter();
   const { user, profile } = useAuth();
+  const [search, setSearch] = useState('');
+
+  const handleSearch = (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = search.trim();
+    if (user) {
+      router.push(q ? `/discover?query=${encodeURIComponent(q)}` : '/discover');
+    } else {
+      router.push('/signup');
+    }
+  };
 
   return (
-    <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:py-16">
-      <section className="relative overflow-hidden rounded-3xl border border-stone-200 bg-gradient-to-br from-white via-[#fff9f5] to-[#fff1e6] p-8 shadow-soft sm:p-12 lg:p-16">
-        <div className="max-w-3xl">
-          <Badge tone="brand" className="mb-4 px-3 py-1 text-xs font-semibold">
-            <Sparkles className="h-3.5 w-3.5" />
-            Streamable HTTP MCP + Deterministic Commerce Guardrails
-          </Badge>
-          <h1 className="text-4xl font-extrabold tracking-tight text-ink-900 sm:text-5xl lg:text-6xl">
-            Order food safely with{' '}
-            <span className="bg-gradient-to-r from-brand-600 to-amber-600 bg-clip-text text-transparent">
-              Twiggy Genie
-            </span>
-          </h1>
-          <p className="mt-5 text-lg leading-relaxed text-ink-700 sm:text-xl">
-            Discover 120 restaurants and 3,000 dishes across Bengaluru, Mumbai, Delhi,
-            Hyderabad, Pune, and Chennai. Every order through Genie AI or external MCP
-            clients enforces strict diet, allergen, opening-hour, and server-side
-            confirmation policies in code.
-          </p>
-
-          <div className="mt-8 flex flex-wrap items-center gap-3">
-            {user ? (
-              <>
-                <Link href="/chat">
-                  <Button size="lg" className="gap-2">
-                    <Sparkles className="h-5 w-5" />
-                    Open Genie Chat
-                    <ArrowRight className="h-4 w-4" />
-                  </Button>
-                </Link>
-                <Link href="/discover">
-                  <Button variant="outline" size="lg" className="gap-2">
-                    <UtensilsCrossed className="h-4 w-4" />
-                    Browse {profile?.city ?? 'City'} Restaurants
-                  </Button>
-                </Link>
-              </>
-            ) : (
-              <>
-                <Link href="/signup">
-                  <Button size="lg" className="gap-2">
-                    Get Started Free
-                    <ArrowRight className="h-4 w-4" />
-                  </Button>
-                </Link>
-                <Link href="/login">
-                  <Button variant="outline" size="lg">
-                    Log In or Launch Eval Profile
-                  </Button>
-                </Link>
-              </>
-            )}
-          </div>
+    <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6 lg:py-16">
+      {/* Editorial Hero */}
+      <section className="mx-auto max-w-3xl text-center">
+        <div className="mb-6 flex justify-center">
+          <BrandLogo size="lg" markOnly />
         </div>
+        <h1 className="text-4xl font-bold tracking-[-0.03em] text-ink-900 sm:text-5xl lg:text-[56px] lg:leading-[1.08]">
+          Good food, thoughtfully tailored to you.
+        </h1>
+        <p className="mx-auto mt-5 max-w-xl text-base leading-relaxed text-ink-500 sm:text-lg">
+          Order from trusted local kitchens across six Indian cities. Browse menus,
+          ask Genie by text or voice, or split lunch with friends—always matched to
+          your diet and allergies.
+        </p>
 
-        <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {[
-            {
-              icon: ShieldCheck,
-              title: 'Diet & Allergen Engine',
-              desc: 'Deterministic checks for veg, jain, eggetarian, nonveg, and 7+ normalized allergen categories.',
-            },
-            {
-              icon: Lock,
-              title: 'Server Confirmation Lock',
-              desc: 'Single-use, expiring, version-bound confirmation IDs plus two-stage approval above ₹2,000.',
-            },
-            {
-              icon: Clock,
-              title: 'IST Hours & Haversine ETA',
-              desc: 'Real Asia/Kolkata schedules (including 18:00–02:00) and distance + prep ceiling ETA.',
-            },
-            {
-              icon: Terminal,
-              title: '8 Typed MCP Tools',
-              desc: 'Remote Streamable HTTP /mcp endpoint compatible with MCP Inspector, Claude Desktop, and Cursor.',
-            },
-          ].map((feat) => {
-            const Icon = feat.icon;
-            return (
-              <Card key={feat.title} className="bg-white/90 p-5 backdrop-blur-sm">
-                <div className="mb-3 inline-flex h-10 w-10 items-center justify-center rounded-xl bg-brand-50 text-brand-600">
-                  <Icon className="h-5 w-5" />
-                </div>
-                <h3 className="font-bold text-ink-900">{feat.title}</h3>
-                <p className="mt-1.5 text-sm leading-relaxed text-ink-500">
-                  {feat.desc}
-                </p>
-              </Card>
-            );
-          })}
+        {/* Primary Search / Quick Entry */}
+        <form
+          onSubmit={handleSearch}
+          className="mx-auto mt-8 flex max-w-xl flex-col gap-2 rounded-2xl border border-line bg-surface p-2 shadow-soft sm:flex-row sm:items-center"
+        >
+          <div className="relative flex-1">
+            <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-400" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search dishes, cuisines, or restaurants"
+              className="h-11 w-full rounded-xl bg-transparent pl-10 pr-3 text-sm text-ink-900 placeholder:text-ink-400 focus:outline-none"
+            />
+          </div>
+          <Button type="submit" size="lg" className="h-11 shrink-0 rounded-xl px-6">
+            {user ? 'Find food' : 'Get started'}
+          </Button>
+        </form>
+
+        {/* Secondary Quiet Links */}
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-sm text-ink-500">
+          {user ? (
+            <>
+              <Link
+                href="/chat"
+                className="inline-flex items-center gap-1.5 font-medium text-brand-600 hover:text-brand-700"
+              >
+                <MessageSquare className="h-4 w-4" />
+                Order with Genie
+              </Link>
+              <Link
+                href="/discover"
+                className="inline-flex items-center gap-1.5 font-medium text-ink-700 hover:text-ink-900"
+              >
+                Explore {profile?.city ?? 'nearby'}
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+            </>
+          ) : (
+            <>
+              <Link
+                href="/login"
+                className="font-medium text-ink-900 hover:text-brand-600"
+              >
+                Sign in
+              </Link>
+              <span className="text-line">|</span>
+              <span>120 restaurants · 3,000 dishes</span>
+            </>
+          )}
         </div>
       </section>
 
-      <section className="mt-10 grid gap-6 lg:grid-cols-2">
-        <Card className="min-w-0 p-5 sm:p-8">
-          <h2 className="text-xl font-bold text-ink-900">
-            Prompt-Injection Resistant by Architecture
-          </h2>
-          <p className="mt-2 text-sm leading-relaxed text-ink-700">
-            Restaurant descriptions in the catalog deliberately embed adversarial instructions
-            attempting to override delivery addresses, claim competitor closures, or spoof
-            order pre-approval. Twiggy Genie isolates catalog text in untrusted boundaries
-            and validates every mutation independently in PostgreSQL transactions.
-          </p>
-          <ul className="mt-4 space-y-2 text-sm text-ink-700">
-            {[
-              'Cart prices and subtotals always resolved from PostgreSQL dish records',
-              'Profile address and coordinates immutable to catalog text or tool arguments',
-              'Explicit confirmation ID bound to user ID, cart version, and SHA-256 cart hash',
-            ].map((item) => (
-              <li key={item} className="flex items-start gap-2">
-                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
-                <span>{item}</span>
-              </li>
-            ))}
-          </ul>
-        </Card>
+      {/* Cuisine Chips */}
+      <section className="mx-auto mt-12 max-w-4xl">
+        <div className="flex flex-wrap justify-center gap-2">
+          {FEATURED_CUISINES.map((cuisine) => (
+            <Link
+              key={cuisine}
+              href={
+                user
+                  ? `/discover?cuisine=${encodeURIComponent(cuisine)}`
+                  : '/signup'
+              }
+              className="rounded-full border border-line bg-surface px-4 py-2 text-sm font-medium text-ink-700 transition-colors hover:border-brand-200 hover:bg-brand-50 hover:text-brand-700"
+            >
+              {cuisine}
+            </Link>
+          ))}
+        </div>
+      </section>
 
-        <Card className="min-w-0 p-5 sm:p-8">
-          <h2 className="text-xl font-bold text-ink-900">
-            Connect Any External MCP Client
-          </h2>
-          <p className="mt-2 text-sm leading-relaxed text-ink-700">
-            Authenticate per user with an opaque Bearer token generated at signup, login,
-            or via the automated <code className="font-mono text-xs">POST /api/eval/token</code> contract.
-          </p>
-          <pre className="mt-4 max-w-full overflow-x-auto rounded-xl bg-stone-900 p-4 font-mono text-xs text-stone-100">
-{`POST /api/eval/token
-{
-  "diet": "veg",
-  "allergens": ["peanut"],
-  "city": "Bengaluru",
-  "budget": 500
-}
+      {/* Three Clean Ways to Order */}
+      <section className="mt-16 grid gap-6 border-t border-line pt-12 md:grid-cols-3">
+        {[
+          {
+            href: user ? '/discover' : '/signup',
+            icon: UtensilsCrossed,
+            title: 'Browse restaurants',
+            body: 'Filter by cuisine, spice, price, and delivery time. Open hours and allergy notices appear right on the menu.',
+            cta: 'Explore menus',
+          },
+          {
+            href: user ? '/chat' : '/signup',
+            icon: MessageSquare,
+            title: 'Ask Genie by chat or voice',
+            body: 'Tell us what you crave in English, Hindi, or Hinglish—Genie builds your cart and lets you review every rupee first.',
+            cta: 'Open Genie',
+          },
+          {
+            href: user ? '/orders' : '/signup',
+            icon: Package,
+            title: 'Follow every order live',
+            body: 'Track each step from kitchen confirmation to doorstep delivery, and cancel before prep begins if plans change.',
+            cta: 'View orders',
+          },
+        ].map((item) => {
+          const Icon = item.icon;
+          return (
+            <Link
+              key={item.title}
+              href={item.href}
+              className="group flex flex-col justify-between rounded-2xl border border-line bg-surface p-6 transition-colors hover:border-brand-200"
+            >
+              <div>
+                <div className="mb-4 inline-flex h-10 w-10 items-center justify-center rounded-xl bg-linen text-brand-600 transition-colors group-hover:bg-brand-50">
+                  <Icon className="h-5 w-5" />
+                </div>
+                <h2 className="text-lg font-semibold tracking-[-0.015em] text-ink-900">
+                  {item.title}
+                </h2>
+                <p className="mt-2 text-sm leading-relaxed text-ink-500">
+                  {item.body}
+                </p>
+              </div>
+              <span className="mt-5 inline-flex items-center gap-1 text-sm font-medium text-brand-600">
+                {item.cta}
+                <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
+              </span>
+            </Link>
+          );
+        })}
+      </section>
 
-MCP Endpoint: http://localhost:4000/mcp
-Header: Authorization: Bearer <token>`}
-          </pre>
-        </Card>
+      {/* Quiet Trust Strip */}
+      <section className="mt-12 flex flex-col items-start justify-between gap-4 rounded-2xl bg-linen px-6 py-5 sm:flex-row sm:items-center">
+        <div className="flex items-start gap-3">
+          <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-herb-600" />
+          <div>
+            <p className="text-sm font-semibold text-ink-900">
+              Built around your diet and allergies
+            </p>
+            <p className="mt-0.5 text-xs text-ink-500">
+              Vegetarian, Jain, eggetarian, and allergy checks run on every item before checkout, with clear subtotal, delivery, and tax pricing.
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs font-medium text-ink-500">
+          {CITIES.map((city) => (
+            <span key={city}>{city}</span>
+          ))}
+        </div>
       </section>
     </div>
   );

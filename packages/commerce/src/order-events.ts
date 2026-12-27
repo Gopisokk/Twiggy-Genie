@@ -14,11 +14,3 @@ class OrderLifecycleEmitter extends EventEmitter {
 }
 
 export const orderEvents = new OrderLifecycleEmitter();
-
-class GroupOrderLifecycleEmitter extends EventEmitter {
-  emitGroupUpdate(groupOrderId: string, payload: unknown): void {
-    this.emit(`group:${groupOrderId}`, payload);
-  }
-}
-
-export const groupOrderEvents = new GroupOrderLifecycleEmitter();

@@ -23,8 +23,6 @@ model User {
   conversations  Conversation[]
   auditEvents    AuditEvent[]
   preferences    UserPreference[]
-  organizedGroupOrders GroupOrder[]     @relation("GroupOrganizer")
-  groupParticipations  GroupParticipant[]
 
   @@map("users")
 }
@@ -56,7 +54,7 @@ model UserProfile {
   diet                             String
   allergens                        String[]
   defaultBudget                    Int?     @map("default_budget")
-  preferredLanguage                String   @default("auto") @map("preferred_language")
+  preferredLanguage                String   @default("english") @map("preferred_language")
   memoryOptOut                     Boolean  @default(false) @map("memory_opt_out")
   enableContextualRecommendations  Boolean  @default(true) @map("enable_contextual_recommendations")
   enableWeatherRecommendations     Boolean  @default(true) @map("enable_weather_recommendations")
@@ -86,7 +84,6 @@ model Restaurant {
   dishes          Dish[]
   carts           Cart[]
   orders          Order[]
-  groupOrders     GroupOrder[]
 
   @@index([city])
   @@index([cuisine])
@@ -112,7 +109,6 @@ model Dish {
   restaurant     Restaurant      @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
   cartItems      CartItem[]
   orderItems     OrderItem[]
-  groupCartItems GroupCartItem[]
 
   @@index([restaurantId])
   @@index([vegType])
@@ -124,7 +120,7 @@ model Dish {
 
 // Note: A PostgreSQL partial unique index ("carts_one_active_per_user_idx")
 // enforces at most one status='ACTIVE' cart per user_id (see migration
-// 20261227000000_one_active_cart_per_user). GROUP_CHECKOUT carts remain isolated.
+// 20261227000000_one_active_cart_per_user).
 model Cart {
   id           String   @id @default(cuid())
   userId       String   @map("user_id")
@@ -302,92 +298,6 @@ model UserPreference {
   @@unique([userId, kind, key])
   @@index([userId, source])
   @@map("user_preferences")
-}
-
-model GroupOrder {
-  id                  String    @id
-  organizerId         String    @map("organizer_id")
-  title               String    @default("Group Food Order")
-  invitationTokenHash String    @unique @map("invitation_token_hash")
-  restaurantId        String?   @map("restaurant_id")
-  cartId              String?   @map("cart_id")
-  confirmationId      String?   @map("confirmation_id")
-  placedOrderId       String?   @map("placed_order_id")
-  status              String    @default("OPEN")
-  version             Int       @default(1)
-  maxParticipants     Int       @default(20) @map("max_participants")
-  expiresAt           DateTime  @map("expires_at")
-  revokedAt           DateTime? @map("revoked_at")
-  createdAt           DateTime  @default(now()) @map("created_at")
-  updatedAt           DateTime  @updatedAt @map("updated_at")
-
-  organizer    User               @relation("GroupOrganizer", fields: [organizerId], references: [id], onDelete: Cascade)
-  restaurant   Restaurant?        @relation(fields: [restaurantId], references: [id], onDelete: SetNull)
-  participants GroupParticipant[]
-  items        GroupCartItem[]
-  events       GroupOrderEvent[]
-
-  @@index([organizerId, status])
-  @@index([expiresAt])
-  @@map("group_orders")
-}
-
-model GroupParticipant {
-  id                    String   @id @default(cuid())
-  groupOrderId          String   @map("group_order_id")
-  userId                String?  @map("user_id")
-  guestSessionTokenHash String?  @unique @map("guest_session_token_hash")
-  displayName           String   @map("display_name")
-  diet                  String   @default("veg")
-  allergens             String[]
-  role                  String   @default("PARTICIPANT")
-  joinedAt              DateTime @default(now()) @map("joined_at")
-
-  groupOrder GroupOrder      @relation(fields: [groupOrderId], references: [id], onDelete: Cascade)
-  user       User?           @relation(fields: [userId], references: [id], onDelete: SetNull)
-  items      GroupCartItem[]
-
-  @@unique([groupOrderId, userId])
-  @@index([groupOrderId])
-  @@map("group_participants")
-}
-
-model GroupCartItem {
-  id                         String   @id @default(cuid())
-  groupOrderId               String   @map("group_order_id")
-  participantId              String   @map("participant_id")
-  dishId                     String   @map("dish_id")
-  quantity                   Int
-  unitPriceSnapshot          Int      @map("unit_price_snapshot")
-  isShared                   Boolean  @default(false) @map("is_shared")
-  sharedWithParticipantIds String[] @default([]) @map("shared_with_participant_ids")
-  idempotencyKey             String?  @map("idempotency_key")
-  createdAt                  DateTime @default(now()) @map("created_at")
-  updatedAt                  DateTime @updatedAt @map("updated_at")
-
-  groupOrder  GroupOrder       @relation(fields: [groupOrderId], references: [id], onDelete: Cascade)
-  participant GroupParticipant @relation(fields: [participantId], references: [id], onDelete: Cascade)
-  dish        Dish             @relation(fields: [dishId], references: [id], onDelete: Cascade)
-
-  @@unique([groupOrderId, participantId, dishId, isShared])
-  @@unique([groupOrderId, participantId, idempotencyKey])
-  @@index([groupOrderId])
-  @@map("group_cart_items")
-}
-
-model GroupOrderEvent {
-  id           String   @id @default(cuid())
-  seq          Int      @default(autoincrement())
-  groupOrderId String   @map("group_order_id")
-  actorId      String   @map("actor_id")
-  eventType    String   @map("event_type")
-  metadata     Json?
-  createdAt    DateTime @default(now()) @map("created_at")
-
-  groupOrder GroupOrder @relation(fields: [groupOrderId], references: [id], onDelete: Cascade)
-
-  @@index([groupOrderId, seq])
-  @@map("group_order_events")
 }
 
 model ProviderQuotaState {

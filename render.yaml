@@ -33,6 +33,12 @@ services:
         value: "300"
       - key: HIGH_VALUE_THRESHOLD_INR
         value: "2000"
+      - key: EVAL_TOKEN_RATE_LIMIT
+        value: "30"
+      - key: EVAL_USER_TTL_HOURS
+        value: "24"
+      - key: PUBLIC_SERVER_URL
+        sync: false
       - key: DELIVERY_SPEED_KMH
         value: "24"
       - key: DISPATCH_OVERHEAD_MINUTES

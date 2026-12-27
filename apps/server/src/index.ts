@@ -1,5 +1,8 @@
 import 'dotenv/config';
-import { startOrderLifecycleSimulator } from '@twiggy/commerce';
+import {
+  startEvalUserCleanupScheduler,
+  startOrderLifecycleSimulator,
+} from '@twiggy/commerce';
 import { prisma } from '@twiggy/database';
 import { buildServer } from './app.js';
 
@@ -9,8 +12,10 @@ async function main() {
 
   const app = await buildServer();
   const stopSimulator = startOrderLifecycleSimulator();
+  const stopEvalCleanup = startEvalUserCleanupScheduler();
 
   const shutdown = async () => {
+    stopEvalCleanup();
     stopSimulator();
     await app.close();
     await prisma.$disconnect();

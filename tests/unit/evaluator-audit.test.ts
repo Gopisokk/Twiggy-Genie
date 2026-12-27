@@ -18,7 +18,7 @@ function makeCart(
     itemCount,
     subtotal,
     estimatedEtaMinutes: itemCount > 0 ? 25 : null,
-    requiresHighValueApproval: subtotal > 2000,
+    requiresHighValueApproval: subtotal + (subtotal > 0 ? 30 + Math.round(subtotal * 0.05) : 0) > 2000,
     budgetLimit: null,
     exceedsBudget: false,
     updatedAt: new Date().toISOString(),

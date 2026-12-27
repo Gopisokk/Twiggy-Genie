@@ -4,29 +4,33 @@ import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import type { OrderOutput, OrderStatus } from '@twiggy/shared';
 import {
-  CheckCircle2,
+  Check,
   Clock,
   Package,
   RefreshCw,
-  XCircle,
 } from 'lucide-react';
 import { useAuth } from '@/components/auth-context';
-import { Badge, Button, Card } from '@/components/ui/primitives';
+import {
+  Badge,
+  Button,
+  Card,
+  formatOrderStatusLabel,
+} from '@/components/ui/primitives';
 import { API_BASE_URL, apiFetch, ApiClientError, getStoredToken } from '@/lib/api';
 
-const LIFECYCLE_STEPS: OrderStatus[] = [
-  'PLACED',
-  'ACCEPTED',
-  'PREPARING',
-  'OUT_FOR_DELIVERY',
-  'DELIVERED',
+const LIFECYCLE_STEPS: Array<{ status: OrderStatus; label: string }> = [
+  { status: 'PLACED', label: 'Placed' },
+  { status: 'ACCEPTED', label: 'Confirmed' },
+  { status: 'PREPARING', label: 'Preparing' },
+  { status: 'OUT_FOR_DELIVERY', label: 'On the way' },
+  { status: 'DELIVERED', label: 'Delivered' },
 ];
 
 export default function OrdersPage() {
   const { user, loading: authLoading } = useAuth();
   const [orders, setOrders] = useState<OrderOutput[]>([]);
   const [loading, setLoading] = useState(true);
-  const [sseConnected, setSseConnected] = useState(false);
+  const [liveConnected, setLiveConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const fetchOrders = useCallback(async () => {
@@ -36,7 +40,7 @@ export default function OrdersPage() {
       setOrders(res.orders);
     } catch (err) {
       setError(
-        err instanceof ApiClientError ? err.message : 'Failed to load orders.',
+        err instanceof ApiClientError ? err.message : 'Could not load your orders.',
       );
     } finally {
       setLoading(false);
@@ -47,13 +51,12 @@ export default function OrdersPage() {
     if (!user) return;
     void fetchOrders();
 
-    // Live SSE order tracking stream (G3)
     const controller = new AbortController();
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let lastEventId = '';
     let attempt = 0;
 
-    async function connectSse() {
+    async function connectUpdates() {
       const token = getStoredToken();
       if (!token || controller.signal.aborted) return;
       try {
@@ -65,7 +68,7 @@ export default function OrdersPage() {
           signal: controller.signal,
         });
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
-        setSseConnected(true);
+        setLiveConnected(true);
         attempt = 0;
 
         const reader = res.body.getReader();
@@ -110,22 +113,22 @@ export default function OrdersPage() {
           }
         }
       } catch {
-        setSseConnected(false);
+        setLiveConnected(false);
         if (!controller.signal.aborted) {
           const delay = Math.min(10000, 1500 * 2 ** Math.min(attempt, 3));
           attempt += 1;
           reconnectTimer = setTimeout(() => {
-            void connectSse();
+            void connectUpdates();
           }, delay);
         }
       }
     }
 
-    void connectSse();
+    void connectUpdates();
     return () => {
       controller.abort();
       if (reconnectTimer) clearTimeout(reconnectTimer);
-      setSseConnected(false);
+      setLiveConnected(false);
     };
   }, [user, fetchOrders]);
 
@@ -136,24 +139,29 @@ export default function OrdersPage() {
         `/api/orders/${encodeURIComponent(orderId)}/cancel`,
         {
           method: 'POST',
-          body: JSON.stringify({ reason: 'Cancelled from order tracking UI' }),
+          body: JSON.stringify({ reason: 'Cancelled by customer' }),
         },
       );
       setOrders((prev) =>
         prev.map((o) => (o.orderId === orderId ? res.order : o)),
       );
     } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : 'Cancel failed.');
+      setError(
+        err instanceof ApiClientError ? err.message : 'Could not cancel this order.',
+      );
     }
   };
 
   if (!authLoading && !user) {
     return (
-      <div className="mx-auto max-w-2xl px-4 py-16 text-center">
+      <div className="mx-auto max-w-md px-4 py-20 text-center">
         <Card className="p-8">
-          <h1 className="text-2xl font-bold">Sign in to track your orders</h1>
-          <Link href="/login" className="mt-4 inline-block">
-            <Button>Log In</Button>
+          <Package className="mx-auto h-9 w-9 text-ink-300" />
+          <h1 className="mt-4 text-xl font-bold text-ink-900">
+            Sign in to view your orders
+          </h1>
+          <Link href="/login" className="mt-5 inline-block">
+            <Button>Sign in</Button>
           </Link>
         </Card>
       </div>
@@ -161,56 +169,75 @@ export default function OrdersPage() {
   }
 
   return (
-    <div className="mx-auto max-w-5xl px-4 py-8 sm:px-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="mx-auto max-w-4xl px-4 py-6 sm:px-6 sm:py-8">
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-3xl font-extrabold text-ink-900">Order Tracking</h1>
+          <h1 className="text-2xl font-bold tracking-[-0.025em] text-ink-900 sm:text-3xl">
+            Your orders
+          </h1>
           <p className="mt-1 flex items-center gap-2 text-sm text-ink-500">
-            Simulated lifecycle updates pushed live over SSE.
-            <Badge tone={sseConnected ? 'emerald' : 'neutral'}>
-              {sseConnected ? 'Live SSE Connected' : 'Polling/Idle'}
-            </Badge>
+            <span>Track active meals and past orders.</span>
+            <span className="inline-flex items-center gap-1.5 text-xs">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  liveConnected ? 'bg-herb-600' : 'bg-ink-300'
+                }`}
+              />
+              {liveConnected ? 'Live updates' : 'Up to date'}
+            </span>
           </p>
         </div>
-        <Button variant="outline" size="sm" onClick={fetchOrders}>
-          <RefreshCw className="h-4 w-4" />
+        <Button variant="outline" size="sm" onClick={() => void fetchOrders()}>
+          <RefreshCw className="h-3.5 w-3.5" />
           Refresh
         </Button>
       </div>
 
       {error && (
-        <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+        <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
           {error}
         </div>
       )}
 
       {loading ? (
-        <Card className="mt-6 h-48 animate-pulse bg-stone-100" />
+        <div className="mt-6 h-48 animate-pulse rounded-2xl border border-line bg-linen/70" />
       ) : orders.length === 0 ? (
-        <Card className="mt-6 p-12 text-center">
+        <Card className="mt-6 p-14 text-center">
           <Package className="mx-auto h-10 w-10 text-ink-300" />
-          <h2 className="mt-3 text-lg font-bold">No orders placed yet</h2>
+          <h2 className="mt-4 text-lg font-semibold text-ink-900">No orders yet</h2>
           <p className="mt-1 text-sm text-ink-500">
-            Start a conversation with Genie to build and confirm an order.
+            When you place an order, you can follow it live right here.
           </p>
-          <Link href="/chat" className="mt-4 inline-block">
-            <Button>Order with Genie</Button>
-          </Link>
+          <div className="mt-6 flex justify-center gap-3">
+            <Link href="/discover">
+              <Button>Browse restaurants</Button>
+            </Link>
+            <Link href="/chat">
+              <Button variant="outline">Ask Genie</Button>
+            </Link>
+          </div>
         </Card>
       ) : (
         <div className="mt-6 space-y-5">
           {orders.map((order) => {
             const cancellable =
               order.status === 'PLACED' || order.status === 'ACCEPTED';
-            const currentIdx = LIFECYCLE_STEPS.indexOf(order.status);
+            const currentIdx = LIFECYCLE_STEPS.findIndex(
+              (s) => s.status === order.status,
+            );
+            const deliveryFee = order.deliveryFee ?? 0;
+            const taxRate = order.taxRatePercent ?? 5;
+            const taxAmount = order.taxAmount ?? 0;
+            const totalPayable =
+              order.totalPayable ?? order.subtotal + deliveryFee + taxAmount;
 
             return (
-              <Card key={order.orderId} className="p-6">
+              <Card key={order.orderId} className="p-5 sm:p-6">
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div>
-                    <div className="flex items-center gap-2.5">
-                      <h2 className="font-mono text-lg font-extrabold text-ink-900">
-                        {order.orderId}
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <h2 className="text-lg font-semibold text-ink-900">
+                        {order.restaurantName}
                       </h2>
                       <Badge
                         tone={
@@ -221,14 +248,29 @@ export default function OrdersPage() {
                               : 'brand'
                         }
                       >
-                        {order.status}
+                        {formatOrderStatusLabel(order.status)}
                       </Badge>
                     </div>
-                    <p className="mt-1 text-sm text-ink-600">
-                      {order.restaurantName} ({order.restaurantId}) • ₹{order.subtotal} •{' '}
+                    <p className="tabular-nums mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-ink-500">
+                      <span>
+                        {new Date(order.createdAt).toLocaleDateString([], {
+                          day: 'numeric',
+                          month: 'short',
+                        })}
+                        ,{' '}
+                        {new Date(order.createdAt).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                      <span>·</span>
                       <span className="inline-flex items-center gap-1">
-                        <Clock className="h-3.5 w-3.5" />
-                        ETA {order.estimatedEtaMinutes}m
+                        <Clock className="h-3 w-3 text-ink-400" />
+                        {order.estimatedEtaMinutes} min estimate
+                      </span>
+                      <span>·</span>
+                      <span className="font-semibold text-ink-900">
+                        ₹{totalPayable}
                       </span>
                     </p>
                   </div>
@@ -237,36 +279,41 @@ export default function OrdersPage() {
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={() => handleCancel(order.orderId)}
-                      className="border-rose-200 text-rose-700 hover:bg-rose-50"
+                      onClick={() => void handleCancel(order.orderId)}
+                      className="text-rose-700 hover:bg-rose-50 hover:border-rose-200"
                     >
-                      <XCircle className="h-4 w-4" />
-                      Cancel Order
+                      Cancel order
                     </Button>
                   )}
                 </div>
 
+                {/* Progress Stepper */}
                 {order.status !== 'CANCELLED' && (
-                  <div className="mt-5 grid grid-cols-5 gap-2">
+                  <div className="mt-6 grid grid-cols-5 gap-2">
                     {LIFECYCLE_STEPS.map((step, idx) => {
                       const reached = currentIdx >= idx;
+                      const current = currentIdx === idx;
                       return (
-                        <div key={step} className="text-center">
+                        <div key={step.status} className="text-center">
                           <div
-                            className={`mx-auto flex h-7 w-7 items-center justify-center rounded-full text-xs font-bold ${
+                            className={`mx-auto flex h-7 w-7 items-center justify-center rounded-full text-xs font-semibold transition-colors ${
                               reached
-                                ? 'bg-emerald-600 text-white'
-                                : 'bg-stone-200 text-ink-500'
-                            }`}
+                                ? 'bg-herb-600 text-white'
+                                : 'bg-linen text-ink-400'
+                            } ${current ? 'ring-4 ring-herb-50' : ''}`}
                           >
                             {reached ? (
-                              <CheckCircle2 className="h-4 w-4" />
+                              <Check className="h-3.5 w-3.5" />
                             ) : (
                               idx + 1
                             )}
                           </div>
-                          <p className="mt-1.5 text-[10px] font-semibold text-ink-600">
-                            {step.replace(/_/g, ' ')}
+                          <p
+                            className={`mt-1.5 text-[11px] font-medium ${
+                              reached ? 'text-ink-900' : 'text-ink-400'
+                            }`}
+                          >
+                            {step.label}
                           </p>
                         </div>
                       );
@@ -274,30 +321,71 @@ export default function OrdersPage() {
                   </div>
                 )}
 
-                <div className="mt-5 grid gap-4 border-t border-stone-100 pt-4 sm:grid-cols-2">
+                <div className="mt-6 grid gap-5 border-t border-line pt-4 sm:grid-cols-2">
                   <div>
-                    <p className="text-xs font-bold uppercase text-ink-500">Items</p>
-                    <ul className="mt-1.5 space-y-1 text-sm text-ink-800">
+                    <p className="text-xs font-semibold text-ink-500">Order summary</p>
+                    <ul className="mt-2 space-y-1 text-sm text-ink-800">
                       {order.items.map((item) => (
-                        <li key={item.dishId}>
-                          {item.quantity}× {item.dishName} — ₹{item.lineTotal}
+                        <li
+                          key={item.dishId}
+                          className="flex items-center justify-between gap-2"
+                        >
+                          <span>
+                            {item.quantity} × {item.dishName}
+                          </span>
+                          <span className="tabular-nums text-ink-500">
+                            ₹{item.lineTotal}
+                          </span>
                         </li>
                       ))}
                     </ul>
+                    <div className="mt-3 space-y-1 border-t border-line pt-2 text-xs text-ink-500">
+                      <div className="flex justify-between">
+                        <span>Subtotal</span>
+                        <span className="tabular-nums">₹{order.subtotal}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>Delivery fee</span>
+                        <span className="tabular-nums">₹{deliveryFee}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>GST ({taxRate}%)</span>
+                        <span className="tabular-nums">₹{taxAmount}</span>
+                      </div>
+                      <div className="flex justify-between pt-1 text-sm font-semibold text-ink-900">
+                        <span>Total payable</span>
+                        <span className="tabular-nums">₹{totalPayable}</span>
+                      </div>
+                    </div>
                   </div>
+
                   <div>
-                    <p className="text-xs font-bold uppercase text-ink-500">
-                      Status History
-                    </p>
-                    <ul className="mt-1.5 space-y-1 text-xs text-ink-600">
+                    <p className="text-xs font-semibold text-ink-500">Updates</p>
+                    <ul className="mt-2 space-y-2 text-xs text-ink-600">
                       {order.history.map((h, i) => (
-                        <li key={`${h.status}-${i}`}>
-                          <span className="font-mono font-semibold">{h.status}</span>:{' '}
-                          {h.note} (
-                          {new Date(h.timestamp).toLocaleTimeString()})
+                        <li
+                          key={`${h.status}-${i}`}
+                          className="flex items-start justify-between gap-3"
+                        >
+                          <span>
+                            <strong className="font-medium text-ink-900">
+                              {formatOrderStatusLabel(h.status)}
+                            </strong>
+                            {' — '}
+                            {h.note}
+                          </span>
+                          <span className="tabular-nums shrink-0 text-ink-400">
+                            {new Date(h.timestamp).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </span>
                         </li>
                       ))}
                     </ul>
+                    <p className="mt-3 text-[11px] text-ink-400">
+                      Simulated delivery progress for demonstration.
+                    </p>
                   </div>
                 </div>
               </Card>

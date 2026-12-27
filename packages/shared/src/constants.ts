@@ -120,20 +120,6 @@ export const COORDINATE_SOURCES = [
 ] as const;
 export type CoordinateSource = (typeof COORDINATE_SOURCES)[number];
 
-export const GROUP_ORDER_STATUSES = [
-  'OPEN',
-  'LOCKED',
-  'CHECKOUT_READY',
-  'PLACED',
-  'CANCELLED',
-  'EXPIRED',
-] as const;
-export type GroupOrderStatus = (typeof GROUP_ORDER_STATUSES)[number];
-
-export const DEFAULT_GROUP_ORDER_TTL_MINUTES = 120;
-export const MAX_GROUP_PARTICIPANTS = 20;
-export const MAX_GROUP_ITEM_QTY = 25;
-
 export function normalizeCityName(input: string): SupportedCity | null {
   const cleaned = input.trim().toLowerCase();
   const aliases: Record<string, SupportedCity> = {

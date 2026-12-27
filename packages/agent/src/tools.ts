@@ -3,15 +3,12 @@ import {
   addToCart,
   cancelOrder,
   clearCart,
-  createGroupOrder,
   getContextualRecommendations,
-  getGroupOrderViewForActor,
   getRestaurantMenu,
   getUserPreferenceSummary,
   placeOrder,
   previewOrder,
   recallRevalidatedUsualOrders,
-  resolveGroupActor,
   searchRestaurants,
   toSafeErrorPayload,
   trackOrder,
@@ -25,7 +22,6 @@ import { wrapUntrustedCatalogText } from '@twiggy/security';
 import {
   AddToCartInputSchema,
   CancelOrderInputSchema,
-  CreateGroupOrderInputSchema,
   GetMenuInputSchema,
   MealSlotSchema,
   PreviewOrderInputSchema,
@@ -189,7 +185,6 @@ const IDEMPOTENT_GUARDED_TOOLS = new Set([
   'preview_order',
   'place_order',
   'cancel_order',
-  'create_group_order',
   'update_user_preferences',
 ]);
 
@@ -220,8 +215,6 @@ const TOOL_PHASE_LABELS: Record<string, string> = {
   cancel_order: 'Cancelling order',
   get_user_preferences: 'Recalling personal food preferences',
   update_user_preferences: 'Saving personal preference',
-  create_group_order: 'Creating shareable group order',
-  get_group_order: 'Checking group cart & participant restrictions',
 };
 
 const SENSITIVE_KEYS = new Set([
@@ -834,7 +827,7 @@ export function createGenieTools(params: {
 
     place_order: tool({
       description:
-        'Place an order using a valid confirmationId from preview_order. Only succeeds after explicit user confirmation (and secondary approval if above ₹2,000).',
+        'Place an order using a valid confirmationId from preview_order. Only succeeds after explicit user confirmation (and secondary approval when total payable including delivery and GST exceeds ₹2,000).',
       inputSchema: z.object({
         confirmationId: z.string().trim().min(8),
       }),
@@ -950,44 +943,6 @@ export function createGenieTools(params: {
           () => getContextualRecommendations(auth, args),
           (res) =>
             `Contextual recommendations (${res.mealSlot} IST${res.weather?.available ? `, ${res.weather.conditionLabel}` : ''}): ${res.recommendations.length} option(s)`,
-        ),
-    }),
-
-    create_group_order: tool({
-      description:
-        'Create a new group order with a shareable invitation link so friends can add their own dishes while respecting per-participant and shared dietary/allergen rules.',
-      inputSchema: CreateGroupOrderInputSchema,
-      execute: async (args, { toolCallId }) =>
-        executeLogged(
-          'create_group_order',
-          toolCallId,
-          args,
-          () => createGroupOrder(auth, args),
-          (res) =>
-            `Created group order "${res.group.title}" (${res.group.id}) with shareable link ${res.invitationUrlPath}`,
-        ),
-    }),
-
-    get_group_order: tool({
-      description:
-        'Inspect a group order live cart, participants, dietary conflict warnings, and aggregate subtotal.',
-      inputSchema: z.object({
-        groupOrderId: z.string().trim().min(4),
-      }),
-      execute: async (args, { toolCallId }) =>
-        executeLogged(
-          'get_group_order',
-          toolCallId,
-          args,
-          async () => {
-            const actor = await resolveGroupActor({
-              groupOrderId: args.groupOrderId,
-              auth,
-            });
-            return getGroupOrderViewForActor(actor);
-          },
-          (grp) =>
-            `Group "${grp.title}" (${grp.status}): ${grp.participants.length} participant(s), ${grp.items.length} item(s), subtotal ₹${grp.subtotal}`,
         ),
     }),
   };

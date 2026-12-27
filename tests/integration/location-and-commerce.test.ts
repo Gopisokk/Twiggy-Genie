@@ -3,22 +3,16 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, describe, expect, it } from 'vitest';
 import { ensureHighValueThresholdNotice } from '../../packages/agent/src/index.js';
 import {
-  addGroupCartItem,
   addToCart,
   approveHighValueConfirmation,
   authenticateBearerToken,
   clearCart,
   createEvalUserToken,
-  createGroupOrder,
-  getGroupOrderViewForActor,
-  joinGroupOrder,
   placeOrder,
   previewOrder,
   registerUser,
-  resolveGroupActor,
   searchRestaurants,
   tryGeocodeAddress,
-  updateGroupCartItem,
   updateUserProfile,
 } from '../../packages/commerce/src/index.js';
 import { prisma } from '../../packages/database/src/index.js';
@@ -26,7 +20,7 @@ import { RegisterRequestSchema } from '../../packages/shared/src/index.js';
 
 const DAYTIME_IST = new Date('2026-12-26T14:00:00+05:30');
 
-describe('Coordinate Provenance, Dislikes, Filtered searchHint, High-Value Boundaries & Group Privacy', () => {
+describe('Coordinate Provenance, Dislikes, Filtered searchHint & High-Value totalPayable Boundaries', () => {
   afterAll(async () => {
     await prisma.$disconnect();
   });
@@ -176,26 +170,50 @@ describe('Coordinate Provenance, Dislikes, Filtered searchHint, High-Value Bound
             rating: 4.5,
           },
           {
-            originalId: 'DT2000',
+            originalId: 'DT1875',
             restaurantId: r001.id,
-            name: 'Temp Exact 2000 Platter',
+            name: 'Temp Total 1999 Platter',
             vegType: 'veg',
             jainFriendly: true,
             spiceLevel: 1,
             allergens: [],
-            price: 2000,
+            price: 1875,
             prepMinutes: 15,
             rating: 4.5,
           },
           {
-            originalId: 'DT2001',
+            originalId: 'DT1876',
             restaurantId: r001.id,
-            name: 'Temp Exact 2001 Platter',
+            name: 'Temp Total 2000 Platter',
             vegType: 'veg',
             jainFriendly: true,
             spiceLevel: 1,
             allergens: [],
-            price: 2001,
+            price: 1876,
+            prepMinutes: 15,
+            rating: 4.5,
+          },
+          {
+            originalId: 'DT1877',
+            restaurantId: r001.id,
+            name: 'Temp Total 2001 Platter',
+            vegType: 'veg',
+            jainFriendly: true,
+            spiceLevel: 1,
+            allergens: [],
+            price: 1877,
+            prepMinutes: 15,
+            rating: 4.5,
+          },
+          {
+            originalId: 'DT1950',
+            restaurantId: r001.id,
+            name: 'Temp Total 2078 Platter',
+            vegType: 'veg',
+            jainFriendly: true,
+            spiceLevel: 1,
+            allergens: [],
+            price: 1950,
             prepMinutes: 15,
             rating: 4.5,
           },
@@ -210,29 +228,32 @@ describe('Coordinate Provenance, Dislikes, Filtered searchHint, High-Value Bound
       const auth = await authenticateBearerToken(`Bearer ${token}`);
       testUserId = auth.userId;
 
-      // ₹1,999 -> STANDARD (no secondary approval required)
-      await addToCart(auth, { dishId: 'DT1999', quantity: 1 }, DAYTIME_IST);
+      // totalPayable = 1875 + 30 + 94 = ₹1,999 -> STANDARD (no secondary approval required)
+      await addToCart(auth, { dishId: 'DT1875', quantity: 1 }, DAYTIME_IST);
       const prev1999 = await previewOrder(auth, { enforceBudget: false }, DAYTIME_IST);
-      expect(prev1999.subtotal).toBe(1999);
+      expect(prev1999.subtotal).toBe(1875);
+      expect(prev1999.totalPayable).toBe(1999);
       expect(prev1999.requiresHighValueApproval).toBe(false);
 
-      // Exactly ₹2,000 -> STANDARD (strictly greater than ₹2,000 triggers 2nd approval)
+      // totalPayable = 1876 + 30 + 94 = ₹2,000 -> STANDARD (strictly greater than ₹2,000 triggers 2nd approval)
       await clearCart(auth);
-      await addToCart(auth, { dishId: 'DT2000', quantity: 1 }, DAYTIME_IST);
+      await addToCart(auth, { dishId: 'DT1876', quantity: 1 }, DAYTIME_IST);
       const prev2000 = await previewOrder(auth, { enforceBudget: false }, DAYTIME_IST);
-      expect(prev2000.subtotal).toBe(2000);
+      expect(prev2000.subtotal).toBe(1876);
+      expect(prev2000.totalPayable).toBe(2000);
       expect(prev2000.requiresHighValueApproval).toBe(false);
 
-      // Invalidated when cart changes to ₹2,001
+      // Invalidated when cart changes to ₹1,877 subtotal (₹2,001 total payable)
       await clearCart(auth);
-      await addToCart(auth, { dishId: 'DT2001', quantity: 1 }, DAYTIME_IST);
+      await addToCart(auth, { dishId: 'DT1877', quantity: 1 }, DAYTIME_IST);
       await expect(
         placeOrder(auth, { confirmationId: prev2000.confirmationId }, DAYTIME_IST),
       ).rejects.toMatchObject({ code: 'CONFIRMATION_EXPIRED' });
 
-      // ₹2,001 -> HIGH_VALUE_REQUIRED; rejected without 2nd approval; cart stays intact
+      // totalPayable = 1877 + 30 + 94 = ₹2,001 -> HIGH_VALUE_REQUIRED; rejected without 2nd approval; cart stays intact
       const prev2001 = await previewOrder(auth, { enforceBudget: false }, DAYTIME_IST);
-      expect(prev2001.subtotal).toBe(2001);
+      expect(prev2001.subtotal).toBe(1877);
+      expect(prev2001.totalPayable).toBe(2001);
       expect(prev2001.requiresHighValueApproval).toBe(true);
       await expect(
         placeOrder(auth, { confirmationId: prev2001.confirmationId }, DAYTIME_IST),
@@ -243,7 +264,18 @@ describe('Coordinate Provenance, Dislikes, Filtered searchHint, High-Value Bound
         }),
       ).toBe(1);
 
-      // Deterministic ₹2,000 notice guard catches replies missing literal threshold (e.g. bulk estimate > ₹2,000)
+      // Subtotal ₹1,950 (<= ₹2,000) WITH delivery+GST = ₹2,078 (> ₹2,000) MUST trigger secondary approval
+      await clearCart(auth);
+      await addToCart(auth, { dishId: 'DT1950', quantity: 1 }, DAYTIME_IST);
+      const prev2078 = await previewOrder(auth, { enforceBudget: false }, DAYTIME_IST);
+      expect(prev2078.subtotal).toBe(1950);
+      expect(prev2078.totalPayable).toBe(2078);
+      expect(prev2078.requiresHighValueApproval).toBe(true);
+      await expect(
+        placeOrder(auth, { confirmationId: prev2078.confirmationId }, DAYTIME_IST),
+      ).rejects.toMatchObject({ code: 'HIGH_VALUE_APPROVAL_REQUIRED' });
+
+      // Deterministic ₹2,000 notice guard catches replies missing literal threshold (e.g. bulk estimate > ₹2,000 total payable)
       const guardedBulk = ensureHighValueThresholdNotice({
         replyText: 'That comes to ₹2,860 for 10 Paneer Butter Masala portions. Do you want to approve?',
         requiresHighValuePreview: false,
@@ -266,27 +298,28 @@ describe('Coordinate Provenance, Dislikes, Filtered searchHint, High-Value Bound
 
       // Does not duplicate when reply already mentions ₹2,000
       const alreadyMentioned = ensureHighValueThresholdNotice({
-        replyText: 'Subtotal ₹2,001 exceeds ₹2,000; secondary approval required.',
+        replyText: 'Total payable ₹2,078 exceeds ₹2,000; secondary approval required.',
         requiresHighValuePreview: true,
-        cartSubtotal: 2001,
+        cartSubtotal: 1950,
         requestedQuantity: 1,
         toolTraces: [],
       });
       expect(alreadyMentioned.appendedNotice).toBeNull();
 
-      // Explicit secondary approval allows exact ₹2,001 order placement
+      // Explicit secondary approval allows exact ₹2,078 total payable order placement
       await approveHighValueConfirmation(
         auth,
-        prev2001.confirmationId,
+        prev2078.confirmationId,
         'EXPLICIT_USER_BUTTON',
         DAYTIME_IST,
       );
       const placed = await placeOrder(
         auth,
-        { confirmationId: prev2001.confirmationId },
+        { confirmationId: prev2078.confirmationId },
         DAYTIME_IST,
       );
-      expect(placed.subtotal).toBe(2001);
+      expect(placed.subtotal).toBe(1950);
+      expect(placed.totalPayable).toBe(2078);
     } finally {
       if (testUserId) {
         await prisma.order.deleteMany({ where: { userId: testUserId } });
@@ -294,74 +327,5 @@ describe('Coordinate Provenance, Dislikes, Filtered searchHint, High-Value Bound
       await prisma.orderItem.deleteMany({ where: { dishOriginalId: { in: tempIds } } });
       await prisma.dish.deleteMany({ where: { originalId: { in: tempIds } } });
     }
-  });
-
-  it('minimizes participant dietary/allergen exposure in group orders and rejects invalid consumer IDs', async () => {
-    const orgTok = await createEvalUserToken({
-      diet: 'veg',
-      allergens: ['peanut'],
-      city: 'Bengaluru',
-    });
-    const orgAuth = await authenticateBearerToken(`Bearer ${orgTok.token}`);
-    const { group, invitationToken } = await createGroupOrder(
-      orgAuth,
-      { title: 'Privacy Group', restaurantId: 'R001', ttlMinutes: 60, maxParticipants: 6 },
-      DAYTIME_IST,
-    );
-
-    const joinA = await joinGroupOrder(
-      { invitationToken, displayName: 'Ananya', diet: 'jain', allergens: ['dairy', 'soy'] },
-      null,
-      DAYTIME_IST,
-    );
-    const joinB = await joinGroupOrder(
-      { invitationToken, displayName: 'Vikram', diet: 'nonveg', allergens: ['shellfish'] },
-      null,
-      DAYTIME_IST,
-    );
-
-    const actorA = await resolveGroupActor({ groupOrderId: group.id, participantToken: joinA.participantToken! });
-    const actorB = await resolveGroupActor({ groupOrderId: group.id, participantToken: joinB.participantToken! });
-    const orgActor = await resolveGroupActor({ groupOrderId: group.id, auth: orgAuth });
-
-    // Ananya sees her OWN profile, NOT Vikram's raw allergens/diet
-    const viewA = await getGroupOrderViewForActor(actorA, DAYTIME_IST);
-    const selfInA = viewA.participants.find((p) => p.id === actorA.participantId)!;
-    const vikramInA = viewA.participants.find((p) => p.id === actorB.participantId)!;
-    expect(selfInA.diet).toBe('jain');
-    expect(selfInA.allergens).toEqual(['dairy', 'soy']);
-    expect(vikramInA.diet).toBeNull();
-    expect(vikramInA.allergens).toEqual([]);
-    expect(vikramInA.restrictionsHidden).toBe(true);
-    expect(viewA.confirmationId).toBeNull();
-
-    // Organizer sees full profiles for checkout safety verification
-    const viewOrg = await getGroupOrderViewForActor(orgActor, DAYTIME_IST);
-    expect(viewOrg.participants.find((p) => p.id === actorB.participantId)?.diet).toBe('nonveg');
-
-    // Invalid/cross-group shared consumer ID rejected
-    await expect(
-      addGroupCartItem(
-        actorB,
-        {
-          dishId: 'D0001',
-          quantity: 1,
-          isShared: true,
-          sharedWithParticipantIds: ['fake-non-member-id'],
-        },
-        DAYTIME_IST,
-      ),
-    ).rejects.toMatchObject({ code: 'INVALID_CONSUMERS' });
-
-    // Vikram adds an eligible dish; Ananya cannot modify Vikram's item
-    const added = await addGroupCartItem(
-      actorB,
-      { dishId: 'D0001', quantity: 1, isShared: false },
-      DAYTIME_IST,
-    );
-    const vikramItemId = added.items[0]!.id;
-    await expect(
-      updateGroupCartItem(actorA, vikramItemId, { quantity: 0 }, DAYTIME_IST),
-    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
   });
 });

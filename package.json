@@ -21,6 +21,7 @@
     "db:migrate:deploy": "node scripts/run-prisma.mjs migrate deploy",
     "validate-dataset": "tsx scripts/validate-dataset.ts",
     "db:seed": "tsx scripts/seed.ts",
+    "cleanup:eval-users": "tsx scripts/cleanup-eval-users.ts",
     "eval": "tsx scripts/eval.ts"
   },
   "pnpm": {

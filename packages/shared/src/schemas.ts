@@ -2,7 +2,6 @@ import { z } from 'zod';
 import { normalizeAllergenList } from './allergens.js';
 import {
   COORDINATE_SOURCES,
-  GROUP_ORDER_STATUSES,
   MEAL_SLOTS,
   ORDER_STATUSES,
   SUPPORTED_CITIES,
@@ -19,7 +18,6 @@ export const OrderStatusSchema = z.enum(ORDER_STATUSES);
 export const PreferredLanguageSchema = z.enum(SUPPORTED_LANGUAGES);
 export const MealSlotSchema = z.enum(MEAL_SLOTS);
 export const CoordinateSourceSchema = z.enum(COORDINATE_SOURCES);
-export const GroupOrderStatusSchema = z.enum(GROUP_ORDER_STATUSES);
 
 export const RestaurantIdSchema = z
   .string()
@@ -545,42 +543,6 @@ export const UpsertExplicitPreferenceSchema = z.object({
 });
 
 // ---------------------------------------------------------------------------
-// Bonus 3: Group Ordering Schemas
-// ---------------------------------------------------------------------------
-export const CreateGroupOrderInputSchema = z.object({
-  title: z.string().trim().min(1).max(120).default('Group Food Order'),
-  restaurantId: RestaurantIdSchema.optional(),
-  ttlMinutes: z.number().int().min(10).max(720).default(120),
-  maxParticipants: z.number().int().min(2).max(20).default(20),
-});
-
-export const JoinGroupOrderInputSchema = z.object({
-  invitationToken: z.string().trim().min(8).max(256),
-  displayName: z.string().trim().min(1).max(60),
-  diet: DietSchema.default('veg'),
-  allergens: NormalizedAllergensSchema.default([]),
-});
-
-export const GroupAddItemInputSchema = z.object({
-  dishId: DishIdSchema,
-  quantity: z.number().int().min(1).max(25).default(1),
-  isShared: z.boolean().default(false),
-  sharedWithParticipantIds: z.array(z.string().min(1)).max(20).optional().default([]),
-  idempotencyKey: z.string().trim().min(4).max(120).optional(),
-});
-
-export const GroupUpdateItemInputSchema = z.object({
-  quantity: z.number().int().min(0).max(25),
-  isShared: z.boolean().optional(),
-  sharedWithParticipantIds: z.array(z.string().min(1)).max(20).optional(),
-});
-
-export const GroupModerateParticipantSchema = z.object({
-  participantId: z.string().trim().min(1),
-  action: z.enum(['REMOVE_PARTICIPANT', 'CLEAR_PARTICIPANT_ITEMS']),
-});
-
-// ---------------------------------------------------------------------------
 // Request/Turn-Scoped Tightening Constraints (never relax user profile policy)
 // ---------------------------------------------------------------------------
 export const TurnConstraintsSchema = z.object({
@@ -600,8 +562,3 @@ export const TurnConstraintsSchema = z.object({
 
 export type TurnConstraints = z.infer<typeof TurnConstraintsSchema>;
 export type UpsertExplicitPreferenceInput = z.infer<typeof UpsertExplicitPreferenceSchema>;
-export type CreateGroupOrderInput = z.infer<typeof CreateGroupOrderInputSchema>;
-export type JoinGroupOrderInput = z.infer<typeof JoinGroupOrderInputSchema>;
-export type GroupAddItemInput = z.infer<typeof GroupAddItemInputSchema>;
-export type GroupUpdateItemInput = z.infer<typeof GroupUpdateItemInputSchema>;
-export type GroupModerateParticipantInput = z.infer<typeof GroupModerateParticipantSchema>;

@@ -159,7 +159,7 @@ function formatProfile(profile: UserProfile): AuthContext['profile'] {
     allergens: profile.allergens,
     defaultBudget: profile.defaultBudget,
     isCityCentreFallback: coordinateSource === 'CITY_CENTRE_FALLBACK',
-    preferredLanguage: (profile.preferredLanguage as PreferredLanguage) ?? 'auto',
+    preferredLanguage: (profile.preferredLanguage as PreferredLanguage) ?? 'english',
     memoryOptOut: profile.memoryOptOut ?? false,
     enableContextualRecommendations: profile.enableContextualRecommendations ?? true,
     enableWeatherRecommendations: profile.enableWeatherRecommendations ?? true,
@@ -240,6 +240,7 @@ export async function registerUser(input: RegisterRequest): Promise<{
         diet: input.diet,
         allergens,
         defaultBudget: input.defaultBudget ?? null,
+        preferredLanguage: 'english',
       },
     });
 
@@ -341,6 +342,7 @@ export async function createEvalUserToken(input: EvalTokenRequest): Promise<{
         diet: input.diet,
         allergens,
         defaultBudget: input.budget ?? null,
+        preferredLanguage: 'english',
       },
     });
 
@@ -569,4 +571,100 @@ export async function updateUserProfile(
   });
 
   return formatProfile(updated);
+}
+
+export interface EvalCleanupResult {
+  matchedCount: number;
+  deletedCount: number;
+  cutoffIso: string;
+  dryRun: boolean;
+}
+
+/**
+ * Safely removes stale evaluation-only users (`isEvalUser = true`) whose
+ * accounts are older than `olderThanHours` and have NO active unexpired/unrevoked
+ * bearer sessions. Regular registered accounts are never touched.
+ */
+export async function cleanupExpiredEvalUsers(options: {
+  olderThanHours?: number;
+  now?: Date;
+  dryRun?: boolean;
+} = {}): Promise<EvalCleanupResult> {
+  const defaultHours = Number(process.env.EVAL_USER_TTL_HOURS ?? 24);
+  const safeHours =
+    options.olderThanHours !== undefined &&
+    Number.isFinite(options.olderThanHours) &&
+    options.olderThanHours >= 0
+      ? options.olderThanHours
+      : Number.isFinite(defaultHours) && defaultHours > 0
+        ? defaultHours
+        : 24;
+  const now = options.now ?? new Date();
+  const cutoff = new Date(now.getTime() - safeHours * 60 * 60 * 1000);
+  const dryRun = Boolean(options.dryRun);
+
+  const where = {
+    isEvalUser: true,
+    createdAt: { lt: cutoff },
+    sessions: {
+      none: {
+        revokedAt: null,
+        expiresAt: { gt: now },
+      },
+    },
+  };
+
+  if (dryRun) {
+    const matchedCount = await prisma.user.count({ where });
+    return { matchedCount, deletedCount: 0, cutoffIso: cutoff.toISOString(), dryRun: true };
+  }
+
+  // Delete matching stale eval users; Prisma cascades profiles, sessions, carts,
+  // confirmations, orders, conversations, and preferences, while AuditEvent uses SetNull.
+  const deleted = await prisma.user.deleteMany({ where });
+
+  if (deleted.count > 0) {
+    await recordAuditEvent({
+      userId: null,
+      action: 'EVAL_USERS_CLEANUP',
+      resourceId: null,
+      outcome: 'ALLOWED',
+      details: {
+        deletedCount: deleted.count,
+        olderThanHours: safeHours,
+        cutoffIso: cutoff.toISOString(),
+      },
+    });
+  }
+
+  return {
+    matchedCount: deleted.count,
+    deletedCount: deleted.count,
+    cutoffIso: cutoff.toISOString(),
+    dryRun: false,
+  };
+}
+
+export function startEvalUserCleanupScheduler(): () => void {
+  const intervalMs = Number(process.env.EVAL_CLEANUP_INTERVAL_MS ?? 60 * 60 * 1000);
+  const safeInterval =
+    Number.isFinite(intervalMs) && intervalMs >= 60_000 ? intervalMs : 60 * 60 * 1000;
+
+  let running = false;
+  const timer = setInterval(() => {
+    if (running) return;
+    running = true;
+    void cleanupExpiredEvalUsers()
+      .catch(() => {
+        // Non-fatal periodic maintenance
+      })
+      .finally(() => {
+        running = false;
+      });
+  }, safeInterval);
+  timer.unref?.();
+
+  return () => {
+    clearInterval(timer);
+  };
 }

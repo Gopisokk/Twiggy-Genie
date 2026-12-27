@@ -30,7 +30,7 @@ export async function registerAuthRoutes(app: FastifyInstance): Promise<void> {
   // CRITICAL AUTOMATED TEST CONTRACT
   app.post(
     '/api/eval/token',
-    { config: routeLimit('EVAL_TOKEN_RATE_LIMIT', 60) },
+    { config: routeLimit('EVAL_TOKEN_RATE_LIMIT', 30) },
     async (request, reply) => {
     const rawBody = request.body as Record<string, unknown> | undefined;
     if (rawBody && ('userId' in rawBody || 'user_id' in rawBody || 'id' in rawBody)) {
