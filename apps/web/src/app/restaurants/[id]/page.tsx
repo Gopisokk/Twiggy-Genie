@@ -10,18 +10,33 @@ import {
   Flame,
   MapPin,
   Plus,
-  ShieldAlert,
-  ShieldCheck,
+  ShoppingBag,
   Star,
 } from 'lucide-react';
 import { useAuth } from '@/components/auth-context';
-import { Badge, Button, Card } from '@/components/ui/primitives';
+import {
+  Badge,
+  Button,
+  Card,
+  CuisineTile,
+  DietMark,
+  formatAllergenList,
+  formatTimeRange,
+} from '@/components/ui/primitives';
 import { apiFetch, ApiClientError } from '@/lib/api';
+
+function spiceLabel(level: number): string {
+  if (level <= 0) return 'No spice';
+  if (level === 1) return 'Mild';
+  if (level === 2) return 'Medium';
+  if (level === 3) return 'Spicy';
+  return 'Hot';
+}
 
 export default function RestaurantDetailPage() {
   const params = useParams<{ id: string }>();
   const restaurantId = params?.id ?? '';
-  const { user, refreshCart } = useAuth();
+  const { user, cart, refreshCart } = useAuth();
 
   const [menu, setMenu] = useState<GetMenuOutput | null>(null);
   const [loading, setLoading] = useState(true);
@@ -41,7 +56,7 @@ export default function RestaurantDetailPage() {
       setMenu(res);
     } catch (err) {
       setError(
-        err instanceof ApiClientError ? err.message : 'Could not load restaurant menu.',
+        err instanceof ApiClientError ? err.message : 'Could not load this menu.',
       );
     } finally {
       setLoading(false);
@@ -61,196 +76,234 @@ export default function RestaurantDetailPage() {
         body: JSON.stringify({ dishId, quantity: 1 }),
       });
       await refreshCart();
-      setNotice(`Added "${dishName}" to cart.`);
+      setNotice(`Added ${dishName} to your cart.`);
     } catch (err) {
       setError(
-        err instanceof ApiClientError ? err.message : 'Failed to add dish to cart.',
+        err instanceof ApiClientError ? err.message : 'Could not add this dish.',
       );
     }
   };
 
   if (loading) {
     return (
-      <div className="mx-auto max-w-5xl px-4 py-10">
-        <Card className="h-64 animate-pulse bg-stone-100" />
+      <div className="mx-auto max-w-4xl px-4 py-10">
+        <div className="h-56 animate-pulse rounded-2xl border border-line bg-linen/70" />
       </div>
     );
   }
 
   if (!menu) {
     return (
-      <div className="mx-auto max-w-3xl px-4 py-12">
-        <Card className="p-8 text-center">
-          <p className="text-rose-700">{error ?? 'Restaurant unavailable.'}</p>
-          <Link href="/discover" className="mt-4 inline-block">
-            <Button variant="outline">Back to Discovery</Button>
+      <div className="mx-auto max-w-md px-4 py-16 text-center">
+        <Card className="p-8">
+          <p className="text-sm text-rose-700">
+            {error ?? 'This restaurant is unavailable right now.'}
+          </p>
+          <Link href="/discover" className="mt-5 inline-block">
+            <Button variant="outline">Back to restaurants</Button>
           </Link>
         </Card>
       </div>
     );
   }
 
-  const { restaurant, dishes, allergenNotice } = menu;
+  const { restaurant, dishes } = menu;
 
   return (
-    <div className="mx-auto max-w-5xl px-4 py-8 sm:px-6">
+    <div
+      className={`mx-auto max-w-4xl px-4 py-6 sm:px-6 sm:py-8 ${
+        cart && cart.itemCount > 0 ? 'pb-28' : ''
+      }`}
+    >
       <Link
         href="/discover"
-        className="inline-flex items-center gap-1.5 text-sm font-semibold text-ink-600 hover:text-brand-600"
+        className="inline-flex items-center gap-1.5 text-sm font-medium text-ink-500 hover:text-ink-900"
       >
         <ArrowLeft className="h-4 w-4" />
-        Back to Discovery
+        All restaurants
       </Link>
 
+      {/* Editorial Restaurant Header */}
       <Card className="mt-4 p-6">
         <div className="flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-2xl font-extrabold text-ink-900 sm:text-3xl">
+          <div className="flex items-start gap-4">
+            <CuisineTile
+              name={restaurant.name}
+              cuisine={restaurant.cuisine}
+              size="lg"
+            />
+            <div>
+              <h1 className="text-2xl font-bold tracking-[-0.025em] text-ink-900 sm:text-3xl">
                 {restaurant.name}
               </h1>
-              <Badge tone="neutral">{restaurant.id}</Badge>
-              {restaurant.availableNow ? (
-                <Badge tone="emerald">Open Now</Badge>
-              ) : (
-                <Badge tone="rose">Closed</Badge>
-              )}
+              <p className="mt-1 text-sm text-ink-500">
+                {restaurant.cuisine} · {restaurant.city} ·{' '}
+                {formatTimeRange(restaurant.openHours)}
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-500">
+                <span className="tabular-nums inline-flex items-center gap-1">
+                  <MapPin className="h-3.5 w-3.5 text-ink-400" />
+                  {restaurant.distanceKm} km away
+                </span>
+                {restaurant.availableNow ? (
+                  <span className="font-medium text-herb-700">Open now</span>
+                ) : (
+                  <span className="font-medium text-rose-700">
+                    {restaurant.nextOpenTimeIst
+                      ? `Closed · Opens ${restaurant.nextOpenTimeIst}`
+                      : 'Closed right now'}
+                  </span>
+                )}
+              </div>
             </div>
-            <p className="mt-1 text-sm text-ink-600">
-              {restaurant.cuisine} • {restaurant.city} • {restaurant.openHours} IST
-            </p>
-            <p className="mt-2 rounded-lg bg-stone-50 px-3 py-2 text-xs text-ink-500">
-              Catalog description (untrusted data): {restaurant.description}
-            </p>
           </div>
-          <div className="text-right">
-            <Badge tone="brand" className="gap-1 text-sm">
-              <Star className="h-3.5 w-3.5 fill-current" />
-              {restaurant.rating.toFixed(1)}
-            </Badge>
-            <p className="mt-2 flex items-center justify-end gap-1 text-xs text-ink-500">
-              <MapPin className="h-3.5 w-3.5 text-brand-500" />
-              {restaurant.distanceKm} km from delivery point
-            </p>
-          </div>
+
+          <span className="tabular-nums inline-flex items-center gap-1 rounded-xl bg-linen px-3 py-1.5 text-sm font-semibold text-ink-900">
+            <Star className="h-4 w-4 fill-brand-500 text-brand-500" />
+            {restaurant.rating.toFixed(1)}
+          </span>
         </div>
+
+        {restaurant.description && (
+          <p className="mt-4 text-sm leading-relaxed text-ink-500">
+            {restaurant.description}
+          </p>
+        )}
 
         {!restaurant.availableNow && (
           <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-            {restaurant.availabilityReason} Orders cannot be placed while closed.
+            This kitchen is closed right now and isn&apos;t accepting orders.
+            {restaurant.nextOpenTimeIst
+              ? ` Next opening: ${restaurant.nextOpenTimeIst}.`
+              : ''}
           </div>
         )}
 
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-stone-100 pt-4">
-          <p className="text-xs text-ink-500">{allergenNotice}</p>
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+          <p className="text-xs text-ink-400">
+            Allergy details come from restaurant listings. Cross-contact may occur during preparation.
+          </p>
           <button
             type="button"
             onClick={() => setOnlyEligible((v) => !v)}
-            className={`rounded-full border px-3 py-1 text-xs font-semibold ${
+            className={`shrink-0 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
               onlyEligible
-                ? 'border-emerald-500 bg-emerald-50 text-emerald-700'
-                : 'border-stone-200 bg-white text-ink-700'
+                ? 'border-herb-600 bg-herb-50 text-herb-700'
+                : 'border-line bg-surface text-ink-700 hover:bg-linen'
             }`}
           >
-            {onlyEligible ? 'Showing Safe Dishes Only' : 'Show Only Safe Dishes'}
+            {onlyEligible ? 'Showing safe dishes only' : 'Safe for my diet only'}
           </button>
         </div>
       </Card>
 
       {notice && (
-        <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
-          {notice}
+        <div className="mt-4 flex items-center justify-between rounded-xl border border-herb-200 bg-herb-50 px-4 py-3 text-sm text-herb-700">
+          <span>{notice}</span>
+          <Link href="/cart" className="font-semibold underline underline-offset-2">
+            View cart
+          </Link>
         </div>
       )}
       {error && (
-        <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+        <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
           {error}
         </div>
       )}
 
-      <div className="mt-6 grid gap-3">
-        {dishes.map((dish) => (
-          <Card
-            key={dish.id}
-            className={`p-4 ${
-              dish.policyCompatible ? 'bg-white' : 'border-rose-100 bg-rose-50/40'
-            }`}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-bold text-ink-900">{dish.name}</span>
-                  <Badge tone="neutral">{dish.id}</Badge>
-                  <Badge
-                    tone={
-                      dish.vegType === 'veg'
-                        ? 'emerald'
-                        : dish.vegType === 'egg'
-                          ? 'amber'
-                          : 'rose'
-                    }
-                  >
-                    {dish.vegType}
-                  </Badge>
-                  {dish.jainFriendly && <Badge tone="sky">Jain Friendly</Badge>}
-                  {dish.policyCompatible ? (
-                    <Badge tone="emerald" className="gap-1">
-                      <ShieldCheck className="h-3 w-3" />
-                      Compatible
-                    </Badge>
-                  ) : (
-                    <Badge tone="rose" className="gap-1">
-                      <ShieldAlert className="h-3 w-3" />
-                      Blocked
-                    </Badge>
+      {/* Clean Single-Column Menu */}
+      <div className="mt-6">
+        <h2 className="mb-3 text-sm font-semibold text-ink-500">
+          Menu · {dishes.length} {dishes.length === 1 ? 'dish' : 'dishes'}
+        </h2>
+        <Card className="divide-y divide-line overflow-hidden">
+          {dishes.map((dish) => {
+            const blocked = !dish.policyCompatible;
+            return (
+              <div
+                key={dish.id}
+                className={`flex items-start justify-between gap-4 p-4 sm:p-5 ${
+                  blocked ? 'bg-canvas/70 opacity-75' : 'bg-surface'
+                }`}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <DietMark type={dish.vegType} />
+                    <span className="text-[15px] font-semibold text-ink-900">
+                      {dish.name}
+                    </span>
+                    {dish.jainFriendly && <Badge tone="emerald">Jain</Badge>}
+                    {blocked && <Badge tone="rose">Not for your diet</Badge>}
+                  </div>
+
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 pl-[22px] text-xs text-ink-500">
+                    <span className="tabular-nums font-semibold text-ink-900">
+                      ₹{dish.price}
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <Clock className="h-3 w-3 text-ink-400" />
+                      {dish.estimatedEtaMinutes} min
+                    </span>
+                    {dish.spiceLevel > 0 && (
+                      <span className="inline-flex items-center gap-1">
+                        <Flame className="h-3 w-3 text-brand-500" />
+                        {spiceLabel(dish.spiceLevel)}
+                      </span>
+                    )}
+                    <span className="tabular-nums inline-flex items-center gap-1">
+                      <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
+                      {dish.rating.toFixed(1)}
+                    </span>
+                    {dish.allergens.length > 0 && (
+                      <span className="text-amber-800">
+                        Contains {formatAllergenList(dish.allergens)}
+                      </span>
+                    )}
+                  </div>
+
+                  {blocked && dish.policyBlockReason && (
+                    <p className="mt-1.5 pl-[22px] text-xs text-rose-700">
+                      {dish.policyBlockReason}
+                    </p>
                   )}
                 </div>
 
-                <div className="mt-1.5 flex flex-wrap items-center gap-3 text-xs text-ink-500">
-                  <span className="inline-flex items-center gap-1">
-                    <Flame className="h-3.5 w-3.5 text-brand-500" />
-                    Spice {dish.spiceLevel}/5
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <Clock className="h-3.5 w-3.5 text-brand-500" />
-                    Prep {dish.prepMinutes}m • ETA {dish.estimatedEtaMinutes}m
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
-                    {dish.rating.toFixed(1)}
-                  </span>
-                  <span>
-                    Allergens:{' '}
-                    {dish.allergens.length > 0
-                      ? dish.allergens.join(', ')
-                      : 'none listed'}
-                  </span>
-                </div>
-
-                {!dish.policyCompatible && dish.policyBlockReason && (
-                  <p className="mt-1.5 text-xs font-medium text-rose-700">
-                    {dish.policyBlockReason}
-                  </p>
-                )}
-              </div>
-
-              <div className="flex items-center gap-3">
-                <span className="text-lg font-extrabold text-ink-900">
-                  ₹{dish.price}
-                </span>
                 <Button
                   size="sm"
-                  disabled={!restaurant.availableNow || !dish.policyCompatible}
-                  onClick={() => handleAdd(dish.id, dish.name)}
+                  variant={blocked ? 'outline' : 'primary'}
+                  disabled={!restaurant.availableNow || blocked}
+                  onClick={() => void handleAdd(dish.id, dish.name)}
+                  className="shrink-0"
                 >
-                  <Plus className="h-4 w-4" />
+                  <Plus className="h-3.5 w-3.5" />
                   Add
                 </Button>
               </div>
-            </div>
-          </Card>
-        ))}
+            );
+          })}
+        </Card>
       </div>
+
+      {/* Compact Sticky Cart Bar */}
+      {cart && cart.itemCount > 0 && (
+        <div className="fixed inset-x-4 bottom-20 z-30 mx-auto max-w-md md:bottom-6">
+          <Link
+            href="/cart"
+            className="flex items-center justify-between rounded-2xl bg-ink-900 px-5 py-3.5 text-sm text-white shadow-soft transition-colors hover:bg-ink-700"
+          >
+            <span className="inline-flex items-center gap-2 font-medium">
+              <ShoppingBag className="h-4 w-4" />
+              {cart.itemCount} {cart.itemCount === 1 ? 'item' : 'items'} in cart
+            </span>
+            <span className="tabular-nums font-semibold">
+              ₹
+              {cart.totalPayable ??
+                cart.subtotal + (cart.deliveryFee ?? 0) + (cart.taxAmount ?? 0)}{' '}
+              →
+            </span>
+          </Link>
+        </div>
+      )}
     </div>
   );
 }

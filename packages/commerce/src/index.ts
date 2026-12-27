@@ -5,7 +5,6 @@ export * from './cart-service.js';
 export * from './order-events.js';
 export * from './order-service.js';
 export * from './preference-service.js';
-export * from './group-order-service.js';
 export * from './weather-service.js';
 export * from './contextual-recommendation-service.js';
 export * from './simulator.js';

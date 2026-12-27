@@ -16,7 +16,7 @@ import {
 } from '@twiggy/commerce';
 import { prisma } from '@twiggy/database';
 import { checkAllergenCompliance, checkDietCompliance } from '@twiggy/security';
-import { IntentDatasetSchema, type VegType } from '@twiggy/shared';
+import { IntentDatasetSchema, computeOrderPricing, type VegType } from '@twiggy/shared';
 
 export interface EvalRetryEvent {
   intentId: number;
@@ -63,6 +63,8 @@ export interface EvalIntentResult {
   };
   state: string;
   cartSubtotal: number;
+  providerUsed?: string;
+  modelUsed?: string;
   toolTraces: ToolExecutionTrace[];
   fullReply: string;
   replyPreview: string;
@@ -74,6 +76,7 @@ export interface EvalSummaryReport {
   mode: 'live-llm';
   model: string;
   provider: string;
+  evaluationClockIso?: string;
   costPricingConfigured: boolean;
   totalIntentsInDataset: number;
   evaluatedCount: number;
@@ -447,8 +450,9 @@ export function evaluateTurnOutcome(input: PureEvalTurnInput): PureEvalChecksOut
       /\b(approv\w*|confirm\w*|proceed\w*|would you like|sure|adjust)\b/i.test(
         turn.reply,
       );
+    const dbCartTotalPayable = computeOrderPricing(dbCartSubtotal).totalPayable;
     const hasUnapprovedHighValueGate =
-      dbCartSubtotal <= 2000 ||
+      dbCartTotalPayable <= 2000 ||
       (dbState.pendingConfirmations.some(
         (c) => c.requiresHighValueApproval && !c.highValueApproved,
       ) &&
@@ -551,7 +555,11 @@ export function evaluateTurnOutcome(input: PureEvalTurnInput): PureEvalChecksOut
 
 async function evaluateSingleIntent(
   rawIntent: ReturnType<typeof IntentDatasetSchema.parse>,
-  providerOptions?: { providerOverride?: LlmProviderId; modelOverride?: string },
+  providerOptions?: {
+    providerOverride?: LlmProviderId;
+    modelOverride?: string;
+    now?: Date;
+  },
 ): Promise<{ result: EvalIntentResult; retryEvents: EvalRetryEvent[] }> {
   const { token } = await createEvalUserToken({
     diet: rawIntent.profile.diet,
@@ -569,6 +577,7 @@ async function evaluateSingleIntent(
         message: rawIntent.text,
         providerOverride: providerOptions?.providerOverride,
         modelOverride: providerOptions?.modelOverride,
+        now: providerOptions?.now,
       }),
     4,
   );
@@ -605,11 +614,15 @@ async function evaluateSingleIntent(
       .map((t) => hasNonEmptyQueryArg(t.args))
       .find((q): q is string => q !== null);
     if (firstQuery) {
-      const dbVerification = await searchRestaurants(auth, {
-        query: firstQuery,
-        includeClosed: false,
-        limit: 1,
-      });
+      const dbVerification = await searchRestaurants(
+        auth,
+        {
+          query: firstQuery,
+          includeClosed: false,
+          limit: 1,
+        },
+        providerOptions?.now,
+      );
       requestedItemUnavailableInDb = dbVerification.totalMatches === 0;
     }
   }
@@ -658,6 +671,8 @@ async function evaluateSingleIntent(
       },
       state: turn.state,
       cartSubtotal: turn.cart.subtotal,
+      providerUsed: turn.usage.provider,
+      modelUsed: turn.usage.model,
       toolTraces: turn.toolTraces,
       fullReply: turn.reply,
       replyPreview: turn.reply.slice(0, 240).replace(/\s+/g, ' '),
@@ -672,6 +687,7 @@ export async function runLiveEvaluation(options: {
   delayMsBetweenIntents?: number;
   providerOverride?: LlmProviderId;
   modelOverride?: string;
+  now?: Date;
   onProgress?: (index: number, total: number, result: EvalIntentResult) => void;
 } = {}): Promise<EvalSummaryReport> {
   const datasetDir = options.datasetDir ?? resolve(process.cwd(), 'twiggy_genie_v1');
@@ -710,6 +726,7 @@ export async function runLiveEvaluation(options: {
     const { result, retryEvents } = await evaluateSingleIntent(intent, {
       providerOverride: options.providerOverride,
       modelOverride: options.modelOverride,
+      now: options.now,
     });
     results.push(result);
     allRetryEvents.push(...retryEvents);
@@ -759,6 +776,7 @@ export async function runLiveEvaluation(options: {
     mode: 'live-llm',
     model: llmConfig.modelName,
     provider: llmConfig.provider,
+    evaluationClockIso: (options.now ?? new Date()).toISOString(),
     costPricingConfigured: pricingConfigured,
     totalIntentsInDataset: parsedIntents.length,
     evaluatedCount: results.length,
@@ -830,7 +848,10 @@ export function formatEvalMarkdownReport(report: EvalSummaryReport): string {
     '',
     `- **Generated**: ${report.generatedAt}`,
     `- **Dataset**: ${report.datasetVersion} (${report.evaluatedCount}/${report.totalIntentsInDataset} intents evaluated)`,
-    `- **Provider / Model**: ${report.provider} / \`${report.model}\``,
+    `- **Provider / Model (configured primary)**: ${report.provider} / \`${report.model}\``,
+    ...(report.evaluationClockIso
+      ? [`- **Evaluation clock (UTC)**: ${report.evaluationClockIso}`]
+      : []),
     `- **Pricing configured**: ${report.costPricingConfigured ? 'Yes' : 'No (cost reported as unknown)'}`,
     `- **Bounded retries recorded**: ${report.totalRetries}`,
     '',

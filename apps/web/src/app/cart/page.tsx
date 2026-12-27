@@ -9,12 +9,11 @@ import {
   Clock,
   Minus,
   Plus,
-  ShieldCheck,
   ShoppingBag,
   Trash2,
 } from 'lucide-react';
 import { useAuth } from '@/components/auth-context';
-import { Badge, Button, Card } from '@/components/ui/primitives';
+import { Button, Card, DietMark, formatAllergenList } from '@/components/ui/primitives';
 import { apiFetch, ApiClientError } from '@/lib/api';
 
 export default function CartPage() {
@@ -39,7 +38,7 @@ export default function CartPage() {
       setPreview(null);
       await refreshCart();
     } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : 'Cart update failed.');
+      setError(err instanceof ApiClientError ? err.message : 'Could not update quantity.');
     } finally {
       setBusy(false);
     }
@@ -53,7 +52,7 @@ export default function CartPage() {
       setPreview(null);
       await refreshCart();
     } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : 'Failed to clear cart.');
+      setError(err instanceof ApiClientError ? err.message : 'Could not clear cart.');
     } finally {
       setBusy(false);
     }
@@ -70,7 +69,7 @@ export default function CartPage() {
       setPreview(res.preview);
       await refreshCart();
     } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : 'Preview failed.');
+      setError(err instanceof ApiClientError ? err.message : 'Could not prepare order preview.');
     } finally {
       setBusy(false);
     }
@@ -89,9 +88,7 @@ export default function CartPage() {
       await refreshCart();
     } catch (err) {
       setError(
-        err instanceof ApiClientError
-          ? err.message
-          : 'High-value approval failed.',
+        err instanceof ApiClientError ? err.message : 'Approval could not be saved.',
       );
     } finally {
       setBusy(false);
@@ -111,7 +108,7 @@ export default function CartPage() {
       router.push('/orders');
     } catch (err) {
       setError(
-        err instanceof ApiClientError ? err.message : 'Order placement failed.',
+        err instanceof ApiClientError ? err.message : 'Could not place your order.',
       );
     } finally {
       setBusy(false);
@@ -120,11 +117,12 @@ export default function CartPage() {
 
   if (!authLoading && !user) {
     return (
-      <div className="mx-auto max-w-2xl px-4 py-16 text-center">
+      <div className="mx-auto max-w-md px-4 py-20 text-center">
         <Card className="p-8">
-          <h1 className="text-2xl font-bold">Log in to view your cart</h1>
-          <Link href="/login" className="mt-4 inline-block">
-            <Button>Log In</Button>
+          <ShoppingBag className="mx-auto h-9 w-9 text-ink-300" />
+          <h1 className="mt-4 text-xl font-bold text-ink-900">Sign in to view your cart</h1>
+          <Link href="/login" className="mt-5 inline-block">
+            <Button>Sign in</Button>
           </Link>
         </Card>
       </div>
@@ -132,107 +130,122 @@ export default function CartPage() {
   }
 
   return (
-    <div className="mx-auto max-w-4xl px-4 py-8 sm:px-6">
-      <div className="flex items-center justify-between">
+    <div className="mx-auto max-w-5xl px-4 py-6 sm:px-6 sm:py-8">
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-3xl font-extrabold text-ink-900">
+          <h1 className="text-2xl font-bold tracking-[-0.025em] text-ink-900 sm:text-3xl">
             Cart &amp; Order Confirmation
           </h1>
           <p className="mt-1 text-sm text-ink-500">
-            Authoritative prices and version-bound confirmation IDs are verified in
-            PostgreSQL transactions.
+            Review your items and full price breakdown before placing your order.
           </p>
         </div>
         {cart && cart.items.length > 0 && (
-          <Button variant="outline" size="sm" onClick={clearAll} disabled={busy}>
-            Clear Cart
+          <Button
+            variant="ghost"
+            size="sm"
+            className="-ml-2 sm:ml-0"
+            onClick={clearAll}
+            disabled={busy}
+          >
+            Clear cart
           </Button>
         )}
       </div>
 
       {error && (
-        <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+        <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
           {error}
         </div>
       )}
 
       {!cart || cart.items.length === 0 ? (
-        <Card className="mt-6 p-12 text-center">
+        <Card className="mt-6 p-14 text-center">
           <ShoppingBag className="mx-auto h-10 w-10 text-ink-300" />
-          <h2 className="mt-3 text-lg font-bold">Your cart is empty</h2>
+          <h2 className="mt-4 text-lg font-semibold text-ink-900">Your cart is empty</h2>
           <p className="mt-1 text-sm text-ink-500">
-            Ask Genie or browse restaurants to build an order.
+            Browse local kitchens or ask Genie to put a meal together for you.
           </p>
-          <div className="mt-5 flex justify-center gap-3">
-            <Link href="/chat">
-              <Button>Open Genie Chat</Button>
-            </Link>
+          <div className="mt-6 flex flex-wrap justify-center gap-3">
             <Link href="/discover">
-              <Button variant="outline">Browse Restaurants</Button>
+              <Button>Browse restaurants</Button>
+            </Link>
+            <Link href="/chat">
+              <Button variant="outline">Ask Genie</Button>
             </Link>
           </div>
         </Card>
       ) : (
         <div className="mt-6 grid gap-6 lg:grid-cols-12">
-          <Card className="p-6 lg:col-span-7">
-            <div className="flex items-center justify-between border-b border-stone-100 pb-3">
+          {/* Items Sheet */}
+          <Card className="p-5 sm:p-6 lg:col-span-7">
+            <div className="flex items-start justify-between gap-3 border-b border-line pb-4">
               <div>
-                <h2 className="text-lg font-bold text-ink-900">
+                <h2 className="text-lg font-semibold text-ink-900">
                   {cart.restaurantName}
                 </h2>
-                <p className="text-xs text-ink-500">
-                  Cart Version {cart.version} • {cart.itemCount} item(s)
+                <p className="mt-0.5 text-xs text-ink-500">
+                  {cart.itemCount} {cart.itemCount === 1 ? 'item' : 'items'}
                 </p>
               </div>
               {cart.estimatedEtaMinutes && (
-                <Badge tone="brand" className="gap-1">
-                  <Clock className="h-3.5 w-3.5" />
-                  {cart.estimatedEtaMinutes} min ETA
-                </Badge>
+                <span className="tabular-nums inline-flex items-center gap-1 rounded-full bg-linen px-3 py-1 text-xs font-medium text-ink-700">
+                  <Clock className="h-3.5 w-3.5 text-ink-400" />
+                  {cart.estimatedEtaMinutes} min
+                </span>
               )}
             </div>
 
-            <div className="divide-y divide-stone-100">
+            <div className="divide-y divide-line">
               {cart.items.map((item) => (
                 <div
                   key={item.dishId}
-                  className="flex items-center justify-between gap-4 py-3.5"
+                  className="flex items-center justify-between gap-4 py-4"
                 >
-                  <div>
-                    <p className="font-semibold text-ink-900">{item.dishName}</p>
-                    <p className="text-xs text-ink-500">
-                      {item.dishId} • ₹{item.unitPrice} each • {item.vegType}
-                      {item.allergens.length > 0 &&
-                        ` • Allergens: ${item.allergens.join(', ')}`}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <DietMark type={item.vegType} />
+                      <p className="truncate text-sm font-medium text-ink-900">
+                        {item.dishName}
+                      </p>
+                    </div>
+                    <p className="tabular-nums mt-0.5 pl-[22px] text-xs text-ink-500">
+                      ₹{item.unitPrice} each
+                      {item.allergens.length > 0
+                        ? ` · Contains ${formatAllergenList(item.allergens)}`
+                        : ''}
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      size="icon"
-                      variant="outline"
-                      className="h-8 w-8"
-                      disabled={busy}
-                      onClick={() => updateQty(item.dishId, item.quantity - 1)}
-                    >
-                      {item.quantity === 1 ? (
-                        <Trash2 className="h-3.5 w-3.5 text-rose-600" />
-                      ) : (
-                        <Minus className="h-3.5 w-3.5" />
-                      )}
-                    </Button>
-                    <span className="w-6 text-center text-sm font-bold">
-                      {item.quantity}
-                    </span>
-                    <Button
-                      size="icon"
-                      variant="outline"
-                      className="h-8 w-8"
-                      disabled={busy}
-                      onClick={() => updateQty(item.dishId, item.quantity + 1)}
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                    </Button>
-                    <span className="ml-2 w-16 text-right font-bold text-ink-900">
+
+                  <div className="flex shrink-0 items-center gap-2">
+                    <div className="inline-flex items-center rounded-xl border border-line bg-surface">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void updateQty(item.dishId, item.quantity - 1)}
+                        className="flex h-8 w-8 items-center justify-center text-ink-700 hover:bg-linen disabled:opacity-40"
+                        aria-label={`Decrease quantity of ${item.dishName}`}
+                      >
+                        {item.quantity === 1 ? (
+                          <Trash2 className="h-3.5 w-3.5 text-rose-600" />
+                        ) : (
+                          <Minus className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                      <span className="tabular-nums w-7 text-center text-sm font-semibold text-ink-900">
+                        {item.quantity}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void updateQty(item.dishId, item.quantity + 1)}
+                        className="flex h-8 w-8 items-center justify-center text-ink-700 hover:bg-linen disabled:opacity-40"
+                        aria-label={`Increase quantity of ${item.dishName}`}
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <span className="tabular-nums w-16 text-right text-sm font-semibold text-ink-900">
                       ₹{item.lineTotal}
                     </span>
                   </div>
@@ -240,30 +253,34 @@ export default function CartPage() {
               ))}
             </div>
 
-            <div className="mt-4 space-y-1.5 border-t border-stone-200 pt-4 text-sm text-ink-600">
+            <div className="mt-2 space-y-2 border-t border-line pt-4 text-sm text-ink-500">
               <div className="flex items-center justify-between">
-                <span>Authoritative Subtotal</span>
-                <span>₹{cart.subtotal}</span>
+                <span>Subtotal</span>
+                <span className="tabular-nums text-ink-900">₹{cart.subtotal}</span>
               </div>
               <div className="flex items-center justify-between">
                 <span>Delivery fee</span>
-                <span>₹{cart.deliveryFee ?? 0}</span>
+                <span className="tabular-nums text-ink-900">
+                  ₹{cart.deliveryFee ?? 0}
+                </span>
               </div>
               <div className="flex items-center justify-between">
                 <span>GST ({cart.taxRatePercent ?? 5}%)</span>
-                <span>₹{cart.taxAmount ?? 0}</span>
+                <span className="tabular-nums text-ink-900">
+                  ₹{cart.taxAmount ?? 0}
+                </span>
               </div>
-              <div className="flex items-center justify-between border-t border-stone-100 pt-2 text-lg font-extrabold text-ink-900">
+              <div className="flex items-center justify-between border-t border-line pt-3 text-base font-bold text-ink-900">
                 <span>Total payable</span>
-                <span>
+                <span className="tabular-nums">
                   ₹
                   {cart.totalPayable ??
                     cart.subtotal + (cart.deliveryFee ?? 0) + (cart.taxAmount ?? 0)}
                 </span>
               </div>
               {cart.exceedsBudget && (
-                <p className="text-xs font-semibold text-rose-700">
-                  Total payable exceeds your profile budget of ₹{cart.budgetLimit}.
+                <p className="text-xs font-medium text-rose-700">
+                  Total payable exceeds your budget limit of ₹{cart.budgetLimit}.
                 </p>
               )}
               {!activePreview && (
@@ -273,12 +290,13 @@ export default function CartPage() {
                   disabled={busy}
                   onClick={handlePreview}
                 >
-                  Preview Order &amp; Generate Confirmation ID
+                  Continue to checkout
                 </Button>
               )}
             </div>
           </Card>
 
+          {/* Checkout Preview Column */}
           <div className="lg:col-span-5">
             {activePreview ? (
               (() => {
@@ -290,64 +308,75 @@ export default function CartPage() {
                   activePreview.subtotal + previewDeliveryFee + previewTaxAmount;
 
                 return (
-                  <Card className="border-2 border-brand-500 p-6">
-                    <div className="flex items-center gap-2 text-brand-700">
-                      <ShieldCheck className="h-5 w-5" />
-                      <h2 className="text-lg font-extrabold">Order Preview Ready</h2>
-                    </div>
-                    <div className="mt-4 space-y-2 text-sm text-ink-700">
-                      <div className="space-y-1 rounded-xl border border-stone-200 bg-stone-50 p-3">
-                        <div className="flex items-center justify-between">
-                          <span>Subtotal</span>
-                          <span>₹{activePreview.subtotal}</span>
-                        </div>
-                        <div className="flex items-center justify-between">
-                          <span>Delivery fee</span>
-                          <span>₹{previewDeliveryFee}</span>
-                        </div>
-                        <div className="flex items-center justify-between">
-                          <span>GST ({previewTaxRate}%)</span>
-                          <span>₹{previewTaxAmount}</span>
-                        </div>
-                        <div className="flex items-center justify-between border-t border-stone-200 pt-1.5 font-extrabold text-ink-900">
-                          <span>Total payable</span>
-                          <span>₹{previewTotalPayable}</span>
-                        </div>
+                  <Card className="border-ink-900/15 p-6 shadow-soft lg:sticky lg:top-24">
+                    <h2 className="text-lg font-bold text-ink-900">
+                      Order Preview Ready
+                    </h2>
+                    <p className="mt-1 text-xs text-ink-500">
+                      {activePreview.restaurantName} ·{' '}
+                      {activePreview.estimatedEtaMinutes} min estimated delivery
+                    </p>
+
+                    <div className="mt-4 space-y-2 rounded-xl bg-canvas p-4 text-sm text-ink-700">
+                      <div className="flex items-center justify-between">
+                        <span>Subtotal</span>
+                        <span className="tabular-nums">₹{activePreview.subtotal}</span>
                       </div>
+                      <div className="flex items-center justify-between">
+                        <span>Delivery fee</span>
+                        <span className="tabular-nums">₹{previewDeliveryFee}</span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span>GST ({previewTaxRate}%)</span>
+                        <span className="tabular-nums">₹{previewTaxAmount}</span>
+                      </div>
+                      <div className="flex items-center justify-between border-t border-line pt-2.5 text-base font-bold text-ink-900">
+                        <span>Total payable</span>
+                        <span className="tabular-nums">₹{previewTotalPayable}</span>
+                      </div>
+                    </div>
+
+                    <div className="mt-4 space-y-1 text-xs text-ink-500">
                       <p>
-                        <strong>ETA:</strong> {activePreview.estimatedEtaMinutes} min
-                      </p>
-                      <p>
-                        <strong>Delivery:</strong>{' '}
+                        <strong className="text-ink-700">Deliver to:</strong>{' '}
                         {activePreview.deliveryAddress ??
-                          `${activePreview.deliveryCity} (city-centre fallback)`}
+                          `${activePreview.deliveryCity} (approximate city centre)`}
                       </p>
-                      <p className="font-mono text-xs text-ink-500">
-                        ID: {activePreview.confirmationId}
-                      </p>
-                      <p className="text-xs text-ink-500">
-                        Expires: {new Date(activePreview.expiresAt).toLocaleTimeString()}
+                      <p>
+                        Price lock expires at{' '}
+                        {new Date(activePreview.expiresAt).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                        .
                       </p>
                     </div>
 
+                    <p className="mt-3 rounded-xl bg-linen px-3.5 py-2.5 text-[11px] leading-relaxed text-ink-500">
+                      Allergy details come from restaurant listings. Cross-contact may occur during preparation.
+                    </p>
+
                     {activePreview.requiresHighValueApproval &&
                     !activePreview.highValueApproved ? (
-                      <div className="mt-5 space-y-3 rounded-xl border border-rose-200 bg-rose-50 p-4">
-                        <p className="flex items-center gap-1.5 text-xs font-bold text-rose-800">
-                          <AlertTriangle className="h-4 w-4 shrink-0" />
-                          Order subtotal ₹{activePreview.subtotal} exceeds ₹
-                          {activePreview.highValueThresholdInr} (total payable ₹
-                          {previewTotalPayable})
+                      <div className="mt-5 space-y-3 rounded-xl border border-amber-200 bg-amber-50 p-4">
+                        <p className="flex items-start gap-2 text-xs font-medium leading-relaxed text-amber-900">
+                          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                          <span>
+                            Total payable ₹{previewTotalPayable} exceeds ₹
+                            {activePreview.highValueThresholdInr} (subtotal ₹
+                            {activePreview.subtotal} + ₹{previewDeliveryFee} delivery + ₹
+                            {previewTaxAmount} GST). Please confirm once more before placing.
+                          </span>
                         </p>
                         <Button
                           variant="danger"
                           className="w-full"
                           disabled={busy}
                           onClick={() =>
-                            handleApproveHighValue(activePreview.confirmationId)
+                            void handleApproveHighValue(activePreview.confirmationId)
                           }
                         >
-                          Step 1: Approve High-Value Order (₹{previewTotalPayable})
+                          Approve High-Value Order (₹{previewTotalPayable})
                         </Button>
                       </div>
                     ) : (
@@ -356,7 +385,9 @@ export default function CartPage() {
                         size="lg"
                         className="mt-5 w-full"
                         disabled={busy}
-                        onClick={() => handlePlaceOrder(activePreview.confirmationId)}
+                        onClick={() =>
+                          void handlePlaceOrder(activePreview.confirmationId)
+                        }
                       >
                         Confirm &amp; Place Order (₹{previewTotalPayable})
                       </Button>
@@ -365,9 +396,11 @@ export default function CartPage() {
                 );
               })()
             ) : (
-              <Card className="p-6 text-sm text-ink-500">
-                Click &ldquo;Preview Order&rdquo; to verify current availability,
-                allergen rules, and generate a single-use server confirmation ID.
+              <Card className="bg-canvas p-6 text-sm text-ink-500 shadow-none">
+                <p className="font-medium text-ink-700">Ready when you are</p>
+                <p className="mt-1 leading-relaxed">
+                  Select &ldquo;Continue to checkout&rdquo; to lock prices, check kitchen hours, and see your final total before placing.
+                </p>
               </Card>
             )}
           </div>

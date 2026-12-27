@@ -8,23 +8,32 @@
     max-width: 100%;
     overflow-x: clip;
   }
+
   html {
     scroll-behavior: smooth;
   }
+
   body {
-    @apply bg-[#fafaf9] text-[#171a29] antialiased;
+    @apply bg-canvas text-ink-900 font-sans antialiased selection:bg-brand-100 selection:text-brand-700;
+  }
+
+  input,
+  select,
+  textarea,
+  button {
+    font-family: inherit;
   }
 }
 
-@keyframes pulse-subtle {
-  0%, 100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.55;
-  }
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
-.animate-pulse-subtle {
-  animation: pulse-subtle 1.8s ease-in-out infinite;
+/* Subtle horizontal scrollbar hide for chip rows */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }

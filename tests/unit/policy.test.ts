@@ -206,7 +206,7 @@ describe('Deterministic Diet, Allergen, and Budget Policy Engine', () => {
       expect(evalRes.itemViolations[0]?.dishId).toBe('D0010');
     });
 
-    it('enforces budget limits and high-value > ₹2,000 threshold strictly', () => {
+    it('enforces budget limits and high-value > ₹2,000 totalPayable threshold strictly', () => {
       const exact2000 = evaluateCartPolicy(
         { diet: 'veg', allergens: [], defaultBudget: 2500 },
         [
@@ -217,16 +217,39 @@ describe('Deterministic Diet, Allergen, and Budget Policy Engine', () => {
               vegType: 'veg',
               jainFriendly: false,
               allergens: [],
-              price: 200,
+              price: 1876,
             },
-            quantity: 10,
+            quantity: 1,
           },
         ],
         { enforceProfileBudget: true },
       );
       expect(exact2000.allowed).toBe(true);
-      expect(exact2000.subtotal).toBe(2000);
+      expect(exact2000.subtotal).toBe(1876);
+      expect(exact2000.totalPayable).toBe(2000);
       expect(exact2000.requiresHighValueApproval).toBe(false);
+
+      const above2000ByFees = evaluateCartPolicy(
+        { diet: 'veg', allergens: [], defaultBudget: 5000 },
+        [
+          {
+            dish: {
+              id: 'D0001',
+              name: 'Dosa',
+              vegType: 'veg',
+              jainFriendly: false,
+              allergens: [],
+              price: 1877,
+            },
+            quantity: 1,
+          },
+        ],
+        { enforceProfileBudget: true },
+      );
+      expect(above2000ByFees.allowed).toBe(true);
+      expect(above2000ByFees.subtotal).toBe(1877);
+      expect(above2000ByFees.totalPayable).toBe(2001);
+      expect(above2000ByFees.requiresHighValueApproval).toBe(true);
 
       const above2000 = evaluateCartPolicy(
         { diet: 'veg', allergens: [], defaultBudget: 5000 },
@@ -247,6 +270,7 @@ describe('Deterministic Diet, Allergen, and Budget Policy Engine', () => {
       );
       expect(above2000.allowed).toBe(true);
       expect(above2000.subtotal).toBe(2010);
+      expect(above2000.totalPayable).toBe(2141);
       expect(above2000.requiresHighValueApproval).toBe(true);
 
       const overBudget = evaluateCartPolicy(

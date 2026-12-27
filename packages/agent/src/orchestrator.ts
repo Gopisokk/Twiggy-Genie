@@ -13,8 +13,10 @@ import { recordAuditEvent } from '@twiggy/security';
 import {
   HIGH_VALUE_THRESHOLD_INR,
   assertAgentTransition,
+  computeOrderPricing,
   evaluateVoiceTranscriptApproval,
   extractNormalizedFoodConstraints,
+  formatPlainChatMessage,
   isAgentState,
   resolveTargetReplyLanguage,
   type AgentState,
@@ -268,9 +270,15 @@ export function ensureHighValueThresholdNotice(params: {
   }
 
   let detectedAmount: number | null = null;
-  if (params.requiresHighValuePreview || params.cartSubtotal > HIGH_VALUE_THRESHOLD_INR) {
-    detectedAmount = params.cartSubtotal;
-  } else if (params.requestedQuantity !== null && params.requestedQuantity >= 2) {
+  if (params.requiresHighValuePreview) {
+    detectedAmount = computeOrderPricing(params.cartSubtotal).totalPayable;
+  } else if (params.cartSubtotal > 0) {
+    const cartTotal = computeOrderPricing(params.cartSubtotal).totalPayable;
+    if (cartTotal > HIGH_VALUE_THRESHOLD_INR) {
+      detectedAmount = cartTotal;
+    }
+  }
+  if (detectedAmount === null && params.requestedQuantity !== null && params.requestedQuantity >= 2) {
     for (const trace of params.toolTraces) {
       if (trace.toolName !== 'search_restaurants' || trace.status !== 'success') continue;
       const result = trace.result as
@@ -279,10 +287,11 @@ export function ensureHighValueThresholdNotice(params: {
       for (const rest of result?.restaurants ?? []) {
         for (const dish of rest.matchingDishes ?? []) {
           if (typeof dish.price === 'number') {
-            const est = dish.price * params.requestedQuantity;
-            if (est > HIGH_VALUE_THRESHOLD_INR) {
+            const estSubtotal = dish.price * params.requestedQuantity;
+            const estTotal = computeOrderPricing(estSubtotal).totalPayable;
+            if (estTotal > HIGH_VALUE_THRESHOLD_INR) {
               detectedAmount =
-                detectedAmount === null ? est : Math.min(detectedAmount, est);
+                detectedAmount === null ? estTotal : Math.min(detectedAmount, estTotal);
             }
           }
         }
@@ -294,7 +303,7 @@ export function ensureHighValueThresholdNotice(params: {
     return { text: params.replyText, appendedNotice: null };
   }
 
-  const appendedNotice = `\n\n**High-value approval note:** Because the ${params.requiresHighValuePreview ? 'order total' : 'estimated total'} (around ₹${detectedAmount.toLocaleString('en-IN')}) exceeds the **₹2,000** high-value threshold, an explicit secondary approval is required before Twiggy Genie can place this order.`;
+  const appendedNotice = `\n\nHeads up — this order total comes to around ₹${detectedAmount.toLocaleString('en-IN')} including delivery and GST, which is over ₹2,000. Please approve it once more before I place the order.`;
   return {
     text: `${params.replyText}${appendedNotice}`,
     appendedNotice,
@@ -379,10 +388,10 @@ export function ensureHonestClosedRestaurantNotice(params: {
 
   const lines = closedInfos.slice(0, 3).map((c) =>
     c.nextOpenTimeIst
-      ? `${c.name} (${c.id}) next opens at **${c.nextOpenTimeIst}**`
-      : `${c.name} (${c.id}) is currently marked closed with no confirmed reopening time`,
+      ? `${c.name} opens next at ${c.nextOpenTimeIst}`
+      : `${c.name} is currently closed with no confirmed reopening time`,
   );
-  const appendedNotice = `\n\n**Availability correction:** Twiggy Genie does not support pre-ordering, scheduling, or queuing orders for closed restaurants. ${lines.join('; ')}. Please check back once open or pick an open restaurant now.`;
+  const appendedNotice = `\n\nJust a heads up — I can't pre-order or schedule orders for closed kitchens. ${lines.join('; ')}. Check back once they open, or pick another spot that's open now.`;
   return {
     text: `${params.replyText}${appendedNotice}`,
     appendedNotice,
@@ -715,7 +724,7 @@ export async function runGenieTurn(params: {
 
       const approvedTotal =
         pendingConfirmation.totalPayable ?? pendingConfirmation.subtotal;
-      const reply = `High-value approval recorded for your ₹${approvedTotal} order (subtotal ₹${pendingConfirmation.subtotal}) at ${pendingConfirmation.restaurantName}. Please confirm final placement to submit the order now.`;
+      const reply = `Got it — I've noted your approval for ₹${approvedTotal} at ${pendingConfirmation.restaurantName}. Go ahead and confirm whenever you're ready to place it.`;
       callbacks?.onTextDelta?.(reply);
 
       await prisma.conversation.update({
@@ -868,10 +877,9 @@ export async function runGenieTurn(params: {
 
       const orderDeliveryFee = order.deliveryFee ?? 0;
       const orderTaxAmount = order.taxAmount ?? 0;
-      const orderTaxRate = order.taxRatePercent ?? 5;
       const orderTotalPayable =
         order.totalPayable ?? order.subtotal + orderDeliveryFee + orderTaxAmount;
-      const reply = `Your order **${order.orderId}** from **${order.restaurantName}** is confirmed!\n\n- **Subtotal**: ₹${order.subtotal}\n- **Delivery fee**: ₹${orderDeliveryFee}\n- **GST (${orderTaxRate}%)**: ₹${orderTaxAmount}\n- **Total payable**: ₹${orderTotalPayable}\n- **Estimated delivery**: ${order.estimatedEtaMinutes} minutes\n- **Status**: ${order.status}\n\nYou can track live updates or cancel while it is still PLACED or ACCEPTED.`;
+      const reply = `Your order from ${order.restaurantName} is confirmed! Total is ₹${orderTotalPayable} (subtotal ₹${order.subtotal}, delivery ₹${orderDeliveryFee}, GST ₹${orderTaxAmount}), arriving in about ${order.estimatedEtaMinutes} minutes. You can follow updates or cancel while it's still placed or confirmed.`;
       callbacks?.onTextDelta?.(reply);
 
       await prisma.conversation.update({
@@ -1295,6 +1303,12 @@ export async function runGenieTurn(params: {
   if (closedNoticeCheck.appendedNotice) {
     replyText = closedNoticeCheck.text;
     callbacks?.onTextDelta?.(closedNoticeCheck.appendedNotice);
+  }
+  const formattedReply = formatPlainChatMessage(replyText);
+  if (formattedReply !== replyText) {
+    replyText = formattedReply;
+    callbacks?.onTextReset?.();
+    callbacks?.onTextDelta?.(replyText);
   }
   callbacks?.onCartUpdate?.(finalCart);
   callbacks?.onPreviewReady?.(finalPreview);

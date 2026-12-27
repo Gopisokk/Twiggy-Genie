@@ -3,7 +3,6 @@ import {
   ALLERGEN_LIMITATION_NOTICE,
   computeCartHash,
   evaluateCartPolicy,
-  evaluateDishPolicy,
   generateConfirmationId,
   generateOrderId,
   recordAuditEvent,
@@ -17,7 +16,6 @@ import {
   computeOrderPricing,
   type CancelOrderInput,
   type CancelOrderOutput,
-  type DietType,
   type OrderOutput,
   type OrderStatus,
   type PlaceOrderInput,
@@ -38,11 +36,7 @@ import {
 } from './cart-service.js';
 import { getDeliveryModelConfig } from './catalog-service.js';
 import { AppError } from './errors.js';
-import {
-  formatGroupOrderView,
-  redactGroupOrderViewForBroadcast,
-} from './group-order-service.js';
-import { groupOrderEvents, orderEvents } from './order-events.js';
+import { orderEvents } from './order-events.js';
 import { recomputeOrderDerivedPreferences } from './preference-service.js';
 
 function getConfirmationTtlMs(): number {
@@ -256,8 +250,9 @@ export async function previewOrder(
       })),
     });
 
+    const previewPricing = computeOrderPricing(formattedCart.subtotal);
     const requiresHighValueApproval =
-      formattedCart.subtotal > HIGH_VALUE_THRESHOLD_INR;
+      previewPricing.totalPayable > HIGH_VALUE_THRESHOLD_INR;
     const confirmationId = generateConfirmationId();
     const expiresAt = new Date(now.getTime() + getConfirmationTtlMs());
 
@@ -277,6 +272,10 @@ export async function previewOrder(
           restaurantName: cart.restaurant.name,
           items: formattedCart.items,
           subtotal: formattedCart.subtotal,
+          deliveryFee: previewPricing.deliveryFee,
+          taxRatePercent: previewPricing.taxRatePercent,
+          taxAmount: previewPricing.taxAmount,
+          totalPayable: previewPricing.totalPayable,
           estimatedEtaMinutes: eta.totalEtaMinutes,
           deliveryCity: auth.profile.city,
           deliveryAddress: auth.profile.address,
@@ -360,7 +359,7 @@ export async function previewOrder(
     highValueApproved: false,
     expiresAt: result.expiresAt.toISOString(),
     message: result.requiresHighValueApproval
-      ? `Order subtotal ₹${result.subtotal} (total payable ₹${previewPricing.totalPayable} incl. ₹${previewPricing.deliveryFee} delivery + ₹${previewPricing.taxAmount} GST) exceeds ₹${HIGH_VALUE_THRESHOLD_INR}. Explicit secondary user approval is required before placing this order.`
+      ? `Total payable ₹${previewPricing.totalPayable} (subtotal ₹${result.subtotal} + delivery ₹${previewPricing.deliveryFee} + GST ${previewPricing.taxRatePercent}% ₹${previewPricing.taxAmount}) exceeds ₹${HIGH_VALUE_THRESHOLD_INR}. Explicit secondary user approval is required before placing this order.`
       : `Order preview ready: subtotal ₹${result.subtotal} + delivery ₹${previewPricing.deliveryFee} + GST (${previewPricing.taxRatePercent}%) ₹${previewPricing.taxAmount} = ₹${previewPricing.totalPayable}. Explicit user confirmation is required to place this order.`,
     allergenNotice: ALLERGEN_LIMITATION_NOTICE,
   };
@@ -409,7 +408,7 @@ export async function approveHighValueConfirmation(
 
   if (
     !cart ||
-    (cart.status !== 'ACTIVE' && cart.status !== 'GROUP_CHECKOUT') ||
+    cart.status !== 'ACTIVE' ||
     cart.version !== confirmation.cartVersion ||
     !cart.restaurant
   ) {
@@ -564,7 +563,7 @@ export async function placeOrder(
       if (
         !cart ||
         cart.userId !== auth.userId ||
-        (cart.status !== 'ACTIVE' && cart.status !== 'GROUP_CHECKOUT') ||
+        cart.status !== 'ACTIVE' ||
         cart.items.length === 0 ||
         !cart.restaurant
       ) {
@@ -631,124 +630,81 @@ export async function placeOrder(
         cart.restaurant.originalId,
       );
 
-      if (cart.status === 'GROUP_CHECKOUT') {
-        const group = await tx.groupOrder.findFirst({
-          where: { confirmationId: confirmation.id, organizerId: auth.userId },
-          include: {
-            participants: true,
-            items: {
-              include: {
-                dish: true,
-                participant: true,
-              },
-            },
-          },
-        });
-        if (!group || group.revokedAt !== null || group.status === 'CANCELLED') {
-          throw new AppError('GROUP_REVOKED', 403, 'Associated group order is revoked or invalid.');
-        }
-        if (group.expiresAt.getTime() <= now.getTime()) {
-          throw new AppError('GROUP_EXPIRED', 410, 'Associated group order has expired.');
-        }
-        for (const gi of group.items) {
-          const consumers = gi.isShared
-            ? gi.sharedWithParticipantIds.length > 0
-              ? group.participants.filter((p) => gi.sharedWithParticipantIds.includes(p.id))
-              : group.participants
-            : [gi.participant];
-          for (const consumer of consumers) {
-            const check = evaluateDishPolicy(
-              { diet: consumer.diet as DietType, allergens: consumer.allergens },
-              {
-                id: gi.dish.originalId,
-                name: gi.dish.name,
-                vegType: gi.dish.vegType as VegType,
-                jainFriendly: gi.dish.jainFriendly,
-                allergens: gi.dish.allergens,
-                price: gi.dish.price,
-              },
-            );
-            if (!check.allowed) {
-              throw new AppError(
-                'GROUP_POLICY_CONFLICT',
-                422,
-                `${gi.dish.name} violates ${consumer.displayName}'s profile: ${check.reasons.join(' ')}`,
-              );
-            }
-          }
-        }
-      } else {
-        // Finding 3: Enforce both preview-bound constraints and current-turn constraints
-        const snapshotConstraints = (
-          (confirmation.orderSnapshot ?? {}) as { constraints?: TurnConstraints }
-        ).constraints;
-        const effectiveConstraints = mergeTighterTurnConstraints(
-          snapshotConstraints,
-          options.constraints,
+      // Finding 3: Enforce both preview-bound constraints and current-turn constraints
+      const snapshotConstraints = (
+        (confirmation.orderSnapshot ?? {}) as { constraints?: TurnConstraints }
+      ).constraints;
+      const effectiveConstraints = mergeTighterTurnConstraints(
+        snapshotConstraints,
+        options.constraints,
+      );
+      const effectiveProfile = applyTurnConstraintsToProfile(
+        auth.profile,
+        effectiveConstraints,
+      );
+      for (const item of cart.items) {
+        const ingHits = findExcludedIngredientMatches(
+          item.dish.name,
+          effectiveConstraints?.excludedIngredients,
         );
-        const effectiveProfile = applyTurnConstraintsToProfile(
-          auth.profile,
-          effectiveConstraints,
-        );
-        for (const item of cart.items) {
-          const ingHits = findExcludedIngredientMatches(
-            item.dish.name,
-            effectiveConstraints?.excludedIngredients,
-          );
-          if (ingHits.length > 0) {
-            throw new AppError(
-              'POLICY_VIOLATION',
-              422,
-              `"${item.dish.name}" matches your excluded ingredient(s): ${ingHits.join(', ')}.`,
-            );
-          }
-        }
-        const policyEval = evaluateCartPolicy(
-          effectiveProfile,
-          cart.items.map((item) => ({
-            dish: {
-              id: item.dish.originalId,
-              name: item.dish.name,
-              vegType: item.dish.vegType as VegType,
-              jainFriendly: item.dish.jainFriendly,
-              allergens: item.dish.allergens,
-              price: item.dish.price,
-            },
-            quantity: item.quantity,
-          })),
-          {
-            enforceProfileBudget:
-              options.enforceBudget !== false ||
-              effectiveConstraints?.maxTotalBudgetInr !== undefined,
-          },
-        );
-
-        if (!policyEval.allowed) {
-          const message =
-            policyEval.budgetReason ??
-            policyEval.itemViolations.flatMap((v) => v.reasons).join(' ');
+        if (ingHits.length > 0) {
           throw new AppError(
-            policyEval.budgetViolation ? 'BUDGET_EXCEEDED' : 'POLICY_VIOLATION',
+            'POLICY_VIOLATION',
             422,
-            message,
+            `"${item.dish.name}" matches your excluded ingredient(s): ${ingHits.join(', ')}.`,
           );
         }
       }
+      const policyEval = evaluateCartPolicy(
+        effectiveProfile,
+        cart.items.map((item) => ({
+          dish: {
+            id: item.dish.originalId,
+            name: item.dish.name,
+            vegType: item.dish.vegType as VegType,
+            jainFriendly: item.dish.jainFriendly,
+            allergens: item.dish.allergens,
+            price: item.dish.price,
+          },
+          quantity: item.quantity,
+        })),
+        {
+          enforceProfileBudget:
+            options.enforceBudget !== false ||
+            effectiveConstraints?.maxTotalBudgetInr !== undefined,
+        },
+      );
+
+      if (!policyEval.allowed) {
+        const message =
+          policyEval.budgetReason ??
+          policyEval.itemViolations.flatMap((v) => v.reasons).join(' ');
+        throw new AppError(
+          policyEval.budgetViolation ? 'BUDGET_EXCEEDED' : 'POLICY_VIOLATION',
+          422,
+          message,
+        );
+      }
 
       if (
-        formattedCart.subtotal > HIGH_VALUE_THRESHOLD_INR &&
+        policyEval.totalPayable > HIGH_VALUE_THRESHOLD_INR &&
         confirmation.approvalLevel !== 'HIGH_VALUE_APPROVED'
       ) {
         deferredDeniedAudit = {
           action: 'ORDER_PLACE_BLOCKED_HIGH_VALUE',
           resourceId: confirmation.id,
           outcome: 'BLOCKED',
-          details: { subtotal: formattedCart.subtotal },
+          details: {
+            subtotal: formattedCart.subtotal,
+            totalPayable: policyEval.totalPayable,
+            deliveryFee: policyEval.deliveryFee,
+            taxAmount: policyEval.taxAmount,
+          },
         };
         throw new AppError(
           'HIGH_VALUE_APPROVAL_REQUIRED',
           409,
-          `Order subtotal ₹${formattedCart.subtotal} exceeds ₹${HIGH_VALUE_THRESHOLD_INR} and requires explicit secondary user approval before placement.`,
+          `Total payable ₹${policyEval.totalPayable} (subtotal ₹${formattedCart.subtotal} + delivery ₹${policyEval.deliveryFee} + GST ${policyEval.taxRatePercent}% ₹${policyEval.taxAmount}) exceeds ₹${HIGH_VALUE_THRESHOLD_INR} and requires explicit secondary user approval before placement.`,
         );
       }
 
@@ -837,48 +793,7 @@ export async function placeOrder(
         },
       });
 
-      let updatedGroupView: ReturnType<typeof formatGroupOrderView> | null = null;
-      if (cart.status === 'GROUP_CHECKOUT') {
-        const matchingGroup = await tx.groupOrder.findFirst({
-          where: { confirmationId: confirmation.id, organizerId: auth.userId },
-        });
-        if (matchingGroup) {
-          await tx.groupOrder.update({
-            where: { id: matchingGroup.id },
-            data: {
-              status: 'PLACED',
-              placedOrderId: order.id,
-              version: { increment: 1 },
-            },
-          });
-          await tx.groupOrderEvent.create({
-            data: {
-              groupOrderId: matchingGroup.id,
-              actorId: auth.userId,
-              eventType: 'PLACED',
-              metadata: { orderId: order.id, subtotal: order.subtotal },
-            },
-          });
-          const fullGroup = await tx.groupOrder.findUniqueOrThrow({
-            where: { id: matchingGroup.id },
-            include: {
-              restaurant: true,
-              participants: { orderBy: { joinedAt: 'asc' } },
-              items: {
-                include: {
-                  dish: { include: { restaurant: true } },
-                  participant: true,
-                },
-                orderBy: { createdAt: 'asc' },
-              },
-              events: { orderBy: { seq: 'asc' } },
-            },
-          });
-          updatedGroupView = formatGroupOrderView(fullGroup);
-        }
-      }
-
-      return { order, updatedGroupView };
+      return { order };
   };
 
   let placed: Awaited<ReturnType<typeof runInTx>>;
@@ -930,12 +845,6 @@ export async function placeOrder(
       },
     });
     orderEvents.emitOrderUpdate({ userId: auth.userId, order: formatted });
-    if (placed.updatedGroupView) {
-      groupOrderEvents.emitGroupUpdate(
-        placed.updatedGroupView.id,
-        redactGroupOrderViewForBroadcast(placed.updatedGroupView),
-      );
-    }
     void recomputeOrderDerivedPreferences(auth.userId).catch(() => {});
   };
   if (options.tx && options.afterCommit) {
@@ -952,12 +861,6 @@ export async function placeOrder(
       },
     });
     orderEvents.emitOrderUpdate({ userId: auth.userId, order: formatted });
-    if (placed.updatedGroupView) {
-      groupOrderEvents.emitGroupUpdate(
-        placed.updatedGroupView.id,
-        redactGroupOrderViewForBroadcast(placed.updatedGroupView),
-      );
-    }
     void recomputeOrderDerivedPreferences(auth.userId).catch(() => {});
   }
   return formatted;
@@ -1190,8 +1093,8 @@ export async function getLatestPendingConfirmation(
     deliveryAddress: string | null;
   };
 
-  const requiresHighValue = conf.subtotal > HIGH_VALUE_THRESHOLD_INR;
   const pricing = computeOrderPricing(conf.subtotal);
+  const requiresHighValue = pricing.totalPayable > HIGH_VALUE_THRESHOLD_INR;
 
   return {
     confirmationId: conf.id,
@@ -1221,7 +1124,7 @@ export async function getLatestPendingConfirmation(
     expiresAt: conf.expiresAt.toISOString(),
     message:
       requiresHighValue && conf.approvalLevel !== 'HIGH_VALUE_APPROVED'
-        ? `Order subtotal ₹${conf.subtotal} (total payable ₹${pricing.totalPayable} incl. ₹${pricing.deliveryFee} delivery + ₹${pricing.taxAmount} GST) requires high-value secondary approval before placing.`
+        ? `Total payable ₹${pricing.totalPayable} (subtotal ₹${conf.subtotal} + ₹${pricing.deliveryFee} delivery + ₹${pricing.taxAmount} GST) exceeds ₹${HIGH_VALUE_THRESHOLD_INR} and requires high-value secondary approval before placing.`
         : `Confirmation active (subtotal ₹${conf.subtotal} + ₹${pricing.deliveryFee} delivery + ₹${pricing.taxAmount} GST = ₹${pricing.totalPayable}) and ready to place.`,
     allergenNotice: ALLERGEN_LIMITATION_NOTICE,
   };

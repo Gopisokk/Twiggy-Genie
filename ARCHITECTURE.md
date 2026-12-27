@@ -16,8 +16,7 @@ Twiggy Genie is engineered as a **TypeScript-first monorepo** with strict separa
 │  Cursor) via /mcp     │   │ (:4000)                                  │
 └───────────────────────┘   │  ├── REST Routes (/api/*)                │
                             │  ├── SSE Streams (/api/chat,             │
-                            │  │   /api/orders/stream,                 │
-                            │  │   /api/group-orders/:id/stream)       │
+                            │  │   /api/orders/stream)                 │
                             │  └── MCP Streamable HTTP (/mcp — 8 tools)│
                             └───────────────┬──────────────────────────┘
                                             │ Calls shared services
@@ -52,7 +51,6 @@ All commerce, session, conversation, and audit records live in PostgreSQL with e
 | `auth_sessions` | Opaque bearer token sessions | Stores `token_hash` (SHA-256) only, `expires_at`, `revoked_at` |
 | `user_profiles` | City, coordinates, diet, allergens, `default_budget`, `preferred_language`, `memory_opt_out`, `enable_contextual_recommendations`, `enable_weather_recommendations` | `address` nullable (never invented for eval users) |
 | `user_preferences` | Per-user order-derived (`ORDER_DERIVED`) and explicit (`EXPLICIT_USER`) memory | Scoped strictly by `user_id`; unique `(user_id, kind, key)`; deletable & opt-outable |
-| `group_orders`, `group_participants`, `group_cart_items`, `group_order_events` | Shared-link team ordering | Stores SHA-256 `invitation_token_hash` & guest `session_token_hash` only; PostgreSQL `FOR UPDATE` locks + organizer `GROUP_CHECKOUT` cart |
 | `restaurants` | 120 seeded restaurants (`R001`–`R120`) | `original_id` unique; verbatim `description` preserved |
 | `dishes` | 3,000 seeded dishes (`D0001`–`D3000`) | `original_id` unique; FK to `restaurants`; normalized `allergens[]` |
 | `carts` | Per-user shopping carts | Scoped by `user_id`; integer `version` incremented on every mutation |
@@ -118,7 +116,7 @@ Order confirmation is **never** a prompt-only instruction and never trusts an LL
                                        │   expiresAt = now + TTL (300s)
                                        │
            ┌───────────────────────────┴───────────────────────────┐
-           ▼ subtotal <= ₹2,000                                    ▼ subtotal > ₹2,000
+           ▼ totalPayable <= ₹2,000                                totalPayable > ₹2,000 ▼
   [approvalLevel: STANDARD]                            [approvalLevel: HIGH_VALUE_REQUIRED]
            │                                                       │
            │                                                       ▼ Explicit secondary approval
@@ -145,7 +143,7 @@ Order confirmation is **never** a prompt-only instruction and never trusts an LL
 - Reusing a `confirmationId` fails (`CONFIRMATION_ALREADY_USED`).
 - Concurrent `place_order` requests execute inside a database transaction with explicit PostgreSQL row-level locking (`SELECT id FROM order_confirmations WHERE id = $1 FOR UPDATE`) and an atomic conditional `updateMany` (`consumedAt: null`), allowing at most **one** order to commit while concurrent duplicates cleanly fail with `CONFIRMATION_ALREADY_USED`.
 - Modifying any cart item (`cart.version` increment), changing profile address/city/coords (`cartHash` mismatch), or waiting past TTL (`expiresAt`) invalidates the confirmation.
-- For subtotals strictly exceeding **₹2,000**, `preview_order` sets `approvalLevel = HIGH_VALUE_REQUIRED`; `place_order` rejects placement (`HIGH_VALUE_APPROVAL_REQUIRED`) until secondary explicit approval updates `approvalLevel = HIGH_VALUE_APPROVED`.
+- For orders whose **total payable (`subtotal + ₹30 delivery + 5% GST`) strictly exceeds ₹2,000**, `preview_order` sets `approvalLevel = HIGH_VALUE_REQUIRED`; `place_order` rejects placement (`HIGH_VALUE_APPROVAL_REQUIRED`) until secondary explicit approval updates `approvalLevel = HIGH_VALUE_APPROVED`.
 
 ---
 
@@ -203,13 +201,7 @@ Eight restaurants in the dataset (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`
 - `apps/web/src/components/use-voice-mode.ts` wraps browser Web Speech (`SpeechRecognition` with explicit mic permission probes, editable transcript bar, fallback typing) and `SpeechSynthesis` playback (Play/Pause/Resume/Stop, `en-IN`/`hi-IN`).
 - **Voice Safety Rule**: `evaluateVoiceTranscriptApproval` rejects ambiguous/hesitant phrases (`"maybe"`, `"shayad"`, `"wait"`), and even explicit spoken approvals MUST enter the server-side `AWAITING_CONFIRMATION` -> `OrderConfirmation` -> `HIGH_VALUE_REQUIRED` (> ₹2,000) state machine.
 
-### Bonus 3: Secure Shared-Link Group Ordering
-- **Data Model**: `GroupOrder`, `GroupParticipant`, `GroupCartItem`, `GroupOrderEvent`. Invitation tokens (`grp_<random>`) and guest participant tokens (`gpart_<random>`, sent via `X-Group-Participant-Token`) are stored strictly as SHA-256 hashes.
-- **Diet & Allergen Isolation**: Individual packaged dishes (`isShared = false`) validate against the contributing participant's own `diet` and `allergens` (allowing e.g. a non-veg participant in a veg organizer's group). Shared dishes (`isShared = true`) validate against **all intended consumers** (`sharedWithParticipantIds` or the full group).
-- **Organizer-Only Checkout**: `previewGroupOrder` acquires a `SELECT ... FOR UPDATE` lock on `group_orders`, verifies zero group policy conflicts, syncs aggregated quantities into a dedicated organizer-owned `GROUP_CHECKOUT` cart (isolating personal `ACTIVE` carts), and issues a standard single-use `OrderConfirmation` subject to the > ₹2,000 secondary approval rule.
-- **MCP Boundary**: `/mcp` remains untouched at the exact 8 required commerce tools so external MCP clients see no breaking surface change.
-
-### Bonus 4 & 5: IST Meal-Time & Live Open-Meteo Weather Recommendations
+### Bonus 3 & 4: IST Meal-Time & Live Open-Meteo Weather Recommendations
 - `contextual-recommendation-service.ts` resolves IST windows (`morning`, `afternoon`, `evening`, `night`, `late_night`), filters open city restaurants by user diet/allergens/budget/ETAs, and blends G2 history + weather mood hints unless opted out (`enableContextualRecommendations`, `enableWeatherRecommendations`).
 - `weather-service.ts` queries Open-Meteo (`WEATHER_API_BASE_URL`) by city-centre coordinates only (zero GPS required, city-level cache TTL `WEATHER_CACHE_TTL_MS`, timeout `WEATHER_TIMEOUT_MS`), distinguishes `observationType: 'current' | 'forecast' | 'unavailable'`, and fails honestly on HTTP 429/timeout without fabricating live conditions or relaxing policy filters.
 
@@ -227,7 +219,7 @@ Twiggy Genie separates model routing from commerce security across five independ
 - **`failover-router.ts`**: Synchronizes durable quota state before routing across eligible free models, performing zero redundant retries on exhausted daily quotas/auth/402 errors, at most 1 short retry on transient `502`/`503`/`504` or `Retry-After <= 5s`, and never spraying malformed `400` requests across providers.
 - **State Preservation & Duplicate-Side-Effect Prevention**:
   - Each turn generates a stable `operationId` (derived from `conversationId + idempotencyKey` when supplied by the client, or `conversationId + turn UUID` per turn so intentional next-turn edits remain possible).
-  - `createGenieTools` guards mutating tools (`add_to_cart`, `update_cart_item`, `clear_cart`, `preview_order`, `place_order`, `cancel_order`, `create_group_order`, `update_user_preferences`) using both an in-process ledger and durable PostgreSQL `tool_execution_records` scoped by `(userId, operationId, invocationKey)`.
+  - `createGenieTools` guards mutating tools (`add_to_cart`, `update_cart_item`, `clear_cart`, `preview_order`, `place_order`, `cancel_order`, `update_user_preferences`) using both an in-process ledger and durable PostgreSQL `tool_execution_records` scoped by `(userId, operationId, invocationKey)`.
   - During mid-turn failover, changed-quantity `add_to_cart` retries for a dish already added in the same turn are blocked (`DUPLICATE_MUTATION_BLOCKED`) to prevent quantity stacking (`1 + 2 = 3`), while intentional edits via `update_cart_item` or a new turn remain permitted. `preview_order` hashes `cartVersion` so failover before cart edits returns the exact same `confirmationId`, while edits allow fresh previews.
   - On mid-turn failover, `buildToolCheckpointMessages` attaches a provider-portable summary of already-executed tool results and emits `event: text_reset` + `event: provider_switch` over SSE.
 - **Diagnostics & Evaluation**: Authenticated `GET /api/llm/status` synchronizes from the durable store and exposes redacted non-secret health metadata (including `quotaStore: { kind, durable }` and `lastResetSource`, rendered in `/profile`). `scripts/eval.ts --provider=<id> [--model=<id>]` benchmarks individual providers without overwriting baseline reports.

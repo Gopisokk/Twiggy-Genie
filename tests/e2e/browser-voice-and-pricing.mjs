@@ -520,6 +520,75 @@ await prisma.$disconnect();
       assert.ok(confirmBtn.includes(`₹${previewPayload.totalPayable}`), `${route} confirm button missing totalPayable ₹${previewPayload.totalPayable}: ${confirmBtn}`);
     }
     console.log(`PASS: Finding 3 (/cart and /chat display subtotal=₹${previewPayload.subtotal}, delivery=₹${previewPayload.deliveryFee}, GST=₹${previewPayload.taxAmount}, totalPayable=₹${previewPayload.totalPayable} in warnings, high-value button & confirm button)`);
+
+    // TEST 4: Order History (/orders) displays subtotal, delivery fee, GST, and total payable from real backend + DB
+    let placedOrderPayload = null;
+    if (!useInjectedDbSnapshot) {
+      const placeRes = await fetch(`${API_URL}/api/orders`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ confirmationId: previewPayload.confirmationId }),
+      });
+      assert.equal(placeRes.status, 200, 'order placement failed');
+      placedOrderPayload = (await placeRes.json()).order;
+    } else {
+      const { execFileSync } = await import('node:child_process');
+      const orderJson = execFileSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `
+import 'dotenv/config';
+const { prisma } = await import('./packages/database/dist/index.js');
+const { authenticateBearerToken, approveHighValueConfirmation, placeOrder } = await import('./packages/commerce/dist/index.js');
+const daytime = new Date('2026-12-27T08:00:00.000Z');
+const auth = await authenticateBearerToken(${JSON.stringify(`Bearer ${token}`)});
+await approveHighValueConfirmation(auth, ${JSON.stringify(previewPayload.confirmationId)}, 'EXPLICIT_USER_BUTTON', daytime);
+const placed = await placeOrder(auth, { confirmationId: ${JSON.stringify(previewPayload.confirmationId)} }, daytime);
+console.log('__ORDER_JSON__:' + JSON.stringify(placed));
+await prisma.$disconnect();
+          `,
+        ],
+        { encoding: 'utf8' },
+      );
+      const orderLine = orderJson.split(/\r?\n/).find((l) => l.startsWith('__ORDER_JSON__:'));
+      assert.ok(orderLine, `Missing __ORDER_JSON__ line in: ${orderJson}`);
+      placedOrderPayload = JSON.parse(orderLine.slice('__ORDER_JSON__:'.length));
+    }
+
+    assert.ok(placedOrderPayload?.orderId, 'Missing placed orderId');
+    // Remove snapshot interceptor so /orders fetches directly from the live backend API
+    if (attachSnapshotInterceptor.prevScript) {
+      await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {
+        identifier: attachSnapshotInterceptor.prevScript,
+      });
+      attachSnapshotInterceptor.prevScript = null;
+    }
+    await cdp.send('Page.navigate', { url: `${WEB_URL}/orders` });
+    await waitForPage(cdp, `document.body.innerText.includes(${JSON.stringify(placedOrderPayload.restaurantName)})`);
+    const ordersText = await cdp.eval('document.body.innerText');
+    assert.ok(ordersText.includes('Subtotal'), '/orders missing Subtotal label');
+    assert.ok(ordersText.includes(`₹${placedOrderPayload.subtotal}`), `/orders missing subtotal ₹${placedOrderPayload.subtotal}`);
+    assert.ok(ordersText.includes('Delivery fee'), '/orders missing Delivery fee label');
+    assert.ok(ordersText.includes(`₹${placedOrderPayload.deliveryFee}`), `/orders missing delivery fee ₹${placedOrderPayload.deliveryFee}`);
+    assert.ok(ordersText.includes(`GST (${placedOrderPayload.taxRatePercent}%)`), '/orders missing GST label');
+    assert.ok(ordersText.includes(`₹${placedOrderPayload.taxAmount}`), `/orders missing GST amount ₹${placedOrderPayload.taxAmount}`);
+    assert.ok(ordersText.includes('Total payable'), '/orders missing Total payable label');
+    assert.ok(ordersText.includes(`₹${placedOrderPayload.totalPayable}`), `/orders missing totalPayable ₹${placedOrderPayload.totalPayable}`);
+    console.log(`PASS: Order history (/orders) displays subtotal=₹${placedOrderPayload.subtotal}, delivery=₹${placedOrderPayload.deliveryFee}, GST=₹${placedOrderPayload.taxAmount}, totalPayable=₹${placedOrderPayload.totalPayable}`);
+
+    // Verify /group route is completely removed (404)
+    const groupRes = await fetch(`${WEB_URL}/group`);
+    assert.equal(groupRes.status, 404, `Expected /group to return 404 after removal, got ${groupRes.status}`);
+    const groupApiRes = await fetch(`${API_URL}/api/group-orders`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(groupApiRes.status, 404, `Expected /api/group-orders to return 404 after removal, got ${groupApiRes.status}`);
+    console.log('PASS: Group ordering web (/group) and API (/api/group-orders) both return 404');
   } finally {
     cdp?.close();
     proc.kill();

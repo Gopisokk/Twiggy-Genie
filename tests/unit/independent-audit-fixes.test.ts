@@ -78,7 +78,7 @@ describe('Independent Audit Fixes — Unit Regression Suite', () => {
       expect(evalRes.budgetReason).toContain('GST');
     });
 
-    it('preserves high-value secondary approval gate strictly on subtotal > ₹2,000', () => {
+    it('enforces high-value secondary approval gate strictly on totalPayable > ₹2,000', () => {
       const at2000 = evaluateCartPolicy(
         { diet: 'veg', allergens: [], defaultBudget: null },
         [
@@ -89,7 +89,7 @@ describe('Independent Audit Fixes — Unit Regression Suite', () => {
               vegType: 'veg',
               jainFriendly: false,
               allergens: [],
-              price: 2000,
+              price: 1876,
             },
             quantity: 1,
           },
@@ -97,6 +97,8 @@ describe('Independent Audit Fixes — Unit Regression Suite', () => {
         { enforceProfileBudget: false },
       );
       expect(at2000.allowed).toBe(true);
+      expect(at2000.subtotal).toBe(1876);
+      expect(at2000.totalPayable).toBe(2000);
       expect(at2000.requiresHighValueApproval).toBe(false);
 
       const at2001 = evaluateCartPolicy(
@@ -109,7 +111,7 @@ describe('Independent Audit Fixes — Unit Regression Suite', () => {
               vegType: 'veg',
               jainFriendly: false,
               allergens: [],
-              price: 2001,
+              price: 1877,
             },
             quantity: 1,
           },
@@ -117,7 +119,30 @@ describe('Independent Audit Fixes — Unit Regression Suite', () => {
         { enforceProfileBudget: false },
       );
       expect(at2001.allowed).toBe(true);
+      expect(at2001.subtotal).toBe(1877);
+      expect(at2001.totalPayable).toBe(2001);
       expect(at2001.requiresHighValueApproval).toBe(true);
+
+      const subtotalUnder2000TotalOver = evaluateCartPolicy(
+        { diet: 'veg', allergens: [], defaultBudget: null },
+        [
+          {
+            dish: {
+              id: 'D0001',
+              name: 'Family Thali',
+              vegType: 'veg',
+              jainFriendly: false,
+              allergens: [],
+              price: 1950,
+            },
+            quantity: 1,
+          },
+        ],
+        { enforceProfileBudget: false },
+      );
+      expect(subtotalUnder2000TotalOver.subtotal).toBe(1950);
+      expect(subtotalUnder2000TotalOver.totalPayable).toBe(2078);
+      expect(subtotalUnder2000TotalOver.requiresHighValueApproval).toBe(true);
     });
   });
 
@@ -265,7 +290,7 @@ describe('Independent Audit Fixes — Unit Regression Suite', () => {
       });
 
       expect(guarded.appendedNotice).toBeTruthy();
-      expect(guarded.text).toContain('does not support pre-ordering');
+      expect(guarded.text).toContain("can't pre-order");
       expect(guarded.text).toContain('10:00 IST today');
     });
   });

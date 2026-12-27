@@ -60,8 +60,8 @@ Every SSE event on `POST /api/chat` (`phase`, `tool_start`, `tool_trace`, `delta
 - **Hinglish Normalization** (`packages/shared/src/language.ts`): `extractNormalizedFoodConstraints` converts Hinglish/Hindi cues (`"300 ke andar"`, `"bina moongfali"`, `"do masala dosa"`) into the same deterministic constraints alongside English, and passes them into backend commerce filters — never relaxing diet/allergen rules.
 - **Voice Safety**: Speech-to-text transcripts populate an editable review bar (`use-voice-mode.ts`), and `evaluateVoiceTranscriptApproval` rejects hedged/ambiguous phrases (`"maybe"`, `"shayad"`, `"wait"`). Even explicit spoken approval goes through the exact server `AWAITING_CONFIRMATION` -> `OrderConfirmation` -> `HIGH_VALUE_REQUIRED` (> ₹2,000) transaction gate.
 
-## 15. How is shared-link Group Ordering secured?
-`packages/commerce/src/group-order-service.ts` hashes shareable invitation links (`grp_*`) and guest participant tokens (`gpart_*` via `X-Group-Participant-Token`) with SHA-256. Each participant can only edit or remove their own `GroupCartItem` rows unless the authenticated organizer moderates or revokes the link. Individual packaged dishes validate against their owner's diet/allergens (`eval` guest `"Rohan (nonveg)"` vs `"Meera (veg, no dairy)"`), whereas `isShared = true` dishes validate against every intended consumer's combined restrictions. Only the organizer can lock, call `previewGroupOrder` (synced into a dedicated `GROUP_CHECKOUT` cart via `SELECT ... FOR UPDATE`), approve aggregate orders > ₹2,000, and check out via `placeOrder`.
+## 15. Why was Group Ordering removed?
+Group Ordering was intentionally retired in migration `20261227150000_remove_group_ordering` to keep the submission tightly focused on individual ordering, deterministic safety guardrails, and the 8 required MCP tools. Orphaned `GROUP_CHECKOUT` carts are safely marked `ABANDONED`, all group routes (`/group`, `/api/group-orders/*`) return `404`, and individual carts, checkout, and user isolation remain intact.
 
 ## 16. How do IST meal-time and weather recommendations avoid hallucinations?
 `contextual-recommendation-service.ts` uses actual `Asia/Kolkata` time (`morning`, `afternoon`, `evening`, `night`, `late_night`) and strictly filters open, policy-compatible dishes before ranking. `weather-service.ts` calls Open-Meteo (`https://api.open-meteo.com/v1/forecast`) using city-centre coordinates with `WEATHER_TIMEOUT_MS` (4s default) and city-only response caching (`WEATHER_CACHE_TTL_MS`), reporting `observationType: 'current' | 'forecast' | 'unavailable'` honestly when unreachable/rate-limited. Both signals respect per-user profile opt-out flags (`enableContextualRecommendations`, `enableWeatherRecommendations`).
@@ -70,7 +70,7 @@ Every SSE event on `POST /api/chat` (`phase`, `tool_start`, `tool_trace`, `delta
 
 | Component | Status |
 | --- | --- |
-| PostgreSQL 16 catalog (`120` restaurants, `3,000` dishes), carts, confirmations, orders, groups, memory | **Genuinely integrated** |
+| PostgreSQL 16 catalog (`120` restaurants, `3,000` dishes), carts, confirmations, orders, memory | **Genuinely integrated** |
 | Streamable HTTP MCP (`/mcp`, 8 Zod-typed tools, Origin/Host checks, session TTL/limits) | **Genuinely integrated** |
 | Argon2id auth, SHA-256 opaque tokens, route rate limits, SSE allowlist | **Genuinely integrated** |
 | Open-Meteo city weather lookup & caching | **Genuinely integrated** (honest `unavailable` fallback) |
@@ -96,12 +96,12 @@ Every SSE event on `POST /api/chat` (`phase`, `tool_start`, `tool_trace`, `delta
    - Run `add_to_cart` -> `preview_order` -> show `conf_*` bound to `cartVersion` + `cartHash` + `coordinateSource`.
    - Increase quantity past `₹2,000` -> show old `conf_*` invalidated and `place_order` returning `HIGH_VALUE_APPROVAL_REQUIRED` until explicit secondary approval.
 4. **Minute 3:15–4:15 — Web App, Group Privacy, Voice/Hinglish & Live SSE**:
-   - Open `/discover` (IST meal window + Open-Meteo weather), `/profile` (ETA location provenance + G2 memory opt-out), and `/group` (create invite link, open `/group/<token>` in incognito showing `Restrictions private` for other members).
+   - Open `/discover` (IST meal window + Open-Meteo weather), `/profile` (ETA location provenance + G2 memory opt-out), and `/orders` (live SSE updates + subtotal/delivery/GST/total payable).
    - On `/chat`, switch **Voice Locale** (`en-IN` / `hi-IN`), show editable transcript bar, and show friendly quota/fallback handling.
 5. **Minute 4:15–5:00 — Automated Tests, Security & CI**:
    ```bash
-   pnpm test        # 18 test files, 81 tests (unit + integration, no LLM key required)
+   pnpm test        # 13 unit files (100 tests) + 15 integration files (50 tests, 1 opt-in skipped)
    pnpm typecheck
    pnpm build
    ```
-   Highlight `.github/workflows/ci.yml`, `reports/competition-readiness-audit.md`, and honest separation of baseline `40/40` vs. post-expansion `5/6` quota-interrupted M6 runs.
+   Highlight `.github/workflows/ci.yml`, `reports/competition-readiness-audit.md`, and honest separation of the current `14/25 (56%)` multi-provider failover evaluation vs. the historical `40/40` pre-expansion Gemini baseline.

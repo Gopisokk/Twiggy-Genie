@@ -103,7 +103,7 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
  */
 export function useVoiceMode(
   speechLang: 'en-IN' | 'hi-IN' = 'en-IN',
-  sttLanguage: PreferredLanguage = 'auto',
+  sttLanguage: PreferredLanguage = 'english',
 ) {
   const [recognitionSupported, setRecognitionSupported] = useState(false);
   const [mediaRecorderSupported, setMediaRecorderSupported] = useState(false);
