@@ -14,7 +14,9 @@ Users can browse and order in a clean Next.js web app, chat or speak with **Geni
 | --- | --- | --- |
 | Public repository created after brief unlocked | **Verified** | Public at `https://github.com/Gopisokk/Twiggy-Genie` (created `2026-12-26T11:24:07Z`) |
 | No secrets in repo or Git history | **Verified** | `.env` gitignored; history scan found zero committed `.env` or real API keys (regex/fake test strings only) |
-| Live link works in an incognito window | **Pending deployment** | Zero-cost deploy prep is complete in [DEPLOYMENT.md](./DEPLOYMENT.md); live Render/Vercel/Neon URLs will be added once deployed |
+| Live frontend | **Deployed** | [Twiggy Genie on Vercel](https://twiggy-genie-gopi030506-1055s-projects.vercel.app) |
+| Public API & MCP | **Deployed** | [Render API](https://twiggy-genie-server-1q7g.onrender.com); liveness `/live`, readiness `/health`, Streamable HTTP MCP `/mcp` |
+| Production database | **Verified** | Neon Singapore; 120 restaurants, 3,000 dishes, 8 migrations applied |
 | `README.md` (setup, `.env.example`, test logins, feature status, AI log) | **Complete** | This document |
 | `ARCHITECTURE.md` (diagram, data model, trade-offs) | **Complete** | See [ARCHITECTURE.md](./ARCHITECTURE.md) |
 | Required endpoints & exact 8 MCP tool names | **Verified** | `POST /api/eval/token`, `POST/GET/DELETE /mcp`, and exact 8 MCP tools listed below |
@@ -205,7 +207,7 @@ npx @modelcontextprotocol/inspector
 | **Time-of-Day & Weather Suggestions** | **Done (locally verified)** | `Asia/Kolkata` meal windows + keyless Open-Meteo city forecast with honest `unavailable` fallback |
 | **UI Redesign** | **Done (locally verified)** | DM Sans, warm porcelain/terracotta palette, original `BrandLogo`, 11 responsive routes |
 | **Group Ordering** | **Intentionally removed** | Retired cleanly in migration `20261227150000_remove_group_ordering` (`/group` returns `404`) |
-| **Public Cloud Hosting** | **Pending deployment** | Zero-cost config ready ([DEPLOYMENT.md](./DEPLOYMENT.md)); not yet deployed |
+| **Public Cloud Hosting** | **Deployed** | [Vercel frontend](https://twiggy-genie-gopi030506-1055s-projects.vercel.app) · [Render backend and MCP](https://twiggy-genie-server-1q7g.onrender.com/mcp) · Neon PostgreSQL (Singapore) |
 
 ---
 
