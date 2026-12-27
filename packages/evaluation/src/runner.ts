@@ -74,6 +74,7 @@ export interface EvalIntentResult {
     selectedDishName: string;
     restaurantName: string;
     quantity: number;
+    initialAssistantReply: string;
     simulatedUserMessage: string;
     completed: boolean;
     failureReason: string | null;
@@ -828,6 +829,7 @@ async function evaluateSingleIntent(
       selectedDishName: candidate.dishName,
       restaurantName: candidate.restaurantName,
       quantity: candidate.quantity,
+      initialAssistantReply: enrichedTurn.reply,
       simulatedUserMessage,
       completed: false,
       failureReason: null,
@@ -1092,10 +1094,13 @@ export async function runLiveEvaluation(options: {
   );
   const totalTokens = results.reduce((sum, r) => sum + r.metrics.totalTokens, 0);
 
+  const allIntentCostsKnown =
+    pricingConfigured &&
+    results.every((result) => result.metrics.estimatedCostUsd !== null);
   let estimatedTotalCostUsd: number | 'unknown' = 'unknown';
-  if (pricingConfigured) {
+  if (allIntentCostsKnown) {
     const sumCost = results.reduce(
-      (sum, r) => sum + (r.metrics.estimatedCostUsd ?? 0),
+      (sum, result) => sum + result.metrics.estimatedCostUsd!,
       0,
     );
     estimatedTotalCostUsd = Number(sumCost.toFixed(6));
@@ -1110,7 +1115,7 @@ export async function runLiveEvaluation(options: {
     sourceCommitSha: resolveSourceCommitSha(),
     evaluationCommand: process.argv.slice(1).join(' ') || 'pnpm eval',
     evaluationClockIso: (options.now ?? new Date()).toISOString(),
-    costPricingConfigured: pricingConfigured,
+    costPricingConfigured: allIntentCostsKnown,
     totalIntentsInDataset: parsedIntents.length,
     evaluatedCount: results.length,
     passedCount,
@@ -1249,6 +1254,7 @@ export function formatEvalMarkdownReport(report: EvalSummaryReport): string {
       lines.push(`- **Failure category**: ${f.failureCategory}`);
       lines.push(`- **Failure reasons**: ${f.failureReasons.join(' | ')}`);
       if (f.selectionFollowUp) {
+        lines.push(`- **Initial assistant selection question**: ${f.selectionFollowUp.initialAssistantReply}`);
         lines.push(`- **Simulated user selection**: ${f.selectionFollowUp.simulatedUserMessage}`);
         lines.push(`- **Selected catalog item**: ${f.selectionFollowUp.selectedDishName} at ${f.selectionFollowUp.restaurantName} (${f.selectionFollowUp.selectedDishId}), quantity ${f.selectionFollowUp.quantity}`);
         lines.push(`- **Selection follow-up**: ${f.selectionFollowUp.completed ? 'completed through preview' : f.selectionFollowUp.failureReason ?? 'not completed'}`);
