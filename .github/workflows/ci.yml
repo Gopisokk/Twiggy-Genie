@@ -89,8 +89,3 @@ jobs:
           PUBLIC_MCP_URL: https://twiggy-genie-server-1q7g.onrender.com/mcp
         run: node scripts/smoke-remote-mcp.mjs
 
-      - name: Smoke-test deployed public MCP service
-        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-        env:
-          PUBLIC_MCP_URL: https://twiggy-genie-server-1q7g.onrender.com/mcp
-        run: node scripts/smoke-remote-mcp.mjs
