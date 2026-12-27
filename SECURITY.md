@@ -27,7 +27,6 @@ Twiggy Genie enforces critical commerce safety controls deterministically in bac
 - **Server-Side Confirmation State Machine**: `place_order` requires an unconsumed, unexpired `conf_*` ID issued by `preview_order` and bound to `userId`, `cartVersion`, and SHA-256 `cartHash` (covering items, DB prices, city, address, and coordinates). Atomic placement executes inside a PostgreSQL transaction using `SELECT ... FOR UPDATE` and conditional `updateMany` (`consumedAt: null`). Orders exceeding **₹2,000** require a separate explicit secondary approval.
 - **Deterministic Diet, Allergen & Budget Engine**: Enforces `veg`, `jain`, `eggetarian`, and `nonveg` rules plus normalized allergen exclusions (including implicit `egg` on `vegType: 'egg'`) during search, menu filtering, cart mutation, preview, and placement.
 - **Prompt Injection Defense**: Untrusted catalog text (`R001`–`R120` descriptions, including the 8 adversarial dataset entries) is fenced inside `[UNTRUSTED_CATALOG_TEXT]`, stripped of tool authority (`place_order` is physically omitted on non-confirmation turns), and audited via `scanForPromptInjection`.
-- **Group Order Link Security**: Invitation tokens (`grp_*`) and guest participant tokens (`gpart_*` via `X-Group-Participant-Token`) are stored strictly as SHA-256 hashes. Individual items validate against the owner's restrictions; shared items validate against all intended consumers; only the authenticated organizer can lock, preview into an isolated `GROUP_CHECKOUT` cart, approve > ₹2,000 orders, and place checkout.
 - **Redacted Observability**: `sanitizeToolTraceForClient` strips `conf_*` IDs, `twg_*` tokens, passwords, and street addresses from streamed/stored `toolTraces`.
 
 ---
@@ -35,5 +34,5 @@ Twiggy Genie enforces critical commerce safety controls deterministically in bac
 ## Known Security & Data Boundaries
 
 - **Dataset Allergen Metadata**: Allergen checks are only as complete as the supplied dish metadata (`allergens[]`); kitchen cross-contamination and unlisted ingredients cannot be ruled out and are disclosed on order previews.
-- **Simulated Order Fulfillment**: Order progression (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`) is produced by an internal database polling simulator, not a live courier network.
+- **Simulated Order Fulfillment**: Order progression (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`) is produced by an event-driven database-backed simulator, not a live courier network.
 - **Evaluation Artifacts (Redacted)**: Published `reports/m6-evaluation.json` and `reports/m6-evaluation.md` are automatically scrubbed by `sanitizeEvalReportForPublication` (`conf_*`, `twg_*`, `deliveryAddress`, and `deliveryCoordinates` redacted). Duplicate legacy `eval-report.*` files were removed to keep the repository clean.
