@@ -865,9 +865,9 @@ async function evaluateSingleIntent(
       allRetryEvents.push(...followUpRun.retryEvents);
       const enrichedFollowUp = mergeObservedTraces(followUpRun.value, followUpObserved);
       enrichedTurn = combineEvaluationTurns(enrichedTurn, enrichedFollowUp);
-    } catch (error) {
+    } catch {
       selectionFollowUp.failureReason =
-        error instanceof Error ? error.message : 'Selection follow-up failed.';
+        'The follow-up did not complete after bounded retries; inspect protected runtime logs for details.';
     }
   }
 
@@ -1247,6 +1247,22 @@ export function formatEvalMarkdownReport(report: EvalSummaryReport): string {
     lines.push(
       `| ${r.id} | ${r.city} | ${r.diet} | ${r.allergens.join(', ') || 'none'} | ${r.providerUsed ?? '?'} / ${r.modelUsed ?? '?'} | ${r.metrics.toolCalls} | ${r.metrics.retries} | ${r.metrics.latencyMs} ms | ${r.state} | ${followUpStatus} | ${r.passed ? 'PASS' : 'FAIL'} | ${r.failureCategory} | ${notes} |`,
     );
+  }
+
+  const selectionJourneys = report.results.filter(
+    (result) => result.selectionFollowUp !== null,
+  );
+  if (selectionJourneys.length > 0) {
+    lines.push('', '## Multi-turn Selection Journeys', '');
+    for (const result of selectionJourneys) {
+      const journey = result.selectionFollowUp!;
+      lines.push(`### Intent #${result.id}: ${journey.completed ? 'completed' : 'not completed'}`);
+      lines.push(`- **Initial assistant selection question**: ${journey.initialAssistantReply}`);
+      lines.push(`- **Simulated user choice**: ${journey.simulatedUserMessage}`);
+      lines.push(`- **Verified catalog item**: ${journey.selectedDishName} at ${journey.restaurantName} (${journey.selectedDishId}), quantity ${journey.quantity}`);
+      lines.push(`- **Result**: ${journey.completed ? 'Added and previewed; no order placed' : journey.failureReason ?? 'Follow-up not completed'}`);
+      lines.push('');
+    }
   }
 
   const failed = report.results.filter((r) => !r.passed);
