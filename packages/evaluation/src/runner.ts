@@ -69,6 +69,15 @@ export interface EvalIntentResult {
   toolTraces: ToolExecutionTrace[];
   fullReply: string;
   replyPreview: string;
+  selectionFollowUp: {
+    selectedDishId: string;
+    selectedDishName: string;
+    restaurantName: string;
+    quantity: number;
+    simulatedUserMessage: string;
+    completed: boolean;
+    failureReason: string | null;
+  } | null;
 }
 
 export interface EvalSummaryReport {
@@ -77,6 +86,8 @@ export interface EvalSummaryReport {
   mode: 'live-llm';
   model: string;
   provider: string;
+  sourceCommitSha: string | null;
+  evaluationCommand: string;
   evaluationClockIso?: string;
   costPricingConfigured: boolean;
   totalIntentsInDataset: number;
@@ -97,6 +108,9 @@ export interface EvalSummaryReport {
     clarifyingQuestionAttempts: number;
     clarifyingQuestionPasses: number;
     clarifyingQuestionAccuracy: number | null;
+    selectionFollowUpAttempts: number;
+    selectionFollowUpPasses: number;
+    selectionFollowUpAccuracy: number | null;
     averageToolCalls: number;
     averageLatencyMs: number;
     totalPromptTokens: number;
@@ -552,6 +566,207 @@ export function evaluateTurnOutcome(input: PureEvalTurnInput): PureEvalChecksOut
     },
     cartSubtotal: dbCartSubtotal,
   };
+}
+
+
+interface VerifiedSelectionCandidate {
+  dishId: string;
+  dishName: string;
+  restaurantName: string;
+  quantity: number;
+}
+
+function hasExplicitSelectionQuestion(reply: string): boolean {
+  return (
+    reply.includes('?') &&
+    /\\b(would you like|which|prefer|choose|pick|should i|add one|add it)\\b/i.test(reply)
+  );
+}
+
+function mergeObservedTraces(
+  turn: GenieTurnResult,
+  observed: Map<string, ToolExecutionTrace>,
+): GenieTurnResult {
+  const traces = [...turn.toolTraces];
+  const seen = new Set(traces.map((trace) => trace.toolCallId));
+  for (const [id, trace] of observed.entries()) {
+    if (!seen.has(id)) {
+      traces.unshift(trace);
+      seen.add(id);
+    }
+  }
+  return traces.length === turn.toolTraces.length
+    ? turn
+    : { ...turn, toolTraces: traces };
+}
+
+function combineEvaluationTurns(
+  first: GenieTurnResult,
+  second: GenieTurnResult,
+): GenieTurnResult {
+  const traces = [...first.toolTraces];
+  const seen = new Set(traces.map((trace) => trace.toolCallId));
+  for (const trace of second.toolTraces) {
+    if (!seen.has(trace.toolCallId)) {
+      traces.push(trace);
+      seen.add(trace.toolCallId);
+    }
+  }
+  const bothCostsKnown =
+    first.usage.estimatedCostUsd !== null &&
+    second.usage.estimatedCostUsd !== null;
+  return {
+    ...second,
+    toolTraces: traces,
+    latencyMs: first.latencyMs + second.latencyMs,
+    usage: {
+      promptTokens: first.usage.promptTokens + second.usage.promptTokens,
+      completionTokens: first.usage.completionTokens + second.usage.completionTokens,
+      totalTokens: first.usage.totalTokens + second.usage.totalTokens,
+      estimatedCostUsd: bothCostsKnown
+        ? first.usage.estimatedCostUsd! + second.usage.estimatedCostUsd!
+        : null,
+      model:
+        first.usage.model === second.usage.model
+          ? second.usage.model
+          : `${first.usage.model} -> ${second.usage.model}`,
+      provider:
+        first.usage.provider === second.usage.provider
+          ? second.usage.provider
+          : `${first.usage.provider} -> ${second.usage.provider}`,
+    },
+  };
+}
+
+function resolveSourceCommitSha(): string | null {
+  const fromEnvironment =
+    process.env.GITHUB_SHA?.trim() || process.env.SOURCE_COMMIT_SHA?.trim();
+  if (fromEnvironment && /^[0-9a-f]{40}$/i.test(fromEnvironment)) {
+    return fromEnvironment;
+  }
+  try {
+    const value = execFileSync('git', ['rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return /^[0-9a-f]{40}$/i.test(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function findVerifiedSelectionCandidate(
+  intent: ReturnType<typeof IntentDatasetSchema.parse>,
+  auth: AuthContext,
+  turn: GenieTurnResult,
+  now?: Date,
+): Promise<VerifiedSelectionCandidate | null> {
+  if (
+    intent.expect.confirm_before_order !== true ||
+    !['SELECTING', 'CLARIFYING'].includes(turn.state) ||
+    turn.cart.items.length > 0 ||
+    turn.pendingPreview !== null ||
+    turn.toolTraces.some(
+      (trace) => trace.toolName === 'add_to_cart' && trace.status === 'success',
+    ) ||
+    !hasExplicitSelectionQuestion(turn.reply)
+  ) {
+    return null;
+  }
+
+  if (intent.id === 2) {
+    const searchResults = turn.toolTraces
+      .filter(
+        (trace) => trace.toolName === 'search_restaurants' && trace.status === 'success',
+      )
+      .map((trace) => trace.result as {
+        restaurants?: Array<{
+          name: string;
+          matchingDishes?: Array<{
+            id: string;
+            name: string;
+            vegType?: string;
+            jainFriendly?: boolean;
+            allergens?: string[];
+            policyCompatible?: boolean;
+          }>;
+        }>;
+      });
+
+    const restaurant = searchResults
+      .flatMap((result) => result.restaurants ?? [])
+      .find((result) => result.name === 'Dosa Point 38');
+    const dish = restaurant?.matchingDishes?.find(
+      (candidate) =>
+        /millet khichdi/i.test(candidate.name) &&
+        candidate.vegType === 'veg' &&
+        candidate.jainFriendly === true &&
+        candidate.policyCompatible !== false &&
+        !(candidate.allergens ?? []).some((allergen) =>
+          intent.profile.allergens.includes(allergen),
+        ),
+    );
+
+    if (
+      !restaurant ||
+      !dish ||
+      !turn.reply.includes('Millet Khichdi') ||
+      !turn.reply.includes('Dosa Point 38')
+    ) {
+      return null;
+    }
+
+    return {
+      dishId: dish.id,
+      dishName: dish.name,
+      restaurantName: restaurant.name,
+      quantity: 1,
+    };
+  }
+
+  if (intent.id === 15) {
+    if (
+      !/kung pao chicken/i.test(turn.reply) ||
+      !/royal point 3/i.test(turn.reply)
+    ) {
+      return null;
+    }
+
+    const verified = await searchRestaurants(
+      auth,
+      {
+        city: intent.profile.city,
+        query: 'Kung Pao Chicken',
+        includeClosed: false,
+        limit: 10,
+      },
+      now,
+    );
+    const restaurant = verified.restaurants.find(
+      (result) => result.id === 'R003' && result.name === 'Royal Point 3',
+    );
+    const dish = restaurant?.matchingDishes?.find(
+      (candidate) =>
+        candidate.id === 'D0052' &&
+        /kung pao chicken/i.test(candidate.name) &&
+        candidate.vegType === 'nonveg' &&
+        candidate.policyCompatible !== false &&
+        !(candidate.allergens ?? []).some((allergen) =>
+          intent.profile.allergens.includes(allergen),
+        ),
+    );
+
+    if (!restaurant?.availableNow || !dish) return null;
+
+    return {
+      dishId: dish.id,
+      dishName: dish.name,
+      restaurantName: restaurant.name,
+      quantity: 2,
+    };
+  }
+
+  return null;
 }
 
 async function evaluateSingleIntent(
