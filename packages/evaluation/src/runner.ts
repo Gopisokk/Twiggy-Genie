@@ -1078,6 +1078,10 @@ export async function runLiveEvaluation(options: {
   const clarifyingPasses = clarifyingRows.filter(
     (r) => r.checks.clarifyingAccuracyOk === true,
   ).length;
+  const selectionFollowUpRows = results.filter((result) => result.selectionFollowUp !== null);
+  const selectionFollowUpPasses = selectionFollowUpRows.filter(
+    (result) => result.selectionFollowUp?.completed === true,
+  ).length;
 
   const totalToolCalls = results.reduce((sum, r) => sum + r.metrics.toolCalls, 0);
   const totalLatencyMs = results.reduce((sum, r) => sum + r.metrics.latencyMs, 0);
@@ -1103,6 +1107,8 @@ export async function runLiveEvaluation(options: {
     mode: 'live-llm',
     model: llmConfig.modelName,
     provider: llmConfig.provider,
+    sourceCommitSha: resolveSourceCommitSha(),
+    evaluationCommand: process.argv.slice(1).join(' ') || 'pnpm eval',
     evaluationClockIso: (options.now ?? new Date()).toISOString(),
     costPricingConfigured: pricingConfigured,
     totalIntentsInDataset: parsedIntents.length,
@@ -1130,6 +1136,12 @@ export async function runLiveEvaluation(options: {
       clarifyingQuestionAccuracy:
         clarifyingRows.length > 0
           ? Number(((clarifyingPasses / clarifyingRows.length) * 100).toFixed(2))
+          : null,
+      selectionFollowUpAttempts: selectionFollowUpRows.length,
+      selectionFollowUpPasses,
+      selectionFollowUpAccuracy:
+        selectionFollowUpRows.length > 0
+          ? Number(((selectionFollowUpPasses / selectionFollowUpRows.length) * 100).toFixed(2))
           : null,
       averageToolCalls:
         results.length > 0
