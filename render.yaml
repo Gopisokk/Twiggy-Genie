@@ -5,7 +5,7 @@ services:
     region: singapore
     plan: free
     dockerfilePath: ./Dockerfile
-    healthCheckPath: /health
+    healthCheckPath: /live
     envVars:
       - key: NODE_ENV
         value: production
@@ -15,14 +15,12 @@ services:
         value: 0.0.0.0
       - key: DATABASE_URL
         sync: false
+      - key: DIRECT_URL
+        sync: false
       - key: CORS_ORIGIN
         sync: false
-      - key: ALLOWED_HOSTS
-        sync: false
       - key: LLM_PROVIDER
-        value: gemini
-      - key: GEMINI_API_KEY
-        sync: false
+        value: cloudflare
       - key: GEMINI_MODEL
         value: gemini-3.5-flash-lite
       - key: GROQ_API_KEY
@@ -35,12 +33,8 @@ services:
         sync: false
       - key: CLOUDFLARE_MODEL
         value: "@cf/google/gemma-4-26b-a4b-it"
-      - key: SAMBANOVA_API_KEY
-        sync: false
       - key: SAMBANOVA_MODEL
         value: gpt-oss-120b
-      - key: OPENROUTER_API_KEY
-        sync: false
       - key: OPENROUTER_MODEL
         value: openrouter/free
       - key: STT_PROVIDER
@@ -48,7 +42,7 @@ services:
       - key: STT_MODEL
         value: whisper-large-v3-turbo
       - key: LLM_PROVIDER_ORDER
-        value: gemini,groq,cloudflare,sambanova,openrouter
+        value: cloudflare,groq
       - key: LLM_QUOTA_STORE
         value: postgres
       - key: LLM_DAILY_QUOTA_COOLDOWN_SECONDS
@@ -63,16 +57,12 @@ services:
         value: "30"
       - key: EVAL_USER_TTL_HOURS
         value: "24"
-      - key: PUBLIC_SERVER_URL
-        sync: false
       - key: DELIVERY_SPEED_KMH
         value: "24"
       - key: DISPATCH_OVERHEAD_MINUTES
         value: "4"
       - key: ORDER_SIM_STEP_MS
         value: "15000"
-      - key: ORDER_SIM_POLL_MS
-        value: "3000"
       - key: WEATHER_API_BASE_URL
         value: https://api.open-meteo.com/v1/forecast
       - key: WEATHER_TIMEOUT_MS
