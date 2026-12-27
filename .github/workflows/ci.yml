@@ -83,6 +83,23 @@ jobs:
       - name: Build server and frontend
         run: pnpm --filter @twiggy/server build && pnpm --filter @twiggy/web build
 
+      - name: Run 15-task official MCP SDK ordering & safety suite (isolated CI DB)
+        env:
+          PORT: "4099"
+          HOST: "127.0.0.1"
+          MCP_TEST_URL: "http://127.0.0.1:4099/mcp"
+          PUBLIC_SERVER_URL: "http://127.0.0.1:4099"
+          ORDER_SIM_STEP_MS: "60000"
+        run: |
+          node apps/server/dist/index.js > /tmp/twiggy-mcp-server.log 2>&1 &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:4099/live > /dev/null; then break; fi
+            sleep 1
+          done
+          node scripts/verify-mcp-15-tasks.mjs
+
       - name: Smoke-test deployed public MCP service
         if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
         env:

@@ -26,10 +26,16 @@ import {
   UpdateCartItemInputSchema,
   type OrderOutput,
 } from '@twiggy/shared';
+import { scanForPromptInjection } from '@twiggy/security';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { requireAuth } from '../middleware/auth.js';
 import { buildSseHeaders, validateOriginHeader } from '../security/origins.js';
+
+function sanitizeCustomerDescription(description: string): string {
+  if (!description) return '';
+  return scanForPromptInjection(description).suspicious ? '' : description;
+}
 
 const RestaurantQuerySchema = z.object({
   city: z.string().optional(),
@@ -71,16 +77,30 @@ export async function registerCommerceRoutes(app: FastifyInstance): Promise<void
     const auth = await requireAuth(request);
     const parsedQuery = RestaurantQuerySchema.parse(request.query);
     const input = SearchRestaurantsInputSchema.parse(parsedQuery);
-    return searchRestaurants(auth, input);
+    const res = await searchRestaurants(auth, input);
+    return {
+      ...res,
+      restaurants: res.restaurants.map((r) => ({
+        ...r,
+        description: sanitizeCustomerDescription(r.description),
+      })),
+    };
   });
 
   app.get('/api/restaurants/:id', async (request) => {
     const auth = await requireAuth(request);
     const params = z.object({ id: z.string().min(1) }).parse(request.params);
-    return getRestaurantMenu(
+    const res = await getRestaurantMenu(
       auth,
       GetMenuInputSchema.parse({ restaurantId: params.id }),
     );
+    return {
+      ...res,
+      restaurant: {
+        ...res.restaurant,
+        description: sanitizeCustomerDescription(res.restaurant.description),
+      },
+    };
   });
 
   app.get('/api/restaurants/:id/menu', async (request) => {
@@ -106,10 +126,17 @@ export async function registerCommerceRoutes(app: FastifyInstance): Promise<void
       })
       .parse(request.query);
 
-    return getRestaurantMenu(
+    const res = await getRestaurantMenu(
       auth,
       GetMenuInputSchema.parse({ ...q, restaurantId: params.id }),
     );
+    return {
+      ...res,
+      restaurant: {
+        ...res.restaurant,
+        description: sanitizeCustomerDescription(res.restaurant.description),
+      },
+    };
   });
 
   app.get('/api/cart', async (request) => {

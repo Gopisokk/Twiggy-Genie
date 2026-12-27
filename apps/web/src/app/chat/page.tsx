@@ -197,6 +197,7 @@ export default function GenieChatPage() {
   const [language, setLanguage] = useState<PreferredLanguage>('english');
   const [voiceLocale, setVoiceLocale] = useState<'en-IN' | 'hi-IN'>('en-IN');
   const [contextualData, setContextualData] = useState<ContextualSnapshot | null>(null);
+  const [hasUsualHistory, setHasUsualHistory] = useState(false);
 
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
@@ -272,12 +273,36 @@ export default function GenieChatPage() {
     }
   }, [user]);
 
+  const loadUsualEligibility = useCallback(async () => {
+    if (!user) {
+      setHasUsualHistory(false);
+      return;
+    }
+    try {
+      const res = await apiFetch<{
+        optedOut: boolean;
+        hasSufficientHistory: boolean;
+        totalOrdersAnalyzed: number;
+        preferences: unknown[];
+      }>('/api/preferences/memory');
+      setHasUsualHistory(
+        !res.optedOut &&
+          (res.hasSufficientHistory ||
+            res.totalOrdersAnalyzed > 0 ||
+            res.preferences.length > 0),
+      );
+    } catch {
+      setHasUsualHistory(false);
+    }
+  }, [user]);
+
   useEffect(() => {
     if (user) {
       void loadConversations();
       void loadContextual();
+      void loadUsualEligibility();
     }
-  }, [user, loadConversations, loadContextual]);
+  }, [user, loadConversations, loadContextual, loadUsualEligibility]);
 
   // Live order status updates pushed into the chat feed
   useEffect(() => {
@@ -802,6 +827,10 @@ export default function GenieChatPage() {
   }
 
   const activeOrders = trackedOrders.filter((o) => !TERMINAL_ORDER_STATUSES.has(o.status));
+  const showMyUsual =
+    !profile?.memoryOptOut &&
+    (hasUsualHistory || trackedOrders.some((o) => o.status !== 'CANCELLED'));
+  const quickPickItems = contextualData?.recommendations.slice(0, 2) ?? [];
 
   return (
     <div className="mx-auto grid w-full max-w-7xl gap-5 px-4 py-4 sm:px-6 sm:py-6 lg:grid-cols-12">
@@ -1038,34 +1067,41 @@ export default function GenieChatPage() {
           </div>
 
           {/* Quiet Quick Shortcuts */}
-          <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto border-b border-line bg-canvas px-4 py-2">
-            {!profile?.memoryOptOut && (
-              <button
-                type="button"
-                disabled={streaming}
-                onClick={() => void sendMessage('Order my usual')}
-                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-line bg-surface px-3 py-1 text-xs font-medium text-ink-700 hover:bg-linen"
-              >
-                <History className="h-3 w-3 text-ink-400" />
-                My usual
-              </button>
-            )}
-            {contextualData?.recommendations.slice(0, 2).map((rec) => (
-              <button
-                key={rec.dishId}
-                type="button"
-                disabled={streaming}
-                onClick={() =>
-                  void sendMessage(
-                    `Order 1 ${rec.dishName} from ${rec.restaurantName}`,
-                  )
-                }
-                className="tabular-nums shrink-0 rounded-full border border-line bg-surface px-3 py-1 text-xs font-medium text-ink-700 hover:bg-linen"
-              >
-                {rec.dishName} · ₹{rec.price}
-              </button>
-            ))}
-          </div>
+          {(showMyUsual || quickPickItems.length > 0) && (
+            <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto border-b border-line bg-canvas px-4 py-2">
+              {showMyUsual && (
+                <button
+                  type="button"
+                  disabled={streaming}
+                  onClick={() => void sendMessage('Order my usual')}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full border border-line bg-surface px-3 py-1 text-xs font-medium text-ink-700 hover:bg-linen"
+                >
+                  <History className="h-3 w-3 text-ink-400" />
+                  My usual
+                </button>
+              )}
+              {!showMyUsual && quickPickItems.length > 0 && (
+                <span className="shrink-0 pr-0.5 text-[11px] font-medium text-ink-400">
+                  Quick picks
+                </span>
+              )}
+              {quickPickItems.map((rec) => (
+                <button
+                  key={rec.dishId}
+                  type="button"
+                  disabled={streaming}
+                  onClick={() =>
+                    void sendMessage(
+                      `Order 1 ${rec.dishName} from ${rec.restaurantName}`,
+                    )
+                  }
+                  className="tabular-nums shrink-0 rounded-full border border-line bg-surface px-3 py-1 text-xs font-medium text-ink-700 hover:bg-linen"
+                >
+                  {rec.dishName} · ₹{rec.price}
+                </button>
+              ))}
+            </div>
+          )}
 
           {/* Chat Feed */}
           <div className="flex-1 space-y-4 overflow-y-auto bg-canvas/50 p-4">

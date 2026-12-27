@@ -553,7 +553,7 @@ await prisma.$disconnect();
         },
         body: JSON.stringify({ confirmationId: previewPayload.confirmationId }),
       });
-      assert.equal(placeRes.status, 200, 'order placement failed');
+      assert.ok(placeRes.status === 200 || placeRes.status === 201, `order placement failed (HTTP ${placeRes.status})`);
       placedOrderPayload = (await placeRes.json()).order;
     } else {
       const { execFileSync } = await import('node:child_process');

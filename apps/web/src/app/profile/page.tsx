@@ -554,7 +554,7 @@ export default function ProfilePage() {
           {/* Calm Collapsed Advanced Panel preserving MCP & AI diagnostics */}
           <details className="rounded-2xl border border-line bg-surface px-5 py-4 text-xs">
             <summary className="flex cursor-pointer list-none items-center justify-between font-medium text-ink-600 hover:text-ink-900">
-              <span>Connected apps &amp; service status</span>
+              <span>Connect an AI app</span>
               <ChevronDown className="h-4 w-4 text-ink-400" />
             </summary>
 
@@ -590,7 +590,16 @@ export default function ProfilePage() {
 
               {llmStatus && (
                 <div className="space-y-2 border-t border-line pt-3">
-                  <p className="font-medium text-ink-700">Assistant service status</p>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="font-medium text-ink-700">Assistant service status</p>
+                    <span className="text-[11px] text-ink-400">
+                      {llmStatus.providers.filter((p) => p.configured).length} of{' '}
+                      {llmStatus.providers.length} configured
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-ink-400">
+                    Only configured free-tier providers participate in failover; unconfigured entries are skipped automatically.
+                  </p>
                   <div className="space-y-1.5">
                     {llmStatus.providers.map((p) => (
                       <div
