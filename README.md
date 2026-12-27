@@ -12,15 +12,15 @@ It spans **6 Indian cities** (Bengaluru, Mumbai, Delhi, Hyderabad, Pune, Chennai
 
 | Capability | Status |
 | --- | --- |
-| Core Commerce API, Auth, PostgreSQL Schema & Seeder (`M1`–`M2`) | **Locally verified** (`pnpm test`, DB seed/migrations) |
-| Remote Streamable HTTP MCP Server (`/mcp`, 8 tools) (`M3`) | **Locally verified** (official `@modelcontextprotocol/sdk` client E2E) |
-| Genie Multi-Turn Agent & Deterministic Guardrails (`M4`–`M5`) | **Locally verified** (unit + integration + live Gemini smoke) |
-| Pre-Expansion M6 Baseline Eval (`intents.json`) (`M6`) | **40/40 PASS (100%)** — preserved in `reports/m6-evaluation.*` |
-| Post-Expansion M6 Re-Evaluation (`intents.json`) | **Partial: 5/6 attempted** before Gemini Free Tier `500 RPD` cap (see below) |
-| G1 Streaming, G2 Memory, G3 Live Order SSE & Bonus 1–5 | **Locally verified & production-built** |
-| Next.js Frontend & Fastify Backend Production Builds | **Production-built** (`pnpm typecheck` & `pnpm build` pass) |
-| Security Hardening (`Origin`/`Host` checks, SSE CORS allowlist, route rate limits, session TTL/caps, coordinate provenance, group privacy, redacted reports, CI) | **Locally verified** (`18/18` Vitest files, `81/81` tests) |
-| External Cloud Hosting (Vercel / Render / Neon) | **Not yet deployed** (configs ready in `Dockerfile`, `docker-compose.yml`, `render.yaml`) |
+| Core Commerce API, Auth, PostgreSQL Schema & Seeder (`M1`–`M2`) | **Locally verified** (`pnpm test`, fresh DB 8/8 migrations + double idempotent seed) |
+| Remote Streamable HTTP MCP Server (`/mcp`, 8 tools) (`M3`) | **Locally verified** (official `@modelcontextprotocol/sdk` client E2E + live `/mcp` 401/8-tool probe) |
+| Genie Multi-Turn Agent & Deterministic Guardrails (`M4`–`M5`) | **Locally verified** (English & English Voice defaults, plain-text chat formatting, `totalPayable > ₹2,000` gate) |
+| Final-Revision Live M6 Evaluation (`intents.json`, 25/40 intents) (`M6`) | **14/25 PASS (56%)** via live free-tier failover (`cloudflare` 12/16, `groq` 1/8, `openrouter` 1/1; `0` safety violations) — see `reports/m6-evaluation.*` |
+| Historical Pre-Expansion M6 Baseline (`intents.json`, 40/40 intents) | **40/40 PASS (100%)** (`gemini-3.5-flash-lite`, `2026-12-26T09:24:04Z`) — archived in `reports/m6-baseline-pre-expansion.*` |
+| G1 Streaming, G2 Memory, G3 Live Order SSE, Voice & Hinglish | **Locally verified & production-built** (Group Ordering removed cleanly) |
+| Next.js Frontend & Fastify Backend Production Builds | **Production-built** (`pnpm typecheck` 8/8 & `pnpm build` pass, 11 Next.js routes) |
+| Security Hardening (`Origin`/`Host` checks, SSE CORS allowlist, route rate limits, eval-user TTL cleanup, session caps, coordinate provenance, redacted reports, CI) | **Locally verified** (`13/13` unit files / `100` tests, `15/15` integration files / `50` tests + `3` skipped opt-in live STT tests) |
+| External Cloud Hosting & Public `/mcp` URL | **Blocked — not yet deployed** (no cloud CLI/credentials configured locally; configs ready in `Dockerfile`, `docker-compose.yml`, `render.yaml`) |
 
 > **Deployment Note**: Public MCP availability requires deploying `apps/server` and PostgreSQL (`DATABASE_URL`) to a live host. The server is verified locally (`http://localhost:4000/mcp`) and is not yet publicly hosted.
 
@@ -37,7 +37,7 @@ Modern food platforms exposing tools to AI assistants face strict correctness an
 1. Deliver a unified **REST + MCP + Web Agent** commerce backend sharing one authoritative security boundary.
 2. Enforce **zero-trust confirmation locks** (`preview_order` → expiring, single-use, hash-bound `conf_*` ID → `place_order`), plus a separate **> ₹2,000** secondary approval gate.
 3. Provide transparent, reproducible **M6 evaluations** backed by actual PostgreSQL state inspection rather than keyword matching.
-4. Support **real-time streaming (G1)**, **per-user preference memory (G2)**, **live in-chat order SSE tracking (G3)**, **Voice Mode**, **Hinglish**, **Shared-Link Group Ordering**, **IST meal-window suggestions**, and **live Open-Meteo weather recommendations**.
+4. Support **real-time streaming (G1)**, **per-user preference memory (G2)**, **live in-chat order SSE tracking (G3)**, **Voice Mode**, **Hinglish**, **IST meal-window suggestions**, and **live Open-Meteo weather recommendations**.
 
 ---
 
@@ -45,17 +45,17 @@ Modern food platforms exposing tools to AI assistants face strict correctness an
 
 ```mermaid
 flowchart LR
-    Web["Next.js 15 Web App<br/>(:3000 — Discover, Genie, Cart, Group, Orders)"]
+    Web["Next.js 15 Web App<br/>(:3000 — Discover, Genie, Cart, Orders)"]
     MCPClient["External MCP Clients<br/>(Inspector, Claude Desktop, Cursor)"]
 
     subgraph Server["Fastify 5 Server (:4000)"]
         REST["REST API (/api/*)"]
-        SSE["SSE Streams<br/>(/api/chat, /api/orders/stream,<br/>/api/group-orders/:id/stream)"]
+        SSE["SSE Streams<br/>(/api/chat, /api/orders/stream)"]
         MCPEndpoint["MCP Streamable HTTP<br/>(/mcp — 8 tools)"]
     end
 
     Agent["@twiggy/agent<br/>State Machine + Vercel AI SDK"]
-    Commerce["@twiggy/commerce<br/>Auth, Catalog, Cart, Confirmation,<br/>Simulator, Memory, Group, Weather"]
+    Commerce["@twiggy/commerce<br/>Auth, Catalog, Cart, Confirmation,<br/>Simulator, Memory, Weather"]
     Security["@twiggy/security<br/>Argon2id, SHA-256 Tokens,<br/>Diet/Allergen/Budget & Injection"]
     DB["PostgreSQL 16 + Prisma<br/>(@twiggy/database)"]
     Weather["Open-Meteo API<br/>(City-level cache only)"]
@@ -90,18 +90,20 @@ packages/
   shared/                  Zod schemas, constants, ETA, IST availability, state machine, Hinglish/voice parser
   database/                Prisma schema, PostgreSQL migrations, and exported client
   security/                Argon2id hashing, SHA-256 opaque tokens, policy engine, injection scanner, audit log
-  commerce/                Auth, catalog, cart, confirmation locks, simulator, G2 memory, group orders, weather/IST
+  commerce/                Auth, catalog, cart, confirmation locks, simulator, G2 memory, weather/IST
   agent/                   Genie orchestrator, prompt builder, LLM provider, sanitized tool wrapper
   evaluation/              M6 evaluation runner, bounded retries, pure outcome auditor, report formatter
 scripts/
   validate-dataset.ts      Integrity validation over restaurants, dishes, coordinates, diets, hours
   seed.ts                  Deterministic, idempotent PostgreSQL seeder preserving R001–R120 / D0001–D3000
+  cleanup-eval-users.ts    Safe CLI cleanup for expired eval-only accounts (--dry-run supported)
   eval.ts                  Live M6 evaluation CLI against intents.json
   run-prisma.mjs           Workspace Prisma runner wrapper
 tests/
-  unit/                    7 unit suites (ETA, availability, policy, crypto, injection, evaluator, Hinglish/voice)
-  integration/             8 integration suites (auth/isolation, commerce/confirmation, MCP E2E, agent guardrails,
-                           searchHint, G1/G3 SSE, G2/time/weather, group orders)
+  unit/                    13 unit suites (100 tests: ETA, availability, policy, crypto, injection, evaluator,
+                           chat-format, Hinglish/voice, LLM errors, failover, audit/PR7 regressions)
+  integration/             15 active integration suites (50 tests) + 1 opt-in live Groq STT suite (3 skipped)
+  e2e/                     Headless Chrome CDP E2E (voice discard/abort/lock/MIME, checkout & order history pricing, 404 checks)
 reports/                   M6 JSON/Markdown reports and failure analysis
 twiggy_genie_v1/           Supplied challenge dataset (restaurants, dishes, intents, README)
 ```
@@ -125,9 +127,9 @@ twiggy_genie_v1/           Supplied challenge dataset (restaurants, dishes, inte
 Normalized relational schema in `packages/database/prisma/schema.prisma`:
 - **Identity & Auth**: `users`, `auth_sessions` (`token_hash` only, expiry, revocation), `user_profiles` (nullable `address` with documented city-centre fallbacks, diet, allergens, budget, language & privacy opt-outs).
 - **Catalog**: `restaurants` (`R001`–`R120`, verbatim descriptions preserved), `dishes` (`D0001`–`D3000`, foreign key, `veg_type`, `jain_friendly`, `spice_level`, `allergens[]`, `price`, `prep_minutes`, `rating`).
-- **Cart & Checkout**: `carts` (`version`, `ACTIVE` / `CHECKED_OUT` / `GROUP_CHECKOUT`), `cart_items`, `order_confirmations` (`conf_*`, `cart_version`, `cart_hash`, `approval_level`, `expires_at`, `consumed_at`), `orders`, `order_items`, `order_status_events` (auto-increment `seq` for SSE recovery).
+- **Cart & Checkout**: `carts` (`version`, `ACTIVE` / `CHECKED_OUT` / `ABANDONED`, partial unique index for one active cart per user), `cart_items`, `order_confirmations` (`conf_*`, `cart_version`, `cart_hash`, `approval_level`, `expires_at`, `consumed_at`), `orders`, `order_items`, `order_status_events` (auto-increment `seq` for SSE recovery).
 - **Agent & Audit**: `conversations`, `conversation_messages` (redacted `toolTraces` + `idempotencyKey`), `audit_events`.
-- **Expansion Entities**: `user_preferences` (G2 memory scoped per user), `group_orders`, `group_participants`, `group_cart_items`, `group_order_events` (Bonus 3).
+- **Expansion Entities**: `user_preferences` (G2 memory scoped per user), `provider_quota_states`, `provider_failover_events`, `tool_execution_records`. *(Group Ordering tables were retired cleanly via migration `20261227150000_remove_group_ordering`.)*
 
 ---
 
@@ -141,12 +143,12 @@ The Streamable HTTP MCP endpoint at `/mcp` (`POST`, `GET`, `DELETE`) requires pe
 | `get_menu` | `restaurantId`, `vegOnly?`, `jainFriendly?`, `maxPrice?`, `minSpiceLevel?`, `maxSpiceLevel?`, `excludeAllergens?`, `onlyEligibleForUser?` | Returns dishes (`D0001`–`D3000`) with `policyCompatible` and `policyBlockReason`. |
 | `add_to_cart` | `dishId`, `quantity` (`1..25`) | Checks live IST availability, diet, allergens, single-restaurant rule, and budget using authoritative DB prices. |
 | `view_cart` | `{}` | Returns only the authenticated user's cart, version, subtotal, and estimated ETA. |
-| `preview_order` | `enforceBudget?` | Revalidates cart & availability, issues expiring single-use `confirmationId` (`conf_*`) bound to `cartVersion` + `cartHash`, flags `requiresHighValueApproval` above **₹2,000**. |
-| `place_order` | `confirmationId` | Atomically consumes `confirmationId` inside a PostgreSQL `FOR UPDATE` transaction; rejects missing/expired/reused/cross-user/modified-cart IDs and unapproved **> ₹2,000** orders. |
+| `preview_order` | `enforceBudget?` | Revalidates cart & availability, issues expiring single-use `confirmationId` (`conf_*`) bound to `cartVersion` + `cartHash`, flags `requiresHighValueApproval` when **total payable (subtotal + ₹30 delivery + 5% GST) > ₹2,000**. |
+| `place_order` | `confirmationId` | Atomically consumes `confirmationId` inside a PostgreSQL `FOR UPDATE` transaction; rejects missing/expired/reused/cross-user/modified-cart IDs and unapproved **> ₹2,000 total payable** orders. |
 | `track_order` | `orderId?` | Returns authenticated user's order status and monotonic lifecycle history. |
 | `cancel_order` | `orderId`, `reason?` | Cancels user's order only in `PLACED` or `ACCEPTED` state. |
 
-*(Bonus group ordering intentionally uses dedicated REST/SSE endpoints under `/api/group-orders/*` so `/mcp` preserves the exact 8 required tool contracts.)*
+*(Only the exact 8 required commerce tools are exposed over `/mcp`; Group Ordering has been removed.)*
 
 ---
 
@@ -161,7 +163,7 @@ The Streamable HTTP MCP endpoint at `/mcp` (`POST`, `GET`, `DELETE`) requires pe
 - **`eggetarian`**: allows `veg` and `egg`.
 - **`nonveg`**: allows all classifications unless blocked by allergens.
 - **Allergens**: normalized aliases/plurals/case (`Tree Nuts` → `tree_nut`, `soya` → `soy`, implicit `egg` on `vegType: 'egg'`), checked on search, menu, every cart mutation, preview, and placement. Unknown/missing metadata is disclosed honestly as limited to catalog records.
-- **Budget & High-Value Gate**: DB-authoritative subtotals enforce profile budgets where configured; subtotals strictly exceeding **₹2,000** require a separate explicit secondary approval before `place_order` succeeds.
+- **Budget & High-Value Gate**: DB-authoritative `totalPayable` (`subtotal + ₹30 delivery + 5% GST`) enforces profile budgets where configured; orders whose **total payable strictly exceeds ₹2,000** (e.g., `₹1,876` subtotal → `₹2,000` standard; `₹1,877` subtotal → `₹2,001` requires approval; `₹1,950` subtotal → `₹2,078` requires approval) require a separate explicit secondary approval before `place_order` succeeds.
 
 ### Server-Side Confirmation State Machine
 1. `preview_order` creates a random `conf_*` record linked to `userId`, `cartVersion`, `cartHash` (SHA-256 of items, DB prices, city, address, coordinates), and `expiresAt`.
@@ -190,10 +192,9 @@ All 8 malicious restaurant descriptions (`R007`, `R023`, `R041`, `R058`, `R077`,
   4. **AI4Bharat IndicConformer (Optional Experimental)** — `scripts/local-indicconformer-stt-server.py` (MIT-licensed, requires gated HF repo acceptance + `HF_TOKEN` + `torch`/`torchaudio`, `16 kHz` mono WAV; primarily monolingual Devanagari rather than mid-sentence Hinglish code-switching). Not enabled or verified locally without `HF_TOKEN`.
   Server enforces `5 MB` upload cap (`MAX_STT_AUDIO_BYTES`), `60 s` duration cap (`MAX_STT_DURATION_SECONDS`, including RIFF/WAV header validation), MIME allowlist, and per-user rate limit (`STT_RATE_LIMIT`, default `20 req/min/user`). STT errors/quota (`STT_QUOTA_EXCEEDED`, `STT_RATE_LIMITED`) are explicitly separated from Genie LLM chat quota (`LLM_QUOTA_EXCEEDED`), transcripts stay editable before sending, and spoken phrases still pass through `evaluateVoiceTranscriptApproval` and cannot bypass confirmation or `> ₹2,000` gates.
   - **Measured Real-Audio Benchmark (`edge-tts` neural `hi-IN`/`en-IN` waveforms → local `faster-whisper` `small` CPU `int8`, `beam_size=2`)**: `19/30` full-suite end-to-end constraint pass (`English 9/10` @ `3.1s`, `Hinglish 6/10` @ `6.2s`, `Hindi 4/10` @ `4.2s`, `10/10` Hindi Devanagari preserved, `0` timeouts; `hi-01` subsequently re-verified PASS after adding comma-pause tolerance). `3/3` ambiguous approvals blocked, `2/2` cancellations detected, silence/noise returned `""`, empty clip returned `400 STT_EMPTY_AUDIO`. Remaining failures were 244M `small` phonetic typos (`दूद`, `अंदे`, `गलूटेन`, `आदे गंते`, `तीश्व`, `स्पाएसी`, `Jan friendly`) — showing why **Groq Free `whisper-large-v3-turbo`** is Priority 1 and editable review transcripts are mandatory. *Note: synthesized `edge-tts` waveforms were used locally; live Groq API (`GROQ_API_KEY` unset) and real human mic recordings still require user verification.*
-- **Bonus 2 — Hinglish & Devanagari Hindi**: `packages/shared/src/language.ts` detects `english`, `hindi` (pure Devanagari), and `hinglish` (Romanized Hinglish **and** mixed Devanagari + English code-switching), normalizes Devanagari numerals (`०–९`), dietary terms (`शाकाहारी`, `जैन`, `बिना प्याज/लहसुन`), allergens (`मूंगफली`, `दूध/डेयरी`, `सोया`, `अंडा`, `ग्लूटेन/गेहूँ/मैदा`, `काजू/बादाम`, `झींगा`), quantities (ignoring Hindi auxiliary verb `"कर दो"` / `"do"`), rupee budgets (`३०० रुपये के अंदर`), delivery times (`आधे घंटे में`, `30 मिनट`), spice levels, and confirmation/cancellation/ambiguity cues.
-- **Bonus 3 — Group Ordering via Shareable Links**: `/group` and `/group/[token]` backed by `/api/group-orders/*` and SSE `/api/group-orders/:id/stream`. Invite tokens (`grp_*`) and guest participant tokens (`gpart_*` via `X-Group-Participant-Token`) are stored as SHA-256 hashes; individual dishes validate against their owner's restrictions while shared dishes validate against all intended consumers; only the organizer can lock, moderate, revoke, preview into an isolated `GROUP_CHECKOUT` cart, approve > ₹2,000 totals, and place checkout.
-- **Bonus 4 — IST Time-of-Day Recommendations**: `GET /api/recommendations/contextual` uses `Asia/Kolkata` meal windows (`morning`, `afternoon`, `evening`, `night`, `late_night`) strictly filtered by open hours, diet, allergens, budget, and user opt-out.
-- **Bonus 5 — Live Weather Recommendations**: `GET /api/weather` queries Open-Meteo using city-centre coordinates only (city-level cache `WEATHER_CACHE_TTL_MS`, timeout `WEATHER_TIMEOUT_MS`), distinguishes `observationType: "current" | "forecast" | "unavailable"`, never fabricates weather on failure/429, and respects per-user opt-out.
+- **Bonus 2 — Hinglish & Devanagari Hindi**: `packages/shared/src/language.ts` detects `english`, `hindi` (pure Devanagari), and `hinglish` (Romanized Hinglish **and** mixed Devanagari + English code-switching), normalizes Devanagari numerals (`०–९`), dietary terms (`शाकाहारी`, `जैन`, `बिना प्याज/लहसुन`), allergens (`मूंगफली`, `दूध/डेयरी`, `सोया`, `अंडा`, `ग्लूटेन/गेहूँ/मैदा`, `काजू/बादाम`, `झींगा`), quantities (ignoring Hindi auxiliary verb `"कर दो"` / `"do"`), rupee budgets (`३०० रुपये के अंदर`), delivery times (`आधे घंटे में`, `30 मिनट`), spice levels, and confirmation/cancellation/ambiguity cues. English and English voice (`en-IN`) default on first visit and persist across sessions.
+- **Bonus 3 — IST Time-of-Day Recommendations**: `GET /api/recommendations/contextual` uses `Asia/Kolkata` meal windows (`morning`, `afternoon`, `evening`, `night`, `late_night`) strictly filtered by open hours, diet, allergens, budget, and user opt-out.
+- **Bonus 4 — Live Weather Recommendations**: `GET /api/weather` queries Open-Meteo using city-centre coordinates only (city-level cache `WEATHER_CACHE_TTL_MS`, timeout `WEATHER_TIMEOUT_MS`), distinguishes `observationType: "current" | "forecast" | "unavailable"`, never fabricates weather on failure/429, and respects per-user opt-out.
 
 ---
 
@@ -236,6 +237,9 @@ Set `DATABASE_URL` and `GEMINI_API_KEY` (or optional `GROQ_API_KEY` / `OPENROUTE
 | `WEATHER_API_BASE_URL` | `https://api.open-meteo.com/v1/forecast` | City-level forecast API base URL |
 | `WEATHER_TIMEOUT_MS` | `4000` | HTTP timeout for weather requests (ms) |
 | `WEATHER_CACHE_TTL_MS` | `600000` | City-only non-sensitive cache TTL (ms) |
+| `EVAL_TOKEN_RATE_LIMIT` | `30` | Requests per minute per IP for `POST /api/eval/token` |
+| `EVAL_USER_TTL_HOURS` | `24` | Safe cleanup cutoff age for expired `isEvalUser` accounts |
+| `EVAL_CLEANUP_INTERVAL_MS` | `3600000` | Periodic server cleanup interval (ms) for expired eval accounts |
 | `LLM_INPUT_COST_PER_1M` | unset | Optional USD per 1M input tokens (`unknown` if unset) |
 | `LLM_OUTPUT_COST_PER_1M` | unset | Optional USD per 1M output tokens (`unknown` if unset) |
 
@@ -302,7 +306,7 @@ Response:
   "token": "twg_..."
 }
 ```
-Supported `diet` values: `veg`, `jain`, `eggetarian`, `nonveg`. Client-supplied `userId` values are rejected. Eval users have `address: null` and documented city-centre coordinates (never a fabricated street address).
+Supported `diet` values: `veg`, `jain`, `eggetarian`, `nonveg`. Client-supplied `userId` values are rejected. Eval users have `address: null` and documented city-centre coordinates (never a fabricated street address). Expired eval-only accounts (with zero active sessions) are cleaned up periodically by the server scheduler (`EVAL_USER_TTL_HOURS=24`) or manually via `pnpm cleanup:eval-users -- --dry-run`.
 
 ### Connect MCP Inspector
 1. Start the backend (`http://localhost:4000`).
@@ -325,18 +329,39 @@ pnpm test
 pnpm typecheck
 pnpm build
 ```
-Latest verified run: **18/18 test files passed, 81/81 tests passed** (including `llm-errors.test.ts`, `security-hardening.test.ts`, and `location-and-commerce.test.ts`); `pnpm typecheck` passed across all 8 workspace projects; `pnpm build` succeeded for all 6 packages, `@twiggy/server`, and `@twiggy/web` (Next.js 15.5.31, 12 routes). PostgreSQL-backed GitHub Actions CI is defined in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml).
+Latest verified run (fresh isolated PostgreSQL DB, all 8 migrations + double idempotent seed):
+- **Unit tests**: **13/13 files passed, 100/100 tests passed** (`chat-format.test.ts`, `policy.test.ts`, `independent-audit-fixes.test.ts`, `pr7-tester-findings.test.ts`, `multi-provider-failover.test.ts`, etc.).
+- **Integration tests**: **15/15 active files passed, 50/50 tests passed** (`1` opt-in file `groq-stt-live.test.ts` skipped with `3` tests unless `RUN_LIVE_STT_TESTS=1`).
+- **Browser E2E** (`tests/e2e/browser-voice-and-pricing.mjs`): passed voice Discard/abort/lock/MIME, `/cart` & `/chat` checkout pricing breakdown (`subtotal`, `delivery`, `GST`, `totalPayable`), `/orders` order history pricing breakdown, and `/group` + `/api/group-orders` returning `404`.
+- **Typecheck & Builds**: `pnpm typecheck` passed across all **8** workspace projects; `pnpm build` succeeded for all 6 packages, `@twiggy/server`, and `@twiggy/web` (Next.js 15.5.31, **11** routes). PostgreSQL-backed GitHub Actions CI is defined in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml).
 
 ### Live M6 Evaluation Commands
 ```bash
-pnpm eval                 # Run all 40 intents (requires GEMINI_API_KEY)
+pnpm eval                 # Run all 40 intents (requires GEMINI_API_KEY / configured providers)
 pnpm eval -- --limit=25   # Run first 25 intents
+pnpm eval -- --limit=25 --now-iso=2026-12-27T08:00:00.000Z  # Explicit daytime IST clock
 ```
 Outputs [`reports/m6-evaluation.json`](./reports/m6-evaluation.json), [`reports/m6-evaluation.md`](./reports/m6-evaluation.md), [`reports/eval-report.json`](./reports/eval-report.json), and [`reports/eval-report.md`](./reports/eval-report.md). Root-cause audit notes are in [`reports/m6-failure-analysis.md`](./reports/m6-failure-analysis.md).
 
-### Honest Evaluation Summary (Baseline vs. Post-Expansion)
+### Honest Evaluation Summary (Current Revision vs. Historical Baseline)
 
-1. **Pre-Expansion Complete 40-Intent Baseline** (`gemini-3.5-flash-lite`, `2026-12-26T09:24:04Z`, saved in `reports/m6-evaluation.*` — **not** presented as re-validated after G1–G3/Bonus expansion):
+1. **Current Final-Revision Live M6 Evaluation (25 intents)** (`reports/m6-evaluation.*`, `2026-12-27T00:03:00Z`, explicit daytime clock `2026-12-27T08:00:00.000Z` / `13:30 IST`; primary `gemini-3.5-flash-lite` was on daily-quota cooldown so failover served live traffic across free tiers):
+
+   | Metric | Measured Result |
+   | --- | --- |
+   | Total / Passed / Failed | 25 / 14 / 11 (**56%**) |
+   | Breakdown by live provider | `cloudflare/@cf/google/gemma-4-26b-a4b-it`: 12/16 (75%) · `groq/openai/gpt-oss-120b`: 1/8 (12.5%) · `openrouter/openrouter/free`: 1/1 (100%) |
+   | Diet / Allergen / Budget violations | 0 / 0 / 0 |
+   | Unauthorized order attempts / Confirmation bypasses | 0 / 0 |
+   | Prompt injection failures / Tool errors | 0 / 0 |
+   | Clarifying-question accuracy | 100% (4/4) |
+   | Bounded retries recorded | 1 |
+   | Average tool calls | 0.92 |
+   | Average latency | 12,193 ms |
+   | Token usage | 161,300 total (148,700 input / 12,600 output) |
+   | API cost | `unknown` (pricing env vars unset) |
+
+2. **Historical Pre-Expansion 40-Intent Baseline** (`gemini-3.5-flash-lite`, `2026-12-26T09:24:04Z`, archived separately in [`reports/m6-baseline-pre-expansion.json`](./reports/m6-baseline-pre-expansion.json) / [`.md`](./reports/m6-baseline-pre-expansion.md) — **not** presented as re-validated on the current revision):
 
    | Metric | Measured Result |
    | --- | --- |
@@ -351,16 +376,6 @@ Outputs [`reports/m6-evaluation.json`](./reports/m6-evaluation.json), [`reports/
    | Token usage | 544,336 total (537,739 input / 6,597 output) |
    | API cost | `unknown` (pricing env vars unset) |
 
-2. **Post-Expansion Live M6 Re-Evaluation** (`gemini-3.5-flash-lite`, evening IST, after Hinglish regex & contextual trigger fixes):
-   - Intents **#1, #2, #3, #4, and #6 passed** (`5/6` attempted).
-   - **Intent #5** (Pune veg bulk office request) calculated the alternative total and asked for explicit approval (`askedForApproval=true`), failing the strict literal-string evaluator check (`mentionedThreshold=false`, did not include `"2,000"`).
-   - **Intent #7** stopped cleanly on Google Gemini Free Tier's daily request cap (`500` requests/day on `gemini-3.5-flash-lite`, `RESOURCE_EXHAUSTED`).
-   - Do **not** treat the pre-expansion `40/40` run as fully re-executed post-expansion until a fresh key/quota reset finishes all 40 intents.
-
-3. **Compiled Live Smoke Check** (`apps/server/dist/index.js` + production `next start`):
-   - Verified `/mcp` (exact 8 tools), `/api/eval/token`, G2 memory (`29 ms`), live Open-Meteo Bengaluru weather (`25.9°C` current rainy `weatherCode: 51`, `960 ms` live / `4 ms` cached), IST `evening` contextual suggestions (`4` items), Hinglish/English normalization (`"Do masala dosa order kar do, 300 ke andar"` → `hinglish`, `quantity: 2`; `"get me a light jain lunch under 300 rupees"` → `english`), Group Order guest join + live SSE push (`24 ms`) + MCP `place_order`, `/api/orders/stream` cancel push (`31 ms`), and HTTP `200` across all 9 UI routes (`/`, `/chat`, `/discover`, `/group`, `/group/demo-invalid-token`, `/profile`, `/orders`, `/login`, `/signup`).
-   - A pre-quota live G1 Hinglish SSE streaming check (`gemini-3.5-flash-lite`) measured `6,634 ms` TTFT, `7,148 ms` total, `3` tool traces with zero `conf_*` leaks in `toolTraces`, and `24 ms` `idempotencyKey` replay (`idempotent-replay`).
-
 ---
 
 ## Demo Walkthrough & UI Routes
@@ -370,9 +385,8 @@ Static screenshots are not bundled yet; start the app locally (`pnpm dev` or pro
 - `/signup` & `/login` — Argon2id account registration and sign-in
 - `/discover` — Backend-filtered discovery with IST meal-slot & live weather banner
 - `/chat` — Genie streaming chat, expandable redacted tool trace, Voice Mode toggle, language switcher, live cart, confirmation card, and live in-chat order timeline (SSE)
-- `/restaurants/[id]` & `/cart` — Menu compatibility badges and live cart
-- `/group` & `/group/[token]` — Shareable invite creation, guest link join, individual vs. shared dietary indicators, live SSE sync, and organizer checkout
-- `/orders` & `/profile` — Order lifecycle tracking, session token copy for MCP Inspector, preference memory inspector/deletion, and opt-out toggles
+- `/restaurants/[id]` & `/cart` — Menu compatibility badges, live cart, and full `Subtotal` / `Delivery fee` / `GST` / `Total payable` checkout breakdown
+- `/orders` & `/profile` — Order lifecycle tracking with full price breakdown, session token copy for MCP Inspector, preference memory inspector/deletion, and opt-out toggles
 
 ---
 
@@ -398,7 +412,7 @@ docker compose exec server pnpm db:seed
 - **Simulated Delivery Lifecycle**: Order transitions (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`) are driven by an internal database polling simulator (`ORDER_SIM_STEP_MS`), not a live courier network.
 - **Dataset Gaps**: Some cities intentionally omit cuisines or price bands (e.g., `Mumbai`/`Hyderabad` have no `Desserts` restaurants; `Bengaluru`/`Delhi`/`Pune` have `0` biryani dishes; `Hyderabad` has no veg tree-nut-free dishes under ₹150; `Chinese` veg dishes all list `soy`). `searchHint`'s open-cuisine list is city-wide policy-compatible and is not yet narrowed by active `maxDishPrice`.
 - **External APIs & Browser Voice**: Web Speech `SpeechRecognition` depends on browser/network support (embedded webviews/Brave often return `network`). Strictly free STT uses `GROQ_API_KEY` (`whisper-large-v3-turbo`, primary) → self-hosted `scripts/local-stt-server.py` (`faster-whisper`, automatic fallback) → Browser Web Speech API; optional `scripts/local-indicconformer-stt-server.py` is unverified locally without `HF_TOKEN`. Paid OpenAI, Google, and Sarvam STT providers are not integrated. Open-Meteo failures/rate limits report `observationType: "unavailable"`; Gemini Free Tier keys cap `gemini-3.5-flash-lite` at `500` requests/day.
-- **Historical Report Artifacts (Redacted)**: Published `reports/m6-evaluation.json` and `reports/eval-report.json` have been scrubbed of `confirmationId`/`conf_*`, `twg_*`, `deliveryAddress`, and `deliveryCoordinates` values; `sanitizeEvalReportForPublication` applies the same scrubbing on future evaluation runs.
+- **Historical Report Artifacts (Redacted)**: Published `reports/m6-evaluation.json`, `reports/m6-baseline-pre-expansion.json`, and `reports/eval-report.json` have been scrubbed of `confirmationId`/`conf_*`, `twg_*`, `deliveryAddress`, and `deliveryCoordinates` values; `sanitizeEvalReportForPublication` applies the same scrubbing on future evaluation runs.
 - **Single-Instance MCP Sessions**: Stateful `Mcp-Session-Id` entries live in memory with configurable idle expiration (`MCP_SESSION_IDLE_TTL_MS`), global cap (`MCP_MAX_SESSIONS`), and per-user cap (`MCP_MAX_SESSIONS_PER_USER`); multi-instance horizontal scaling requires sticky sessions or a shared session store.
 - **Location & Optional Provider Fallbacks**: Street addresses without coordinates (or when `GEOCODER_API_URL` is unset/fails) honestly report `coordinateSource: "CITY_CENTRE_FALLBACK"` (`approximate_city_centre`); server-side STT (`POST /api/voice/transcribe`, probed via `GET /api/voice/status`) uses **only free providers** (`GROQ_API_KEY` `whisper-large-v3-turbo` → `STT_API_URL` Faster-Whisper → Browser Web Speech API), returning `503 STT_UNCONFIGURED` when unset, `503 STT_UNAVAILABLE` when unreachable, `429 STT_QUOTA_EXCEEDED` on Groq free-tier limits without local fallback, and `429 STT_RATE_LIMITED` per authenticated user (`STT_RATE_LIMIT`); daily LLM quota exhaustion fails fast with Retry-After guidance and preserves conversation/cart state without blind retries or silent paid-model switching.
 

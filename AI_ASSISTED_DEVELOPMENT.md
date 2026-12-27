@@ -40,8 +40,8 @@ AI-generated code was never accepted without execution. Several concrete defects
 
 ## 4. Security Verification Principles
 
-- **Never Trust the Prompt Alone**: Diet compliance, allergen checks, budget ceilings, IST opening hours, Haversine ETA, confirmation expiry/single-use/versioning, ₹2,000 secondary approval, and group-order isolation are all enforced in deterministic TypeScript/PostgreSQL code (`packages/security`, `packages/commerce`).
-- **Evaluation Integrity**: Evaluation metrics distinguish the completed pre-expansion **40/40** baseline (`reports/m6-evaluation.json`) from the post-expansion live re-run that hit the **Gemini Free Tier 500 RPD quota** after Intents #1–#6 (**5/6** passed; `#5` asked for explicit approval without emitting literal `"2,000"`). No results were fabricated or altered to appear 100%.
+- **Never Trust the Prompt Alone**: Diet compliance, allergen checks, budget ceilings, IST opening hours, Haversine ETA, confirmation expiry/single-use/versioning, and `totalPayable > ₹2,000` secondary approval are all enforced in deterministic TypeScript/PostgreSQL code (`packages/security`, `packages/commerce`). Group Ordering was retired cleanly via migration `20261227150000_remove_group_ordering`.
+- **Evaluation Integrity**: Evaluation metrics clearly separate the archived pre-expansion **40/40** Gemini baseline (`reports/m6-baseline-pre-expansion.json`) from the current final-revision live **25-intent multi-provider failover run** (`reports/m6-evaluation.json`: **14/25, 56%**, `0` safety/security violations, `cloudflare` 12/16, `groq` 1/8, `openrouter` 1/1 while Gemini was on daily cooldown). No results were fabricated or altered to appear 100%.
 - **Secret Hygiene**: `.env` is gitignored and excluded from Git; commit history was scanned for API keys, bearer tokens, private keys, and non-local database credentials before publishing. (Expired throwaway `conf_*` IDs from the historical pre-expansion `reports/m6-evaluation.json` remain in history strictly as immutable historical evaluation records; subsequent tool traces redact `conf_*` and `twg_*` automatically.)
 
 ---
