@@ -6,7 +6,6 @@ services:
     plan: free
     dockerfilePath: ./Dockerfile
     healthCheckPath: /live
-    initialDeployHook: pnpm db:seed
     envVars:
       - key: NODE_ENV
         value: production
