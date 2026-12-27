@@ -70,8 +70,6 @@ async function main() {
   const suffix = providerOverride ? `-${providerOverride}` : '';
   const jsonPath = resolve(reportsDir, `m6-evaluation${suffix}.json`);
   const mdPath = resolve(reportsDir, `m6-evaluation${suffix}.md`);
-  const compatJsonPath = resolve(reportsDir, 'eval-report.json');
-  const compatMdPath = resolve(reportsDir, 'eval-report.md');
 
   const sanitizedReport = sanitizeEvalReportForPublication(report);
   const jsonStr = JSON.stringify(sanitizedReport, null, 2);
@@ -79,10 +77,6 @@ async function main() {
 
   writeFileSync(jsonPath, jsonStr, 'utf-8');
   writeFileSync(mdPath, mdStr, 'utf-8');
-  if (!providerOverride) {
-    writeFileSync(compatJsonPath, jsonStr, 'utf-8');
-    writeFileSync(compatMdPath, mdStr, 'utf-8');
-  }
 
   console.log(
     `Evaluation complete: ${report.passedCount}/${report.evaluatedCount} passed (${report.taskSuccessRate}%).`,

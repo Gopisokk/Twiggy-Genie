@@ -25,6 +25,10 @@ if (existsSync(envPath)) {
 }
 
 const args = process.argv.slice(2).filter((a) => a !== '--');
+// Single-URL local/CI environments may omit DIRECT_URL; Neon deployments supply both pooled DATABASE_URL and direct DIRECT_URL explicitly.
+if (!process.env.DIRECT_URL && process.env.DATABASE_URL) {
+  process.env.DIRECT_URL = process.env.DATABASE_URL;
+}
 const result = spawnSync(
   'pnpm',
   ['--filter', '@twiggy/database', 'exec', 'prisma', ...args, '--schema=prisma/schema.prisma'],

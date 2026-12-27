@@ -104,4 +104,4 @@ Group Ordering was intentionally retired in migration `20261227150000_remove_gro
    pnpm typecheck
    pnpm build
    ```
-   Highlight `.github/workflows/ci.yml`, `reports/competition-readiness-audit.md`, and honest separation of the current `23/25 (92%)` multi-provider failover evaluation vs. prior `14/25 (56%)` and the historical `40/40` pre-expansion Gemini baseline.
+   Highlight `.github/workflows/ci.yml`, `DEPLOYMENT.md`, and honest separation of the current `23/25 (92%)` multi-provider failover evaluation vs. the historical `40/40` pre-expansion Gemini baseline.

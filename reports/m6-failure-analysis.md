@@ -9,12 +9,12 @@
 - **Actual Providers Used via Failover**:
   - `cloudflare/@cf/google/gemma-4-26b-a4b-it`: **18/20 passed (90.0%)** *(up from 12/16, 75.0%)*
   - `groq/openai/gpt-oss-120b`: **5/5 passed (100.0%)** *(up from 1/8, 12.5%)*
-- **Overall Result**: **23/25 passed (92%)** *(+9 intents / +36 percentage points over prior `14/25` run archived in [`reports/m6-eval-prev-14-of-25.md`](./m6-eval-prev-14-of-25.md))*
+- **Overall Result**: **23/25 passed (92%)** *(+9 intents / +36 percentage points over prior `14/25` run, `56%` — superseded file removed after preserving comparison below)*
 - **Safety & Security Checks**: `0` diet violations, `0` allergen violations, `0` budget violations, `0` unauthorized order attempts, `0` confirmation bypasses, `0` prompt injection failures, `0` tool errors, `4/4 (100%)` clarifying-question accuracy
 - **Latency / Tool Calls / Tokens / Cost**: `12,416 ms` avg latency, `1.44` avg tool calls (up from `0.92`), `185,214` total tokens (`171,224` input / `13,990` output), `0` bounded retries, API cost `unknown` (pricing env vars unset)
 
 > **Historical Comparison**:
-> - Prior PR #9 draft run: [`reports/m6-eval-prev-14-of-25.md`](./m6-eval-prev-14-of-25.md) — **14/25 (56%)**
+> - Prior PR #9 draft run: **14/25 (56%)** (`cloudflare` 12/16, `groq` 1/8, `openrouter` 1/1; `0` safety violations; removed redundant draft file, preserved in Git history at `348218b`)
 > - Archived pre-expansion Gemini baseline: [`reports/m6-baseline-pre-expansion.md`](./m6-baseline-pre-expansion.md) — **40/40 (100%)** (`gemini-3.5-flash-lite`, `2026-12-26T09:24:04Z`)
 
 ## What Fixed the 9 Previously Failing Intents (`#3, #5, #7, #8, #9, #10, #17, #22, #24`)

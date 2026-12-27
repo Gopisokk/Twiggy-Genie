@@ -28,6 +28,7 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-twiggy_genie}?schema=public
+      DIRECT_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-twiggy_genie}?schema=public
       PORT: 4000
       HOST: 0.0.0.0
       NODE_ENV: production
@@ -43,7 +44,6 @@ services:
       DELIVERY_SPEED_KMH: 24
       DISPATCH_OVERHEAD_MINUTES: 4
       ORDER_SIM_STEP_MS: 15000
-      ORDER_SIM_POLL_MS: 3000
       WEATHER_API_BASE_URL: ${WEATHER_API_BASE_URL:-https://api.open-meteo.com/v1/forecast}
       WEATHER_TIMEOUT_MS: ${WEATHER_TIMEOUT_MS:-4000}
       WEATHER_CACHE_TTL_MS: ${WEATHER_CACHE_TTL_MS:-600000}

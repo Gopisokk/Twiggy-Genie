@@ -157,6 +157,16 @@ export async function buildServer(): Promise<FastifyInstance> {
     });
   });
 
+  // Lightweight liveness probe for Render Free & UptimeRobot — NEVER queries PostgreSQL
+  // so keep-alive pings do not wake Neon Free compute from scale-to-zero.
+  function liveHandler() {
+    return {
+      status: 'ok',
+      service: 'twiggy-genie-server',
+      timestamp: new Date().toISOString(),
+    };
+  }
+
   async function healthHandler() {
     await prisma.$queryRaw`SELECT 1`;
     const [restaurants, dishes] = await Promise.all([
@@ -172,6 +182,8 @@ export async function buildServer(): Promise<FastifyInstance> {
     };
   }
 
+  app.get('/live', liveHandler);
+  app.get('/api/live', liveHandler);
   app.get('/health', healthHandler);
   app.get('/api/health', healthHandler);
 
