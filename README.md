@@ -196,10 +196,10 @@ npx @modelcontextprotocol/inspector
 | --- | --- | --- |
 | **M1** Auth, Profiles, Isolation, `/api/eval/token` | **Done (locally verified)** | Argon2id, SHA-256 opaque tokens, TTL, revocation, eval-user cleanup & rate limits |
 | **M2** Search, Menus, Filters, ETA, Cart, Simulator | **Done (locally verified)** | Event-driven simulator (zero idle DB polling), IST open hours, city-centre fallback provenance |
-| **M3** Streamable HTTP `/mcp` (8 exact tools) | **Done (locally verified)** | Official `@modelcontextprotocol/sdk` E2E; Origin/Host checks, idle TTL, session caps |
-| **M4** Multi-turn Genie Agent & Checkout Previews | **Done (locally verified)** | Explicit state machine, natural plain-text chat (no visible Markdown), deterministic catalog grounding |
+| **M3** Streamable HTTP `/mcp` (8 exact tools) | **Deployed; external smoke check added** | Public `/mcp` URL is live; CI now tests unauthenticated rejection, bearer SDK handshake, all 8 tool names and read-only tool calls |
+| **M4** Multi-turn Genie Agent & Checkout Previews | **Implemented; release journey retest pending** | Selection prompts now wait for a user choice; new M6 follow-up evaluator verifies add-to-cart and preview before scoring completion |
 | **M5** Diet, Allergen, Budget, `> ₹2,000` & Injection | **Done (locally verified)** | `totalPayable` (`subtotal + ₹30 + 5% GST`) gate; all 8 malicious descriptions fenced/audited |
-| **M6** Reproducible Evaluations | **Done (honest reports)** | `23/25 (92%)` live failover run + archived `40/40` pre-expansion Gemini baseline |
+| **M6** Reproducible Evaluations | **Release-bound run pending** | Historical `23/25` baseline retained; multi-turn selection evaluation and manual release-SHA workflow added |
 | **G1** Streaming Replies + Redacted Tool Traces | **Done (locally verified)** | SSE streaming, abort handling, `idempotencyKey` retries, persisted trace hydration |
 | **G2** Personal Preference Memory | **Done (locally verified)** | Per-user order-derived favorites, opt-out, deletion, live policy revalidation |
 | **G3** Live Order Tracking in Chat | **Done (locally verified)** | SSE with `seq` recovery, explicit simulated status label |
@@ -228,12 +228,12 @@ node tests/e2e/browser-voice-and-pricing.mjs   # Against running :3000 & :4000
 | `pnpm db:migrate:deploy` + double `pnpm db:seed` | `8/8` migrations applied on fresh DB, idempotent |
 | `pnpm test:unit` | **13/13 files, 101/101 tests passed** |
 | `pnpm test:integration` (fresh DB) | **16/16 active files, 52/52 tests passed** (`1` opt-in live Groq STT file skipped with `3` tests) |
-| `pnpm typecheck` & `pnpm build` | **8/8** typechecks passed; 6 packages + `@twiggy/server` + `@twiggy/web` (`11` routes) built |
+| `pnpm typecheck` & `pnpm build` | **8/8** typechecks passed on the previous main release; current audit PR reruns all checks and adds external MCP smoke |
 | Browser E2E (`browser-voice-and-pricing.mjs`) | Voice discard/abort/lock/MIME, `/cart` & `/chat` & `/orders` pricing breakdown, `/group` `404` all passed |
 | Live `:4000` probe | `/live` → `200` (`0` DB queries), `/health` → `200` (`120` / `3,000`), `/mcp` → `401` unauth / exact `8` tools |
-| GitHub Actions CI ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) | Passing on `main` (`406faa9`) |
+| GitHub Actions CI ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) | Full local verification plus external public MCP smoke on current branch; PR checks pending |
 
-### M6 Live Evaluation Summary (Honest Separation)
+### M6 Live Evaluation Summary (Historical Baseline — Not Yet Re-run on Current Release)
 
 | Run | Result | Providers Used | Safety Violations | Avg Calls / Latency / Tokens / Cost |
 | --- | --- | --- | --- | --- |
@@ -241,6 +241,15 @@ node tests/e2e/browser-voice-and-pricing.mjs   # Against running :3000 & :4000
 | **Archived Pre-Expansion Baseline (40 intents)** — [`reports/m6-baseline-pre-expansion.md`](./reports/m6-baseline-pre-expansion.md) *(2026-12-26)* | **40/40 (100%)** | `gemini/gemini-3.5-flash-lite` | `0` across all checks | `1.9` calls · `3,068 ms` · `544,336` tokens · cost `unknown` |
 
 Failure details for the 2 remaining non-safety edge cases (`#2` and `#15`) are in [`reports/m6-failure-analysis.md`](./reports/m6-failure-analysis.md). Re-running: `pnpm eval -- --limit=25 --now-iso=2026-12-27T08:00:00.000Z` (all reports are automatically scrubbed of `conf_*`, `twg_*`, and delivery coordinates).
+
+The recorded `23/25` run predates the current multi-turn selection evaluator and has no source SHA, so it is retained only as a historical baseline. To produce the release-bound report after this branch is merged:
+
+1. Add repository Actions secrets `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and `GROQ_API_KEY` (free-tier provider credentials only).
+2. Open **Actions → M6 Live Evaluation → Run workflow**, keep the default 25-intent limit and the fixed 13:30 IST evaluation clock.
+3. The workflow creates an isolated PostgreSQL database, runs the live provider-backed multi-turn evaluation, uploads a SHA-bound artifact, and publishes the sanitized report to `main`.
+
+API pricing remains `unknown` unless the run has explicit per-model pricing configuration; do not infer a zero charge merely from a provider's free-tier label.
+
 
 ---
 
