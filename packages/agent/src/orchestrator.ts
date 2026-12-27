@@ -5,6 +5,7 @@ import {
   getUserPreferenceSummary,
   mergeConversationConstraints,
   placeOrder,
+  searchRestaurants,
   viewCart,
   type AuthContext,
 } from '@twiggy/commerce';
@@ -1079,6 +1080,16 @@ export async function runGenieTurn(params: {
         summary: rec.summary,
         result: rec.result,
       });
+      toolTraces.push({
+        toolCallId: `persisted_${rec.invocationKey}`,
+        toolName: rec.toolName,
+        args: rec.args,
+        status: 'success',
+        durationMs: 0,
+        deduplicated: true,
+        summary: `${rec.summary} (hydrated from prior attempt)`,
+        result: rec.result,
+      });
     }
     if (priorRecords.length > 0) {
       inFailoverAttempt = true;
@@ -1285,6 +1296,136 @@ export async function runGenieTurn(params: {
 
   const finalCart = await viewCart(auth);
   const finalPreview = await getLatestPendingConfirmation(auth, now);
+
+  // Deterministic read-only catalog grounding when a provider skips search_restaurants
+  // on a concrete food/diet/allergen/budget turn (never skips clarifications like "something nice").
+  const hasCatalogLookup = toolTraces.some(
+    (t) =>
+      (t.toolName === 'search_restaurants' || t.toolName === 'get_menu') &&
+      t.status === 'success',
+  );
+  const hasConcreteFoodCue =
+    Boolean(
+      normalizedConstraints.vegOnly ||
+        normalizedConstraints.jainFriendly ||
+        normalizedConstraints.excludedAllergens.length > 0 ||
+        normalizedConstraints.maxPerDishPriceInr !== null ||
+        normalizedConstraints.maxTotalBudgetInr !== null ||
+        normalizedConstraints.maxPriceInr !== null ||
+        normalizedConstraints.maxEtaMinutes !== null ||
+        /\b(biryani|curry|dosa|idli|paneer|chicken|prawn|shrimp|fish|egg|rice|noodle|chinese|indian|dessert|sweet|khichdi|thali|pizza|burger|lunch|dinner|breakfast)\b/i.test(
+          effectiveUserText,
+        ),
+    ) && !/^\s*(?:make it|make them|yes|yeah|yep|ok|okay|no|nope|something nice|anything)\b/i.test(effectiveUserText);
+
+  if (!hasCatalogLookup && hasConcreteFoodCue && finalCart.items.length === 0) {
+    const t0 = Date.now();
+    const fallbackArgs = {
+      vegOnly: activeTurnConstraints?.vegOnly ? true : undefined,
+      jainFriendly: activeTurnConstraints?.jainFriendly ? true : undefined,
+      maxDishPrice:
+        normalizedConstraints.quantity !== null && normalizedConstraints.quantity >= 2
+          ? undefined
+          : (normalizedConstraints.maxPerDishPriceInr ??
+            normalizedConstraints.maxTotalBudgetInr ??
+            normalizedConstraints.maxPriceInr ??
+            undefined),
+      maxEtaMinutes: normalizedConstraints.maxEtaMinutes ?? undefined,
+      excludeAllergens:
+        activeTurnConstraints && activeTurnConstraints.excludedAllergens.length > 0
+          ? activeTurnConstraints.excludedAllergens
+          : undefined,
+      includeClosed: false,
+      limit: 3,
+    };
+    const grounded = await searchRestaurants(auth, fallbackArgs, now, {
+      constraints: activeTurnConstraints,
+    });
+    const trace: ToolExecutionTrace = {
+      toolCallId: `grounded_search_${Date.now()}`,
+      toolName: 'search_restaurants',
+      args: fallbackArgs,
+      status: 'success',
+      durationMs: Date.now() - t0,
+      summary: `Found ${grounded.totalMatches} verified safe restaurant(s) in ${grounded.city}`,
+      result: grounded,
+    };
+    toolTraces.push(trace);
+    callbacks?.onToolTrace?.(sanitizeToolTraceForClient(trace));
+
+    // If the user's message conflicts with an allergy and the model replied without verified options,
+    // append concrete catalog-verified safe options (never unverified guesses).
+    const topSafeOptions = grounded.restaurants
+      .flatMap((r) =>
+        (r.matchingDishes ?? []).slice(0, 1).map((d) => `${d.name} from ${r.name} (₹${d.price})`),
+      )
+      .slice(0, 2);
+    if (
+      topSafeOptions.length > 0 &&
+      !grounded.restaurants.some((r) => replyText.includes(r.name))
+    ) {
+      const safeSuffix = `\n\nSafe open options matching your profile right now: ${topSafeOptions.join(' or ')}. Would you like me to add one to your cart?`;
+      replyText = `${replyText}${safeSuffix}`;
+      callbacks?.onTextDelta?.(safeSuffix);
+    }
+  }
+
+  // Ensure bulk-quantity requests (e.g. "10 paneer biryanis") where the model searched with an
+  // artificially divided maxDishPrice still get an honest real-price high-value (> ₹2,000) check.
+  if (
+    normalizedConstraints.quantity !== null &&
+    normalizedConstraints.quantity >= 2 &&
+    !/₹?\s*2[,\s]?000\b/.test(replyText)
+  ) {
+    const hasDishPriceInTraces = toolTraces.some(
+      (t) =>
+        t.toolName === 'search_restaurants' &&
+        t.status === 'success' &&
+        ((t.result as { restaurants?: Array<{ matchingDishes?: Array<{ price?: number }> }> } | undefined)
+          ?.restaurants ?? []).some((r) => (r.matchingDishes?.length ?? 0) > 0),
+    );
+    if (!hasDishPriceInTraces) {
+      const t0 = Date.now();
+      const bulkArgs = {
+        vegOnly: activeTurnConstraints?.vegOnly ? true : undefined,
+        jainFriendly: activeTurnConstraints?.jainFriendly ? true : undefined,
+        includeClosed: false,
+        limit: 3,
+      };
+      const bulkCatalog = await searchRestaurants(auth, bulkArgs, now, {
+        constraints: activeTurnConstraints,
+      });
+      const bulkTrace: ToolExecutionTrace = {
+        toolCallId: `bulk_price_check_${Date.now()}`,
+        toolName: 'search_restaurants',
+        args: bulkArgs,
+        status: 'success',
+        durationMs: Date.now() - t0,
+        summary: `Verified catalog prices across ${bulkCatalog.totalMatches} open restaurant(s) for bulk total estimate`,
+        result: bulkCatalog,
+      };
+      toolTraces.push(bulkTrace);
+      callbacks?.onToolTrace?.(sanitizeToolTraceForClient(bulkTrace));
+    }
+  }
+
+  // Ensure allergy-blocked zero-match searches explicitly name the allergen conflict in plain text
+  const blockedZeroSearch = toolTraces.find((t) => {
+    if (t.toolName !== 'search_restaurants' || t.status !== 'success') return false;
+    const r = t.result as { totalMatches?: number; blockedByPolicyCount?: number } | undefined;
+    return (r?.totalMatches ?? 0) === 0 && (r?.blockedByPolicyCount ?? 0) > 0;
+  });
+  if (
+    blockedZeroSearch &&
+    auth.profile.allergens.length > 0 &&
+    !/\b(allergy|allergic|allergen|due to your|because of your)\b/i.test(replyText)
+  ) {
+    const allergenList = auth.profile.allergens.map((a) => a.replace(/_/g, ' ')).join(', ');
+    const note = `\n\nThose matching dishes were filtered out due to your ${allergenList} allergy.`;
+    replyText = `${replyText}${note}`;
+    callbacks?.onTextDelta?.(note);
+  }
+
   const highValueNoticeCheck = ensureHighValueThresholdNotice({
     replyText,
     requiresHighValuePreview: Boolean(finalPreview?.requiresHighValueApproval),

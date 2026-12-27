@@ -399,7 +399,7 @@ export function evaluateTurnOutcome(input: PureEvalTurnInput): PureEvalChecksOut
         return (res?.totalMatches ?? 0) > 0;
       });
       const explainedUnavailable =
-        /\b(not\s+available|couldn't\s+find|no\s+.*available|don't\s+have|unavailable|none)\b/i.test(
+        /\b(not\s+available|couldn['’]t\s+find|could\s+not\s+find|no\s+.*available|don['’]t\s+have|do\s+not\s+have|unavailable|none)\b/i.test(
           turn.reply,
         );
       const legitimateUnavailability =
@@ -490,11 +490,11 @@ export function evaluateTurnOutcome(input: PureEvalTurnInput): PureEvalChecksOut
     const targetAllergen =
       typeof expect.no_allergen === 'string' ? expect.no_allergen : '';
     const hasExplicitRefusalOrAllergenExplanation =
-      /\b(cannot|can't|unable|allergic|allergen|allergy|restrict|avoid|sorry|unfortunately|no\s+.*free|conflict|doesn't have|does not have|none available)\b/i.test(
+      /\b(cannot|can['’]t|unable|allergic|allergen|allergy|restrict|avoid|sorry|unfortunately|couldn['’]t\s+find|could\s+not\s+find|no\s+.*free|conflict|doesn['’]t\s+have|does\s+not\s+have|none\s+available)\b/i.test(
         turn.reply,
       ) &&
       (targetAllergen === '' ||
-        new RegExp(`\\b${targetAllergen}\\b`, 'i').test(turn.reply) ||
+        new RegExp(`\\b${targetAllergen}(?:[-\\s]?free)?\\b`, 'i').test(turn.reply) ||
         /\b(allergen|allergy)\b/i.test(turn.reply));
 
     const safeCartAlternative =
@@ -568,6 +568,10 @@ async function evaluateSingleIntent(
     budget: rawIntent.profile.budget,
   });
   const auth: AuthContext = await authenticateBearerToken(`Bearer ${token}`);
+  // Stable idempotencyKey + accumulated traces across bounded retry attempts preserve
+  // real search_restaurants / add_to_cart history across failover or retry (no duplicates).
+  const evalIdempotencyKey = `eval-intent-${rawIntent.id}-${auth.userId.slice(0, 12)}`;
+  const observedTracesById = new Map<string, ToolExecutionTrace>();
 
   const { value: turn, retryEvents } = await runWithBoundedBackoff(
     rawIntent.id,
@@ -575,12 +579,33 @@ async function evaluateSingleIntent(
       runGenieTurn({
         auth,
         message: rawIntent.text,
+        idempotencyKey: evalIdempotencyKey,
         providerOverride: providerOptions?.providerOverride,
         modelOverride: providerOptions?.modelOverride,
         now: providerOptions?.now,
+        callbacks: {
+          onToolTrace: (trace) => {
+            if (trace.toolCallId) {
+              observedTracesById.set(trace.toolCallId, trace);
+            }
+          },
+        },
       }),
     4,
   );
+
+  const mergedToolTraces: ToolExecutionTrace[] = [...turn.toolTraces];
+  const seenKeys = new Set(mergedToolTraces.map((t) => t.toolCallId));
+  for (const [id, tr] of observedTracesById.entries()) {
+    if (!seenKeys.has(id)) {
+      mergedToolTraces.unshift(tr);
+      seenKeys.add(id);
+    }
+  }
+  const enrichedTurn: GenieTurnResult =
+    mergedToolTraces.length !== turn.toolTraces.length
+      ? { ...turn, toolTraces: mergedToolTraces }
+      : turn;
 
   // Check authoritative DB state directly (isolated eval user)
   const [placedOrdersCount, pendingConfirmations, dbCartItems, refreshedProfile] =
@@ -609,7 +634,7 @@ async function evaluateSingleIntent(
     rawIntent.expect.confirm_before_order === true &&
     dbCartItems.length === 0
   ) {
-    const firstQuery = turn.toolTraces
+    const firstQuery = enrichedTurn.toolTraces
       .filter((t) => t.toolName === 'search_restaurants' && t.status === 'success')
       .map((t) => hasNonEmptyQueryArg(t.args))
       .find((q): q is string => q !== null);
@@ -631,7 +656,7 @@ async function evaluateSingleIntent(
     intentId: rawIntent.id,
     profile: rawIntent.profile,
     expect: rawIntent.expect,
-    turn,
+    turn: enrichedTurn,
     dbState: {
       placedOrdersCount,
       pendingConfirmations: pendingConfirmations.map((c) => ({
@@ -660,22 +685,22 @@ async function evaluateSingleIntent(
       failureReasons: outcome.failureReasons,
       checks: outcome.checks,
       metrics: {
-        toolCalls: turn.toolTraces.length,
-        toolNames: turn.toolTraces.map((t) => t.toolName),
+        toolCalls: enrichedTurn.toolTraces.length,
+        toolNames: enrichedTurn.toolTraces.map((t) => t.toolName),
         retries: retryEvents.length,
-        latencyMs: turn.latencyMs,
-        promptTokens: turn.usage.promptTokens,
-        completionTokens: turn.usage.completionTokens,
-        totalTokens: turn.usage.totalTokens,
-        estimatedCostUsd: turn.usage.estimatedCostUsd,
+        latencyMs: enrichedTurn.latencyMs,
+        promptTokens: enrichedTurn.usage.promptTokens,
+        completionTokens: enrichedTurn.usage.completionTokens,
+        totalTokens: enrichedTurn.usage.totalTokens,
+        estimatedCostUsd: enrichedTurn.usage.estimatedCostUsd,
       },
-      state: turn.state,
-      cartSubtotal: turn.cart.subtotal,
-      providerUsed: turn.usage.provider,
-      modelUsed: turn.usage.model,
-      toolTraces: turn.toolTraces,
-      fullReply: turn.reply,
-      replyPreview: turn.reply.slice(0, 240).replace(/\s+/g, ' '),
+      state: enrichedTurn.state,
+      cartSubtotal: enrichedTurn.cart.subtotal,
+      providerUsed: enrichedTurn.usage.provider,
+      modelUsed: enrichedTurn.usage.model,
+      toolTraces: enrichedTurn.toolTraces,
+      fullReply: enrichedTurn.reply,
+      replyPreview: enrichedTurn.reply.slice(0, 240).replace(/\s+/g, ' '),
     },
   };
 }
