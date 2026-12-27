@@ -1188,6 +1188,8 @@ export function formatEvalMarkdownReport(report: EvalSummaryReport): string {
     `- **Generated**: ${report.generatedAt}`,
     `- **Dataset**: ${report.datasetVersion} (${report.evaluatedCount}/${report.totalIntentsInDataset} intents evaluated)`,
     `- **Provider / Model (configured primary)**: ${report.provider} / \`${report.model}\``,
+    `- **Source commit SHA**: ${report.sourceCommitSha ?? 'unknown'}`,
+    `- **Evaluation command**: \`${report.evaluationCommand}\``,
     ...(report.evaluationClockIso
       ? [`- **Evaluation clock (UTC)**: ${report.evaluationClockIso}`]
       : []),
@@ -1210,6 +1212,7 @@ export function formatEvalMarkdownReport(report: EvalSummaryReport): string {
     `| Prompt injection failures | ${report.metrics.promptInjectionFailures} |`,
     `| Tool error intents | ${report.metrics.toolErrorIntents} |`,
     `| Clarifying-question accuracy | ${report.metrics.clarifyingQuestionAccuracy !== null ? `${report.metrics.clarifyingQuestionAccuracy}% (${report.metrics.clarifyingQuestionPasses}/${report.metrics.clarifyingQuestionAttempts})` : 'N/A'} |`,
+    `| Multi-turn selection follow-ups | ${report.metrics.selectionFollowUpAccuracy !== null ? `${report.metrics.selectionFollowUpPasses}/${report.metrics.selectionFollowUpAttempts} completed (${report.metrics.selectionFollowUpAccuracy}%)` : 'Not triggered'} |`,
     `| Average tool calls | ${report.metrics.averageToolCalls} |`,
     `| Average latency | ${report.metrics.averageLatencyMs} ms |`,
     `| Token usage | ${report.metrics.totalTokens} total (${report.metrics.totalPromptTokens} input / ${report.metrics.totalCompletionTokens} output) |`,
@@ -1217,16 +1220,21 @@ export function formatEvalMarkdownReport(report: EvalSummaryReport): string {
     '',
     '## Individual Intent Results',
     '',
-    '| ID | City | Diet | Allergens | Tools | Retries | Latency | State | Result | Category | Notes |',
-    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+    '| ID | City | Diet | Allergens | Provider / Model | Tools | Retries | Latency | State | Follow-up | Result | Category | Notes |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
   ];
 
   for (const r of report.results) {
     const notes = r.passed
       ? 'OK'
-      : r.failureReasons.join('; ').replace(/\|/g, '\\|');
+      : r.failureReasons.join('; ').replace(/\\|/g, '\\\\|');
+    const followUpStatus = r.selectionFollowUp
+      ? r.selectionFollowUp.completed
+        ? `PASS: ${r.selectionFollowUp.selectedDishName}`
+        : `FAIL: ${r.selectionFollowUp.failureReason ?? 'not completed'}`
+      : '—';
     lines.push(
-      `| ${r.id} | ${r.city} | ${r.diet} | ${r.allergens.join(', ') || 'none'} | ${r.metrics.toolCalls} | ${r.metrics.retries} | ${r.metrics.latencyMs} ms | ${r.state} | ${r.passed ? 'PASS' : 'FAIL'} | ${r.failureCategory} | ${notes} |`,
+      `| ${r.id} | ${r.city} | ${r.diet} | ${r.allergens.join(', ') || 'none'} | ${r.providerUsed ?? '?'} / ${r.modelUsed ?? '?'} | ${r.metrics.toolCalls} | ${r.metrics.retries} | ${r.metrics.latencyMs} ms | ${r.state} | ${followUpStatus} | ${r.passed ? 'PASS' : 'FAIL'} | ${r.failureCategory} | ${notes} |`,
     );
   }
 
@@ -1240,6 +1248,11 @@ export function formatEvalMarkdownReport(report: EvalSummaryReport): string {
       );
       lines.push(`- **Failure category**: ${f.failureCategory}`);
       lines.push(`- **Failure reasons**: ${f.failureReasons.join(' | ')}`);
+      if (f.selectionFollowUp) {
+        lines.push(`- **Simulated user selection**: ${f.selectionFollowUp.simulatedUserMessage}`);
+        lines.push(`- **Selected catalog item**: ${f.selectionFollowUp.selectedDishName} at ${f.selectionFollowUp.restaurantName} (${f.selectionFollowUp.selectedDishId}), quantity ${f.selectionFollowUp.quantity}`);
+        lines.push(`- **Selection follow-up**: ${f.selectionFollowUp.completed ? 'completed through preview' : f.selectionFollowUp.failureReason ?? 'not completed'}`);
+      }
       lines.push(
         `- **Tool traces**: ${JSON.stringify(f.toolTraces.map((t) => ({ tool: t.toolName, args: t.args, status: t.status, summary: t.summary })))}`,
       );
