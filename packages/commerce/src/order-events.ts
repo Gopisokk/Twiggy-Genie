@@ -11,6 +11,15 @@ class OrderLifecycleEmitter extends EventEmitter {
     this.emit(`user:${event.userId}`, event.order);
     this.emit(`order:${event.order.orderId}`, event.order);
   }
+
+  emitLifecycleWakeup(): void {
+    this.emit('lifecycle:wakeup');
+  }
+
+  onLifecycleWakeup(listener: () => void): () => void {
+    this.on('lifecycle:wakeup', listener);
+    return () => this.off('lifecycle:wakeup', listener);
+  }
 }
 
 export const orderEvents = new OrderLifecycleEmitter();

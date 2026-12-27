@@ -172,6 +172,11 @@ export async function buildServer(): Promise<FastifyInstance> {
     };
   }
 
+  app.get('/live', async () => ({
+    status: 'ok',
+    service: 'twiggy-genie-server',
+  }));
+
   app.get('/health', healthHandler);
   app.get('/api/health', healthHandler);
 

@@ -97,25 +97,90 @@ export async function advanceOrderLifecycleTick(
 }
 
 export function startOrderLifecycleSimulator(): () => void {
-  const pollMs = Number(process.env.ORDER_SIM_POLL_MS ?? 3000);
-  const safePollMs = Number.isFinite(pollMs) && pollMs >= 500 ? pollMs : 3000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
+  let scheduling = false;
+  let scheduleAgain = false;
 
-  let running = false;
-  const timer = setInterval(() => {
-    if (running) {
+  const clearScheduledWakeup = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+
+  const scheduleNext = async (): Promise<void> => {
+    if (stopped) return;
+    if (scheduling) {
+      scheduleAgain = true;
       return;
     }
-    running = true;
-    void advanceOrderLifecycleTick()
-      .catch(() => {})
-      .finally(() => {
-        running = false;
-      });
-  }, safePollMs);
 
-  timer.unref?.();
+    scheduling = true;
+    try {
+      do {
+        scheduleAgain = false;
+        clearScheduledWakeup();
+
+        let nextOrder: { nextTransitionAt: Date | null } | null;
+        try {
+          nextOrder = await prisma.order.findFirst({
+            where: {
+              status: { in: ['PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY'] },
+              nextTransitionAt: { not: null },
+            },
+            orderBy: { nextTransitionAt: 'asc' },
+            select: { nextTransitionAt: true },
+          });
+        } catch {
+          if (scheduleAgain) continue;
+          // Retry temporary startup/database failures without polling while idle.
+          timer = setTimeout(() => {
+            timer = undefined;
+            void scheduleNext();
+          }, 15000);
+          timer.unref?.();
+          return;
+        }
+
+        // A new order may have arrived while the query was in flight. Re-read
+        // so we never miss an earlier wakeup.
+        if (scheduleAgain) continue;
+        if (stopped || !nextOrder?.nextTransitionAt) return;
+
+        const delayMs = Math.max(0, nextOrder.nextTransitionAt.getTime() - Date.now());
+        timer = setTimeout(() => {
+          timer = undefined;
+          void advanceOrderLifecycleTick()
+            .then(() => scheduleNext())
+            .catch(() => {
+              // Retry on transient database failures without polling while idle.
+              timer = setTimeout(() => {
+                timer = undefined;
+                void scheduleNext();
+              }, 15000);
+              timer.unref?.();
+            });
+        }, Math.min(delayMs, 2_147_000_000));
+        timer.unref?.();
+      } while (scheduleAgain && !stopped);
+    } finally {
+      scheduling = false;
+      if (scheduleAgain && !stopped) void scheduleNext();
+    }
+  };
+
+  const unsubscribe = orderEvents.onLifecycleWakeup(() => {
+    clearScheduledWakeup();
+    void scheduleNext();
+  });
+
+  // One startup lookup recovers orders that were active before a container restart.
+  void scheduleNext();
 
   return () => {
-    clearInterval(timer);
+    stopped = true;
+    unsubscribe();
+    clearScheduledWakeup();
   };
 }
