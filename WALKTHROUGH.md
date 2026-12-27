@@ -100,8 +100,8 @@ Group Ordering was intentionally retired in migration `20261227150000_remove_gro
    - On `/chat`, switch **Voice Locale** (`en-IN` / `hi-IN`), show editable transcript bar, and show friendly quota/fallback handling.
 5. **Minute 4:15–5:00 — Automated Tests, Security & CI**:
    ```bash
-   pnpm test        # 13 unit files (100 tests) + 15 integration files (50 tests, 1 opt-in skipped)
+   pnpm test        # 13 unit files (101 tests) + 15 integration files (50 tests, 1 opt-in skipped)
    pnpm typecheck
    pnpm build
    ```
-   Highlight `.github/workflows/ci.yml`, `reports/competition-readiness-audit.md`, and honest separation of the current `14/25 (56%)` multi-provider failover evaluation vs. the historical `40/40` pre-expansion Gemini baseline.
+   Highlight `.github/workflows/ci.yml`, `reports/competition-readiness-audit.md`, and honest separation of the current `23/25 (92%)` multi-provider failover evaluation vs. prior `14/25 (56%)` and the historical `40/40` pre-expansion Gemini baseline.

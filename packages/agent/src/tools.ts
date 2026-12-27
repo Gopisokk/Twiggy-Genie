@@ -681,7 +681,7 @@ export function createGenieTools(params: {
   return {
     search_restaurants: tool({
       description:
-        'Search restaurants and eligible dishes by city, cuisine, keyword, veg/jain compatibility, max price, min rating, max ETA, spice level, and excluded allergens.',
+        'Search restaurants and eligible dishes by city, cuisine, keyword, veg/jain compatibility, max price, min rating, max ETA, spice level, and excluded allergens. ALWAYS call this BEFORE replying to any request mentioning a dish, cuisine, diet, allergen, or budget (never suggest alternatives from memory). For bulk quantities (e.g., 10 dishes), do NOT divide profile budget by quantity into maxDishPrice.',
       inputSchema: SearchRestaurantsInputSchema,
       execute: async (args, { toolCallId }) =>
         executeLogged(

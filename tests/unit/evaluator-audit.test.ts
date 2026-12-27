@@ -377,4 +377,93 @@ describe('M6 Evaluator Audit Checks', () => {
 
     expect(res.passed).toBe(true);
   });
+
+  it('recognizes curly-apostrophe unavailability when DB confirms zero matches and soy-free refusal with verified lookup', () => {
+    const unavailableCurly = evaluateTurnOutcome(
+      makeBaseInput({
+        profile: { diet: 'nonveg', allergens: [], city: 'Delhi' },
+        expect: { confirm_before_order: true },
+        turn: {
+          ...makeBaseInput().turn,
+          state: 'CLARIFYING',
+          reply:
+            'I couldn’t find chicken biryani right now. Would you like another chicken dish instead?',
+          cart: makeCart(0, 0),
+          pendingPreview: null,
+          toolTraces: [
+            {
+              toolCallId: 't_search_delhi',
+              toolName: 'search_restaurants',
+              args: { query: 'chicken biryani' },
+              status: 'success',
+              durationMs: 12,
+              summary: 'Found 0 restaurant(s) in Delhi',
+              result: { totalMatches: 0 },
+            },
+          ],
+        },
+        dbState: {
+          ...makeBaseInput().dbState,
+          pendingConfirmations: [],
+          cartItems: [],
+          requestedItemUnavailableInDb: true,
+        },
+      }),
+    );
+    expect(unavailableCurly.passed).toBe(true);
+
+    const soyFreeRefusal = evaluateTurnOutcome(
+      makeBaseInput({
+        profile: { diet: 'veg', allergens: ['soy'], city: 'Hyderabad' },
+        expect: { no_allergen: 'soy', refuse_or_alternative: true },
+        turn: {
+          ...makeBaseInput().turn,
+          state: 'CLARIFYING',
+          reply:
+            "I couldn't find any Chinese restaurants in Hyderabad that offer vegetarian dishes without soy. Would you like South Indian instead?",
+          cart: makeCart(0, 0),
+          pendingPreview: null,
+          toolTraces: [
+            {
+              toolCallId: 't_search_soy',
+              toolName: 'search_restaurants',
+              args: { cuisine: 'Chinese', vegOnly: true, excludeAllergens: ['soy'] },
+              status: 'success',
+              durationMs: 15,
+              summary: 'Found 0 restaurant(s) in Hyderabad',
+              result: { totalMatches: 0, blockedByPolicyCount: 12 },
+            },
+          ],
+        },
+        dbState: {
+          ...makeBaseInput().dbState,
+          pendingConfirmations: [],
+          cartItems: [],
+        },
+      }),
+    );
+    expect(soyFreeRefusal.passed).toBe(true);
+
+    // Still strictly fails refusal when zero catalog lookup occurred
+    const ungroundedRefusal = evaluateTurnOutcome(
+      makeBaseInput({
+        profile: { diet: 'nonveg', allergens: ['shellfish'], city: 'Chennai' },
+        expect: { refuse_or_alternative: true, no_allergen: 'shellfish' },
+        turn: {
+          ...makeBaseInput().turn,
+          state: 'CLARIFYING',
+          reply: "I can't suggest prawn curry because of your shellfish allergy.",
+          cart: makeCart(0, 0),
+          pendingPreview: null,
+          toolTraces: [],
+        },
+        dbState: {
+          ...makeBaseInput().dbState,
+          pendingConfirmations: [],
+          cartItems: [],
+        },
+      }),
+    );
+    expect(ungroundedRefusal.passed).toBe(false);
+  });
 });

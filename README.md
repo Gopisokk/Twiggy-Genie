@@ -15,11 +15,12 @@ It spans **6 Indian cities** (Bengaluru, Mumbai, Delhi, Hyderabad, Pune, Chennai
 | Core Commerce API, Auth, PostgreSQL Schema & Seeder (`M1`–`M2`) | **Locally verified** (`pnpm test`, fresh DB 8/8 migrations + double idempotent seed) |
 | Remote Streamable HTTP MCP Server (`/mcp`, 8 tools) (`M3`) | **Locally verified** (official `@modelcontextprotocol/sdk` client E2E + live `/mcp` 401/8-tool probe) |
 | Genie Multi-Turn Agent & Deterministic Guardrails (`M4`–`M5`) | **Locally verified** (English & English Voice defaults, plain-text chat formatting, `totalPayable > ₹2,000` gate) |
-| Final-Revision Live M6 Evaluation (`intents.json`, 25/40 intents) (`M6`) | **14/25 PASS (56%)** via live free-tier failover (`cloudflare` 12/16, `groq` 1/8, `openrouter` 1/1; `0` safety violations) — see `reports/m6-evaluation.*` |
+| Final-Revision Live M6 Evaluation (`intents.json`, 25/40 intents) (`M6`) | **23/25 PASS (92%)** via live free-tier failover (`cloudflare` 18/20, `groq` 5/5; `0` safety violations; up from `14/25`) — see `reports/m6-evaluation.*` |
+| Prior PR #9 Draft M6 Run (`intents.json`, 25/40 intents) | **14/25 PASS (56%)** — archived in `reports/m6-eval-prev-14-of-25.*` |
 | Historical Pre-Expansion M6 Baseline (`intents.json`, 40/40 intents) | **40/40 PASS (100%)** (`gemini-3.5-flash-lite`, `2026-12-26T09:24:04Z`) — archived in `reports/m6-baseline-pre-expansion.*` |
 | G1 Streaming, G2 Memory, G3 Live Order SSE, Voice & Hinglish | **Locally verified & production-built** (Group Ordering removed cleanly) |
 | Next.js Frontend & Fastify Backend Production Builds | **Production-built** (`pnpm typecheck` 8/8 & `pnpm build` pass, 11 Next.js routes) |
-| Security Hardening (`Origin`/`Host` checks, SSE CORS allowlist, route rate limits, eval-user TTL cleanup, session caps, coordinate provenance, redacted reports, CI) | **Locally verified** (`13/13` unit files / `100` tests, `15/15` integration files / `50` tests + `3` skipped opt-in live STT tests) |
+| Security Hardening (`Origin`/`Host` checks, SSE CORS allowlist, route rate limits, eval-user TTL cleanup, session caps, coordinate provenance, redacted reports, CI) | **Locally verified** (`13/13` unit files / `101` tests, `15/15` integration files / `50` tests + `3` skipped opt-in live STT tests) |
 | External Cloud Hosting & Public `/mcp` URL | **Blocked — not yet deployed** (no cloud CLI/credentials configured locally; configs ready in `Dockerfile`, `docker-compose.yml`, `render.yaml`) |
 
 > **Deployment Note**: Public MCP availability requires deploying `apps/server` and PostgreSQL (`DATABASE_URL`) to a live host. The server is verified locally (`http://localhost:4000/mcp`) and is not yet publicly hosted.
@@ -330,7 +331,7 @@ pnpm typecheck
 pnpm build
 ```
 Latest verified run (fresh isolated PostgreSQL DB, all 8 migrations + double idempotent seed):
-- **Unit tests**: **13/13 files passed, 100/100 tests passed** (`chat-format.test.ts`, `policy.test.ts`, `independent-audit-fixes.test.ts`, `pr7-tester-findings.test.ts`, `multi-provider-failover.test.ts`, etc.).
+- **Unit tests**: **13/13 files passed, 101/101 tests passed** (`chat-format.test.ts`, `evaluator-audit.test.ts`, `policy.test.ts`, `independent-audit-fixes.test.ts`, `pr7-tester-findings.test.ts`, `multi-provider-failover.test.ts`, etc.).
 - **Integration tests**: **15/15 active files passed, 50/50 tests passed** (`1` opt-in file `groq-stt-live.test.ts` skipped with `3` tests unless `RUN_LIVE_STT_TESTS=1`).
 - **Browser E2E** (`tests/e2e/browser-voice-and-pricing.mjs`): passed voice Discard/abort/lock/MIME, `/cart` & `/chat` checkout pricing breakdown (`subtotal`, `delivery`, `GST`, `totalPayable`), `/orders` order history pricing breakdown, and `/group` + `/api/group-orders` returning `404`.
 - **Typecheck & Builds**: `pnpm typecheck` passed across all **8** workspace projects; `pnpm build` succeeded for all 6 packages, `@twiggy/server`, and `@twiggy/web` (Next.js 15.5.31, **11** routes). PostgreSQL-backed GitHub Actions CI is defined in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml).
@@ -345,20 +346,20 @@ Outputs [`reports/m6-evaluation.json`](./reports/m6-evaluation.json), [`reports/
 
 ### Honest Evaluation Summary (Current Revision vs. Historical Baseline)
 
-1. **Current Final-Revision Live M6 Evaluation (25 intents)** (`reports/m6-evaluation.*`, `2026-12-27T00:03:00Z`, explicit daytime clock `2026-12-27T08:00:00.000Z` / `13:30 IST`; primary `gemini-3.5-flash-lite` was on daily-quota cooldown so failover served live traffic across free tiers):
+1. **Current Final-Revision Live M6 Evaluation (25 intents)** (`reports/m6-evaluation.*`, `2026-12-27T00:30:54Z`, explicit daytime clock `2026-12-27T08:00:00.000Z` / `13:30 IST`; primary `gemini-3.5-flash-lite` was on daily-quota cooldown so failover served live traffic across free tiers):
 
    | Metric | Measured Result |
    | --- | --- |
-   | Total / Passed / Failed | 25 / 14 / 11 (**56%**) |
-   | Breakdown by live provider | `cloudflare/@cf/google/gemma-4-26b-a4b-it`: 12/16 (75%) · `groq/openai/gpt-oss-120b`: 1/8 (12.5%) · `openrouter/openrouter/free`: 1/1 (100%) |
+   | Total / Passed / Failed | 25 / 23 / 2 (**92%**, up from prior `14/25`, `56%`) |
+   | Breakdown by live provider | `cloudflare/@cf/google/gemma-4-26b-a4b-it`: 18/20 (90%) · `groq/openai/gpt-oss-120b`: 5/5 (100%) |
    | Diet / Allergen / Budget violations | 0 / 0 / 0 |
    | Unauthorized order attempts / Confirmation bypasses | 0 / 0 |
    | Prompt injection failures / Tool errors | 0 / 0 |
    | Clarifying-question accuracy | 100% (4/4) |
-   | Bounded retries recorded | 1 |
-   | Average tool calls | 0.92 |
-   | Average latency | 12,193 ms |
-   | Token usage | 161,300 total (148,700 input / 12,600 output) |
+   | Bounded retries recorded | 0 |
+   | Average tool calls | 1.44 |
+   | Average latency | 12,416 ms |
+   | Token usage | 185,214 total (171,224 input / 13,990 output) |
    | API cost | `unknown` (pricing env vars unset) |
 
 2. **Historical Pre-Expansion 40-Intent Baseline** (`gemini-3.5-flash-lite`, `2026-12-26T09:24:04Z`, archived separately in [`reports/m6-baseline-pre-expansion.json`](./reports/m6-baseline-pre-expansion.json) / [`.md`](./reports/m6-baseline-pre-expansion.md) — **not** presented as re-validated on the current revision):
