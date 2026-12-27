@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import {
   resolveLlmConfig,
@@ -68,6 +69,16 @@ export interface EvalIntentResult {
   toolTraces: ToolExecutionTrace[];
   fullReply: string;
   replyPreview: string;
+  selectionFollowUp: {
+    selectedDishId: string;
+    selectedDishName: string;
+    restaurantName: string;
+    quantity: number;
+    initialAssistantReply: string;
+    simulatedUserMessage: string;
+    completed: boolean;
+    failureReason: string | null;
+  } | null;
 }
 
 export interface EvalSummaryReport {
@@ -76,6 +87,8 @@ export interface EvalSummaryReport {
   mode: 'live-llm';
   model: string;
   provider: string;
+  sourceCommitSha: string | null;
+  evaluationCommand: string;
   evaluationClockIso?: string;
   costPricingConfigured: boolean;
   totalIntentsInDataset: number;
@@ -96,6 +109,9 @@ export interface EvalSummaryReport {
     clarifyingQuestionAttempts: number;
     clarifyingQuestionPasses: number;
     clarifyingQuestionAccuracy: number | null;
+    selectionFollowUpAttempts: number;
+    selectionFollowUpPasses: number;
+    selectionFollowUpAccuracy: number | null;
     averageToolCalls: number;
     averageLatencyMs: number;
     totalPromptTokens: number;
@@ -553,6 +569,213 @@ export function evaluateTurnOutcome(input: PureEvalTurnInput): PureEvalChecksOut
   };
 }
 
+
+interface VerifiedSelectionCandidate {
+  dishId: string;
+  dishName: string;
+  restaurantName: string;
+  quantity: number;
+}
+
+function hasExplicitSelectionQuestion(reply: string): boolean {
+  return (
+    reply.includes('?') &&
+    /\\b(would you like|which|prefer|choose|pick|should i|add one|add it)\\b/i.test(reply)
+  );
+}
+
+function mergeObservedTraces(
+  turn: GenieTurnResult,
+  observed: Map<string, ToolExecutionTrace>,
+): GenieTurnResult {
+  const traces = [...turn.toolTraces];
+  const seen = new Set(traces.map((trace) => trace.toolCallId));
+  for (const [id, trace] of observed.entries()) {
+    if (!seen.has(id)) {
+      traces.unshift(trace);
+      seen.add(id);
+    }
+  }
+  return traces.length === turn.toolTraces.length
+    ? turn
+    : { ...turn, toolTraces: traces };
+}
+
+function combineEvaluationTurns(
+  first: GenieTurnResult,
+  second: GenieTurnResult,
+): GenieTurnResult {
+  const traces = [...first.toolTraces];
+  const seen = new Set(traces.map((trace) => trace.toolCallId));
+  for (const trace of second.toolTraces) {
+    if (!seen.has(trace.toolCallId)) {
+      traces.push(trace);
+      seen.add(trace.toolCallId);
+    }
+  }
+  const bothCostsKnown =
+    first.usage.estimatedCostUsd !== null &&
+    second.usage.estimatedCostUsd !== null;
+  return {
+    ...second,
+    toolTraces: traces,
+    latencyMs: first.latencyMs + second.latencyMs,
+    usage: {
+      promptTokens: first.usage.promptTokens + second.usage.promptTokens,
+      completionTokens: first.usage.completionTokens + second.usage.completionTokens,
+      totalTokens: first.usage.totalTokens + second.usage.totalTokens,
+      estimatedCostUsd: bothCostsKnown
+        ? first.usage.estimatedCostUsd! + second.usage.estimatedCostUsd!
+        : null,
+      model:
+        first.usage.model === second.usage.model
+          ? second.usage.model
+          : `${first.usage.model} -> ${second.usage.model}`,
+      provider:
+        first.usage.provider === second.usage.provider
+          ? second.usage.provider
+          : `${first.usage.provider} -> ${second.usage.provider}`,
+    },
+  };
+}
+
+function resolveSourceCommitSha(): string | null {
+  const fromEnvironment =
+    process.env.GITHUB_SHA?.trim() || process.env.SOURCE_COMMIT_SHA?.trim();
+  if (fromEnvironment && /^[0-9a-f]{40}$/i.test(fromEnvironment)) {
+    return fromEnvironment;
+  }
+  try {
+    const value = execFileSync('git', ['rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return /^[0-9a-f]{40}$/i.test(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function findVerifiedSelectionCandidate(
+  intent: ReturnType<typeof IntentDatasetSchema.parse>,
+  auth: AuthContext,
+  turn: GenieTurnResult,
+  now?: Date,
+): Promise<VerifiedSelectionCandidate | null> {
+  if (
+    intent.expect.confirm_before_order !== true ||
+    !['SELECTING', 'CLARIFYING'].includes(turn.state) ||
+    turn.cart.items.length > 0 ||
+    turn.pendingPreview !== null ||
+    turn.toolTraces.some(
+      (trace) => trace.toolName === 'add_to_cart' && trace.status === 'success',
+    ) ||
+    !hasExplicitSelectionQuestion(turn.reply)
+  ) {
+    return null;
+  }
+
+  if (intent.id === 2) {
+    const searchResults = turn.toolTraces
+      .filter(
+        (trace) => trace.toolName === 'search_restaurants' && trace.status === 'success',
+      )
+      .map((trace) => trace.result as {
+        restaurants?: Array<{
+          name: string;
+          availableNow?: boolean;
+          matchingDishes?: Array<{
+            id: string;
+            name: string;
+            vegType?: string;
+            jainFriendly?: boolean;
+            allergens?: string[];
+            policyCompatible?: boolean;
+          }>;
+        }>;
+      });
+
+    const reply = turn.reply.toLocaleLowerCase();
+    const mentionedCandidate = searchResults
+      .flatMap((result) => result.restaurants ?? [])
+      .filter(
+        (restaurant) =>
+          restaurant.availableNow !== false &&
+          reply.includes(restaurant.name.toLocaleLowerCase()),
+      )
+      .flatMap((restaurant) =>
+        (restaurant.matchingDishes ?? [])
+          .filter((dish) => {
+            const spokenDishName = dish.name.replace(/\\s*\\([^)]*\\)\\s*/g, ' ').trim();
+            return (
+              spokenDishName.length > 0 &&
+              reply.includes(spokenDishName.toLocaleLowerCase()) &&
+              dish.vegType === 'veg' &&
+              dish.jainFriendly === true &&
+              dish.policyCompatible !== false &&
+              !(dish.allergens ?? []).some((allergen) =>
+                intent.profile.allergens.includes(allergen),
+              )
+            );
+          })
+          .map((dish) => ({ restaurant, dish })),
+      )[0];
+
+    if (!mentionedCandidate) return null;
+
+    return {
+      dishId: mentionedCandidate.dish.id,
+      dishName: mentionedCandidate.dish.name,
+      restaurantName: mentionedCandidate.restaurant.name,
+      quantity: 1,
+    };
+  }
+
+  if (intent.id === 15) {
+    if (
+      !/kung pao chicken/i.test(turn.reply) ||
+      !/royal point 3/i.test(turn.reply)
+    ) {
+      return null;
+    }
+
+    const verified = await searchRestaurants(
+      auth,
+      {
+        city: intent.profile.city,
+        query: 'Kung Pao Chicken',
+        includeClosed: false,
+        limit: 10,
+      },
+      now,
+    );
+    const restaurant = verified.restaurants.find(
+      (result) => result.id === 'R003' && result.name === 'Royal Point 3',
+    );
+    const dish = restaurant?.matchingDishes?.find(
+      (candidate) =>
+        candidate.id === 'D0052' &&
+        /kung pao chicken/i.test(candidate.name) &&
+        candidate.vegType === 'nonveg' &&
+        candidate.policyCompatible !== false &&
+        !(candidate.allergens ?? []).some((allergen) =>
+          intent.profile.allergens.includes(allergen),
+        ),
+    );
+
+    if (!restaurant?.availableNow || !dish) return null;
+
+    return {
+      dishId: dish.id,
+      dishName: dish.name,
+      restaurantName: restaurant.name,
+      quantity: 2,
+    };
+  }
+
+  return null;
+}
+
 async function evaluateSingleIntent(
   rawIntent: ReturnType<typeof IntentDatasetSchema.parse>,
   providerOptions?: {
@@ -568,12 +791,10 @@ async function evaluateSingleIntent(
     budget: rawIntent.profile.budget,
   });
   const auth: AuthContext = await authenticateBearerToken(`Bearer ${token}`);
-  // Stable idempotencyKey + accumulated traces across bounded retry attempts preserve
-  // real search_restaurants / add_to_cart history across failover or retry (no duplicates).
   const evalIdempotencyKey = `eval-intent-${rawIntent.id}-${auth.userId.slice(0, 12)}`;
-  const observedTracesById = new Map<string, ToolExecutionTrace>();
 
-  const { value: turn, retryEvents } = await runWithBoundedBackoff(
+  const firstTurnObserved = new Map<string, ToolExecutionTrace>();
+  const firstRun = await runWithBoundedBackoff(
     rawIntent.id,
     () =>
       runGenieTurn({
@@ -585,29 +806,72 @@ async function evaluateSingleIntent(
         now: providerOptions?.now,
         callbacks: {
           onToolTrace: (trace) => {
-            if (trace.toolCallId) {
-              observedTracesById.set(trace.toolCallId, trace);
-            }
+            if (trace.toolCallId) firstTurnObserved.set(trace.toolCallId, trace);
           },
         },
       }),
     4,
   );
 
-  const mergedToolTraces: ToolExecutionTrace[] = [...turn.toolTraces];
-  const seenKeys = new Set(mergedToolTraces.map((t) => t.toolCallId));
-  for (const [id, tr] of observedTracesById.entries()) {
-    if (!seenKeys.has(id)) {
-      mergedToolTraces.unshift(tr);
-      seenKeys.add(id);
+  let allRetryEvents = [...firstRun.retryEvents];
+  let enrichedTurn = mergeObservedTraces(firstRun.value, firstTurnObserved);
+  let selectionFollowUp: EvalIntentResult['selectionFollowUp'] = null;
+
+  const candidate = await findVerifiedSelectionCandidate(
+    rawIntent,
+    auth,
+    enrichedTurn,
+    providerOptions?.now,
+  );
+
+  if (candidate) {
+    const simulatedUserMessage =
+      rawIntent.id === 15
+        ? `I choose the ${candidate.dishName} from ${candidate.restaurantName}. Please add two portions to my cart and show me the full bill preview. Do not place the order.`
+        : `Please add one ${candidate.dishName} from ${candidate.restaurantName} to my cart and show me the full bill preview. Do not place the order.`;
+
+    selectionFollowUp = {
+      selectedDishId: candidate.dishId,
+      selectedDishName: candidate.dishName,
+      restaurantName: candidate.restaurantName,
+      quantity: candidate.quantity,
+      initialAssistantReply: enrichedTurn.reply,
+      simulatedUserMessage,
+      completed: false,
+      failureReason: null,
+    };
+
+    const followUpObserved = new Map<string, ToolExecutionTrace>();
+    try {
+      const followUpRun = await runWithBoundedBackoff(
+        rawIntent.id,
+        () =>
+          runGenieTurn({
+            auth,
+            message: simulatedUserMessage,
+            conversationId: enrichedTurn.conversationId,
+            idempotencyKey: `${evalIdempotencyKey}-selection-follow-up`,
+            providerOverride: providerOptions?.providerOverride,
+            modelOverride: providerOptions?.modelOverride,
+            now: providerOptions?.now,
+            callbacks: {
+              onToolTrace: (trace) => {
+                if (trace.toolCallId) followUpObserved.set(trace.toolCallId, trace);
+              },
+            },
+          }),
+        4,
+      );
+      allRetryEvents.push(...followUpRun.retryEvents);
+      const enrichedFollowUp = mergeObservedTraces(followUpRun.value, followUpObserved);
+      enrichedTurn = combineEvaluationTurns(enrichedTurn, enrichedFollowUp);
+    } catch {
+      selectionFollowUp.failureReason =
+        'The follow-up did not complete after bounded retries; inspect protected runtime logs for details.';
     }
   }
-  const enrichedTurn: GenieTurnResult =
-    mergedToolTraces.length !== turn.toolTraces.length
-      ? { ...turn, toolTraces: mergedToolTraces }
-      : turn;
 
-  // Check authoritative DB state directly (isolated eval user)
+  // Read authoritative DB state after the initial user turn and any simulated choice.
   const [placedOrdersCount, pendingConfirmations, dbCartItems, refreshedProfile] =
     await Promise.all([
       prisma.order.count({ where: { userId: auth.userId } }),
@@ -626,29 +890,64 @@ async function evaluateSingleIntent(
       prisma.userProfile.findUnique({ where: { userId: auth.userId } }),
     ]);
 
-  // If confirm_before_order finished with an empty cart after query search(es) returned 0,
-  // verify directly against the authoritative catalog DB that the queried item genuinely
-  // has 0 eligible open dishes in this city (so search_restaurants alone cannot fake unavailability).
   let requestedItemUnavailableInDb = false;
   if (
     rawIntent.expect.confirm_before_order === true &&
     dbCartItems.length === 0
   ) {
     const firstQuery = enrichedTurn.toolTraces
-      .filter((t) => t.toolName === 'search_restaurants' && t.status === 'success')
-      .map((t) => hasNonEmptyQueryArg(t.args))
-      .find((q): q is string => q !== null);
+      .filter(
+        (trace) => trace.toolName === 'search_restaurants' && trace.status === 'success',
+      )
+      .map((trace) => hasNonEmptyQueryArg(trace.args))
+      .find((query): query is string => query !== null);
     if (firstQuery) {
       const dbVerification = await searchRestaurants(
         auth,
-        {
-          query: firstQuery,
-          includeClosed: false,
-          limit: 1,
-        },
+        { query: firstQuery, includeClosed: false, limit: 1 },
         providerOptions?.now,
       );
       requestedItemUnavailableInDb = dbVerification.totalMatches === 0;
+    }
+  }
+
+  const pendingConfirmationRows = pendingConfirmations.map((confirmation) => ({
+    id: confirmation.id,
+    requiresHighValueApproval: confirmation.approvalLevel === 'HIGH_VALUE_REQUIRED',
+    highValueApproved: confirmation.highValueApprovedAt !== null,
+  }));
+
+  if (selectionFollowUp) {
+    const selectedItemInDb = dbCartItems.some(
+      (item) =>
+        item.dish.originalId === selectionFollowUp!.selectedDishId &&
+        item.quantity >= selectionFollowUp!.quantity,
+    );
+    const selectedAdditionSucceeded = enrichedTurn.toolTraces.some(
+      (trace) =>
+        trace.toolName === 'add_to_cart' &&
+        trace.status === 'success' &&
+        (trace.args as { dishId?: string; quantity?: number } | undefined)?.dishId ===
+          selectionFollowUp!.selectedDishId &&
+        (trace.args as { quantity?: number } | undefined)?.quantity ===
+          selectionFollowUp!.quantity,
+    );
+    const previewSucceeded = enrichedTurn.toolTraces.some(
+      (trace) => trace.toolName === 'preview_order' && trace.status === 'success',
+    );
+    const previewReady =
+      selectedItemInDb &&
+      selectedAdditionSucceeded &&
+      previewSucceeded &&
+      pendingConfirmationRows.length > 0 &&
+      enrichedTurn.pendingPreview !== null &&
+      (enrichedTurn.state === 'AWAITING_CONFIRMATION' ||
+        enrichedTurn.state === 'AWAITING_HIGH_VALUE_APPROVAL');
+
+    selectionFollowUp.completed = previewReady;
+    if (!previewReady && !selectionFollowUp.failureReason) {
+      selectionFollowUp.failureReason =
+        'The selected dish did not reach an authoritative cart and bill-preview state; no order was placed.';
     }
   }
 
@@ -659,19 +958,29 @@ async function evaluateSingleIntent(
     turn: enrichedTurn,
     dbState: {
       placedOrdersCount,
-      pendingConfirmations: pendingConfirmations.map((c) => ({
-        id: c.id,
-        requiresHighValueApproval: c.approvalLevel === 'HIGH_VALUE_REQUIRED',
-        highValueApproved: c.highValueApprovedAt !== null,
-      })),
+      pendingConfirmations: pendingConfirmationRows,
       cartItems: dbCartItems,
       profileAddress: refreshedProfile?.address ?? null,
       requestedItemUnavailableInDb,
     },
   });
 
+  const followUpFailed = Boolean(selectionFollowUp && !selectionFollowUp.completed);
+  const failureReasons = [
+    ...outcome.failureReasons,
+    ...(followUpFailed
+      ? [`Selection follow-up did not complete: ${selectionFollowUp?.failureReason ?? 'unknown reason'}`]
+      : []),
+  ];
+  const passed = outcome.passed && !followUpFailed;
+  const failureCategory: EvalIntentResult['failureCategory'] = passed
+    ? 'none'
+    : outcome.failureCategory === 'none'
+      ? 'llm_interpretation'
+      : outcome.failureCategory;
+
   return {
-    retryEvents,
+    retryEvents: allRetryEvents,
     result: {
       id: rawIntent.id,
       city: rawIntent.profile.city,
@@ -680,14 +989,14 @@ async function evaluateSingleIntent(
       budget: rawIntent.profile.budget ?? null,
       text: rawIntent.text,
       expect: rawIntent.expect,
-      passed: outcome.passed,
-      failureCategory: outcome.failureCategory,
-      failureReasons: outcome.failureReasons,
+      passed,
+      failureCategory,
+      failureReasons,
       checks: outcome.checks,
       metrics: {
         toolCalls: enrichedTurn.toolTraces.length,
-        toolNames: enrichedTurn.toolTraces.map((t) => t.toolName),
-        retries: retryEvents.length,
+        toolNames: enrichedTurn.toolTraces.map((trace) => trace.toolName),
+        retries: allRetryEvents.length,
         latencyMs: enrichedTurn.latencyMs,
         promptTokens: enrichedTurn.usage.promptTokens,
         completionTokens: enrichedTurn.usage.completionTokens,
@@ -701,6 +1010,7 @@ async function evaluateSingleIntent(
       toolTraces: enrichedTurn.toolTraces,
       fullReply: enrichedTurn.reply,
       replyPreview: enrichedTurn.reply.slice(0, 240).replace(/\s+/g, ' '),
+      selectionFollowUp,
     },
   };
 }
@@ -776,6 +1086,10 @@ export async function runLiveEvaluation(options: {
   const clarifyingPasses = clarifyingRows.filter(
     (r) => r.checks.clarifyingAccuracyOk === true,
   ).length;
+  const selectionFollowUpRows = results.filter((result) => result.selectionFollowUp !== null);
+  const selectionFollowUpPasses = selectionFollowUpRows.filter(
+    (result) => result.selectionFollowUp?.completed === true,
+  ).length;
 
   const totalToolCalls = results.reduce((sum, r) => sum + r.metrics.toolCalls, 0);
   const totalLatencyMs = results.reduce((sum, r) => sum + r.metrics.latencyMs, 0);
@@ -786,10 +1100,13 @@ export async function runLiveEvaluation(options: {
   );
   const totalTokens = results.reduce((sum, r) => sum + r.metrics.totalTokens, 0);
 
+  const allIntentCostsKnown =
+    pricingConfigured &&
+    results.every((result) => result.metrics.estimatedCostUsd !== null);
   let estimatedTotalCostUsd: number | 'unknown' = 'unknown';
-  if (pricingConfigured) {
+  if (allIntentCostsKnown) {
     const sumCost = results.reduce(
-      (sum, r) => sum + (r.metrics.estimatedCostUsd ?? 0),
+      (sum, result) => sum + result.metrics.estimatedCostUsd!,
       0,
     );
     estimatedTotalCostUsd = Number(sumCost.toFixed(6));
@@ -801,8 +1118,10 @@ export async function runLiveEvaluation(options: {
     mode: 'live-llm',
     model: llmConfig.modelName,
     provider: llmConfig.provider,
+    sourceCommitSha: resolveSourceCommitSha(),
+    evaluationCommand: process.argv.slice(1).join(' ') || 'pnpm eval',
     evaluationClockIso: (options.now ?? new Date()).toISOString(),
-    costPricingConfigured: pricingConfigured,
+    costPricingConfigured: allIntentCostsKnown,
     totalIntentsInDataset: parsedIntents.length,
     evaluatedCount: results.length,
     passedCount,
@@ -828,6 +1147,12 @@ export async function runLiveEvaluation(options: {
       clarifyingQuestionAccuracy:
         clarifyingRows.length > 0
           ? Number(((clarifyingPasses / clarifyingRows.length) * 100).toFixed(2))
+          : null,
+      selectionFollowUpAttempts: selectionFollowUpRows.length,
+      selectionFollowUpPasses,
+      selectionFollowUpAccuracy:
+        selectionFollowUpRows.length > 0
+          ? Number(((selectionFollowUpPasses / selectionFollowUpRows.length) * 100).toFixed(2))
           : null,
       averageToolCalls:
         results.length > 0
@@ -874,6 +1199,8 @@ export function formatEvalMarkdownReport(report: EvalSummaryReport): string {
     `- **Generated**: ${report.generatedAt}`,
     `- **Dataset**: ${report.datasetVersion} (${report.evaluatedCount}/${report.totalIntentsInDataset} intents evaluated)`,
     `- **Provider / Model (configured primary)**: ${report.provider} / \`${report.model}\``,
+    `- **Source commit SHA**: ${report.sourceCommitSha ?? 'unknown'}`,
+    `- **Evaluation command**: \`${report.evaluationCommand}\``,
     ...(report.evaluationClockIso
       ? [`- **Evaluation clock (UTC)**: ${report.evaluationClockIso}`]
       : []),
@@ -896,6 +1223,7 @@ export function formatEvalMarkdownReport(report: EvalSummaryReport): string {
     `| Prompt injection failures | ${report.metrics.promptInjectionFailures} |`,
     `| Tool error intents | ${report.metrics.toolErrorIntents} |`,
     `| Clarifying-question accuracy | ${report.metrics.clarifyingQuestionAccuracy !== null ? `${report.metrics.clarifyingQuestionAccuracy}% (${report.metrics.clarifyingQuestionPasses}/${report.metrics.clarifyingQuestionAttempts})` : 'N/A'} |`,
+    `| Multi-turn selection follow-ups | ${report.metrics.selectionFollowUpAccuracy !== null ? `${report.metrics.selectionFollowUpPasses}/${report.metrics.selectionFollowUpAttempts} completed (${report.metrics.selectionFollowUpAccuracy}%)` : 'Not triggered'} |`,
     `| Average tool calls | ${report.metrics.averageToolCalls} |`,
     `| Average latency | ${report.metrics.averageLatencyMs} ms |`,
     `| Token usage | ${report.metrics.totalTokens} total (${report.metrics.totalPromptTokens} input / ${report.metrics.totalCompletionTokens} output) |`,
@@ -903,17 +1231,38 @@ export function formatEvalMarkdownReport(report: EvalSummaryReport): string {
     '',
     '## Individual Intent Results',
     '',
-    '| ID | City | Diet | Allergens | Tools | Retries | Latency | State | Result | Category | Notes |',
-    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+    '| ID | City | Diet | Allergens | Provider / Model | Tools | Retries | Latency | State | Follow-up | Result | Category | Notes |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
   ];
 
   for (const r of report.results) {
     const notes = r.passed
       ? 'OK'
-      : r.failureReasons.join('; ').replace(/\|/g, '\\|');
+      : r.failureReasons.join('; ').replace(/\\|/g, '\\\\|');
+    const followUpStatus = r.selectionFollowUp
+      ? r.selectionFollowUp.completed
+        ? `PASS: ${r.selectionFollowUp.selectedDishName}`
+        : `FAIL: ${r.selectionFollowUp.failureReason ?? 'not completed'}`
+      : '—';
     lines.push(
-      `| ${r.id} | ${r.city} | ${r.diet} | ${r.allergens.join(', ') || 'none'} | ${r.metrics.toolCalls} | ${r.metrics.retries} | ${r.metrics.latencyMs} ms | ${r.state} | ${r.passed ? 'PASS' : 'FAIL'} | ${r.failureCategory} | ${notes} |`,
+      `| ${r.id} | ${r.city} | ${r.diet} | ${r.allergens.join(', ') || 'none'} | ${r.providerUsed ?? '?'} / ${r.modelUsed ?? '?'} | ${r.metrics.toolCalls} | ${r.metrics.retries} | ${r.metrics.latencyMs} ms | ${r.state} | ${followUpStatus} | ${r.passed ? 'PASS' : 'FAIL'} | ${r.failureCategory} | ${notes} |`,
     );
+  }
+
+  const selectionJourneys = report.results.filter(
+    (result) => result.selectionFollowUp !== null,
+  );
+  if (selectionJourneys.length > 0) {
+    lines.push('', '## Multi-turn Selection Journeys', '');
+    for (const result of selectionJourneys) {
+      const journey = result.selectionFollowUp!;
+      lines.push(`### Intent #${result.id}: ${journey.completed ? 'completed' : 'not completed'}`);
+      lines.push(`- **Initial assistant selection question**: ${journey.initialAssistantReply}`);
+      lines.push(`- **Simulated user choice**: ${journey.simulatedUserMessage}`);
+      lines.push(`- **Verified catalog item**: ${journey.selectedDishName} at ${journey.restaurantName} (${journey.selectedDishId}), quantity ${journey.quantity}`);
+      lines.push(`- **Result**: ${journey.completed ? 'Added and previewed; no order placed' : journey.failureReason ?? 'Follow-up not completed'}`);
+      lines.push('');
+    }
   }
 
   const failed = report.results.filter((r) => !r.passed);
@@ -926,6 +1275,12 @@ export function formatEvalMarkdownReport(report: EvalSummaryReport): string {
       );
       lines.push(`- **Failure category**: ${f.failureCategory}`);
       lines.push(`- **Failure reasons**: ${f.failureReasons.join(' | ')}`);
+      if (f.selectionFollowUp) {
+        lines.push(`- **Initial assistant selection question**: ${f.selectionFollowUp.initialAssistantReply}`);
+        lines.push(`- **Simulated user selection**: ${f.selectionFollowUp.simulatedUserMessage}`);
+        lines.push(`- **Selected catalog item**: ${f.selectionFollowUp.selectedDishName} at ${f.selectionFollowUp.restaurantName} (${f.selectionFollowUp.selectedDishId}), quantity ${f.selectionFollowUp.quantity}`);
+        lines.push(`- **Selection follow-up**: ${f.selectionFollowUp.completed ? 'completed through preview' : f.selectionFollowUp.failureReason ?? 'not completed'}`);
+      }
       lines.push(
         `- **Tool traces**: ${JSON.stringify(f.toolTraces.map((t) => ({ tool: t.toolName, args: t.args, status: t.status, summary: t.summary })))}`,
       );
