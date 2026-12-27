@@ -26,6 +26,21 @@ async function main() {
     `Validation passed: ${report.restaurantsCount} restaurants, ${report.dishesCount} dishes, ${report.intentsCount} intents across cities [${report.cities.join(', ')}].`,
   );
 
+  const [existingRestaurantCount, existingDishCount] = await Promise.all([
+    prisma.restaurant.count(),
+    prisma.dish.count(),
+  ]);
+
+  if (
+    existingRestaurantCount === report.restaurantsCount &&
+    existingDishCount === report.dishesCount
+  ) {
+    console.log(
+      `Catalogue already seeded: ${existingRestaurantCount} restaurants and ${existingDishCount} dishes. Skipping idempotent seed.`,
+    );
+    return;
+  }
+
   const rawRestaurants = JSON.parse(
     readFileSync(resolve(datasetDir, 'restaurants.json'), 'utf-8'),
   ) as unknown[];

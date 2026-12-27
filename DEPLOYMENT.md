@@ -39,10 +39,10 @@ Render Free              ──▶ Neon Free PostgreSQL (pooled DATABASE_URL at 
 ## 2. Render Free Backend + `/mcp`
 
 ### Dashboard Settings (or Blueprint via `render.yaml`)
-- **Service Type**: Web Service (`runtime: docker`)
+- **Service Type**: Web Service (`runtime: docker`, `region: singapore`)
 - **Plan**: `Free` (`plan: free`)
 - **Branch**: `main`
-- **Dockerfile Path**: `./Dockerfile`
+- **Dockerfile Path**: `./Dockerfile` *(runs `prisma migrate deploy`, idempotent skip-if-seeded `pnpm db:seed`, then starts `apps/server/dist/index.js`)*
 - **Health Check Path**: `/live` *(do **not** use `/health` here, or Render probes will keep Neon awake continuously)*
 - **Instances**: `1` (required for in-memory `Mcp-Session-Id` affinity)
 
@@ -58,8 +58,8 @@ Render Free              ──▶ Neon Free PostgreSQL (pooled DATABASE_URL at 
 | `CORS_ORIGIN` | `https://<your-vercel-app>.vercel.app` | Exact frontend origin (no `*`) |
 | `ALLOWED_HOSTS` | `<your-render-service>.onrender.com` | Trusted Host header allowlist for `/mcp` |
 | `PUBLIC_SERVER_URL` | `https://<your-render-service>.onrender.com` | Public backend base URL |
-| `LLM_PROVIDER` | `gemini` | Primary provider ID |
-| `LLM_PROVIDER_ORDER` | `gemini,groq,cloudflare,sambanova,openrouter` | Free-tier failover sequence |
+| `LLM_PROVIDER` | `cloudflare` | Default primary in `render.yaml` (`gemini` also supported when `GEMINI_API_KEY` is set) |
+| `LLM_PROVIDER_ORDER` | `cloudflare,groq` | Default free-tier sequence in `render.yaml` (expandable with `gemini,sambanova,openrouter`) |
 | `LLM_QUOTA_STORE` | `postgres` | Persists cooldowns in Neon, never local disk |
 | `LLM_ALLOW_EPHEMERAL_QUOTA_STORE` | `false` | Disallows ephemeral filesystem fallback |
 | `LLM_DAILY_QUOTA_COOLDOWN_SECONDS` | `21600` | 6h conservative fallback cooldown |

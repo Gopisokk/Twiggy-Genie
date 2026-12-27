@@ -845,6 +845,7 @@ export async function placeOrder(
       },
     });
     orderEvents.emitOrderUpdate({ userId: auth.userId, order: formatted });
+    orderEvents.emitLifecycleWakeup();
     void recomputeOrderDerivedPreferences(auth.userId).catch(() => {});
   };
   if (options.tx && options.afterCommit) {
@@ -861,6 +862,7 @@ export async function placeOrder(
       },
     });
     orderEvents.emitOrderUpdate({ userId: auth.userId, order: formatted });
+    orderEvents.emitLifecycleWakeup();
     void recomputeOrderDerivedPreferences(auth.userId).catch(() => {});
   }
   return formatted;

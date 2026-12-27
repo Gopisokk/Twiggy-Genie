@@ -164,7 +164,7 @@ npx @modelcontextprotocol/inspector
 | --- | --- | --- |
 | `/api/eval/token` | `POST` | Required contract: creates isolated eval user and returns `{ "token" }` |
 | `/mcp` | `POST`, `GET`, `DELETE` | Streamable HTTP MCP server (Bearer required; per-user `Mcp-Session-Id` isolation) |
-| `/live` (`/api/live`) | `GET` | Lightweight liveness probe (**zero** PostgreSQL queries; for Render Free & UptimeRobot) |
+| `/live` | `GET` | Lightweight liveness probe (**zero** PostgreSQL queries; for Render Free & UptimeRobot) |
 | `/health` (`/api/health`) | `GET` | Readiness check verifying PostgreSQL + seeded catalog (`120` / `3,000`) |
 | `/api/auth/*`, `/api/profile` | `GET`/`POST`/`PUT`/`PATCH` | Register, login, logout (revoke), session check, profile/diet/allergen updates |
 | `/api/restaurants`, `/api/cart/*`, `/api/orders/*`, `/api/confirmations/:id/approve-high-value` | `GET`/`POST`/`PATCH`/`DELETE` | Shared commerce API, checkout preview, high-value approval, order tracking & cancel |
@@ -246,7 +246,7 @@ Failure details for the 2 remaining non-safety edge cases (`#2` and `#15`) are i
 
 Deployment is configured for **\$0 free tiers only** (no paid fallbacks or billing setup):
 - **Neon Free** PostgreSQL (pooled `DATABASE_URL` + direct `DIRECT_URL`)
-- **Render Free** Docker Web Service ([`render.yaml`](./render.yaml), `plan: free`, `healthCheckPath: /live`)
+- **Render Free** Docker Web Service ([`render.yaml`](./render.yaml), `region: singapore`, `plan: free`, `healthCheckPath: /live`, auto-runs idempotent `db:seed` on startup via [`Dockerfile`](./Dockerfile))
 - **Vercel Hobby** Next.js monorepo ([`apps/web/vercel.json`](./apps/web/vercel.json))
 - **UptimeRobot Free** HTTP GET `/live` every 5 min (keeps Render warm without waking Neon)
 

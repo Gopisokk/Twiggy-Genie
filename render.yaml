@@ -2,10 +2,10 @@ services:
   - type: web
     name: twiggy-genie-server
     runtime: docker
+    region: singapore
     plan: free
     dockerfilePath: ./Dockerfile
     healthCheckPath: /live
-    autoDeploy: true
     envVars:
       - key: NODE_ENV
         value: production
@@ -13,30 +13,14 @@ services:
         value: "4000"
       - key: HOST
         value: 0.0.0.0
-      # Neon pooled runtime connection (?sslmode=require&pgbouncer=true)
       - key: DATABASE_URL
         sync: false
-      # Neon direct non-pooled connection for Prisma migrations (?sslmode=require)
       - key: DIRECT_URL
         sync: false
       - key: CORS_ORIGIN
         sync: false
-      - key: ALLOWED_HOSTS
-        sync: false
-      - key: PUBLIC_SERVER_URL
-        sync: false
       - key: LLM_PROVIDER
-        value: gemini
-      - key: LLM_PROVIDER_ORDER
-        value: gemini,groq,cloudflare,sambanova,openrouter
-      - key: LLM_QUOTA_STORE
-        value: postgres
-      - key: LLM_ALLOW_EPHEMERAL_QUOTA_STORE
-        value: "false"
-      - key: LLM_DAILY_QUOTA_COOLDOWN_SECONDS
-        value: "21600"
-      - key: GEMINI_API_KEY
-        sync: false
+        value: cloudflare
       - key: GEMINI_MODEL
         value: gemini-3.5-flash-lite
       - key: GROQ_API_KEY
@@ -49,18 +33,20 @@ services:
         sync: false
       - key: CLOUDFLARE_MODEL
         value: "@cf/google/gemma-4-26b-a4b-it"
-      - key: SAMBANOVA_API_KEY
-        sync: false
       - key: SAMBANOVA_MODEL
         value: gpt-oss-120b
-      - key: OPENROUTER_API_KEY
-        sync: false
       - key: OPENROUTER_MODEL
         value: openrouter/free
       - key: STT_PROVIDER
         value: groq
       - key: STT_MODEL
         value: whisper-large-v3-turbo
+      - key: LLM_PROVIDER_ORDER
+        value: cloudflare,groq
+      - key: LLM_QUOTA_STORE
+        value: postgres
+      - key: LLM_DAILY_QUOTA_COOLDOWN_SECONDS
+        value: "21600"
       - key: AUTH_TOKEN_TTL_HOURS
         value: "72"
       - key: CONFIRMATION_TTL_SECONDS
@@ -71,15 +57,6 @@ services:
         value: "30"
       - key: EVAL_USER_TTL_HOURS
         value: "24"
-      # Run eval cleanup every 6h to minimize Neon Free compute wakeups while idle
-      - key: EVAL_CLEANUP_INTERVAL_MS
-        value: "21600000"
-      - key: MCP_SESSION_IDLE_TTL_MS
-        value: "1800000"
-      - key: MCP_MAX_SESSIONS
-        value: "200"
-      - key: MCP_MAX_SESSIONS_PER_USER
-        value: "10"
       - key: DELIVERY_SPEED_KMH
         value: "24"
       - key: DISPATCH_OVERHEAD_MINUTES
