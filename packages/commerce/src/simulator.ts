@@ -122,14 +122,26 @@ export function startOrderLifecycleSimulator(): () => void {
         scheduleAgain = false;
         clearScheduledWakeup();
 
-        const nextOrder = await prisma.order.findFirst({
-          where: {
-            status: { in: ['PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY'] },
-            nextTransitionAt: { not: null },
-          },
-          orderBy: { nextTransitionAt: 'asc' },
-          select: { nextTransitionAt: true },
-        });
+        let nextOrder: { nextTransitionAt: Date | null } | null;
+        try {
+          nextOrder = await prisma.order.findFirst({
+            where: {
+              status: { in: ['PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY'] },
+              nextTransitionAt: { not: null },
+            },
+            orderBy: { nextTransitionAt: 'asc' },
+            select: { nextTransitionAt: true },
+          });
+        } catch {
+          if (scheduleAgain) continue;
+          // Retry temporary startup/database failures without polling while idle.
+          timer = setTimeout(() => {
+            timer = undefined;
+            void scheduleNext();
+          }, 15000);
+          timer.unref?.();
+          return;
+        }
 
         // A new order may have arrived while the query was in flight. Re-read
         // so we never miss an earlier wakeup.
