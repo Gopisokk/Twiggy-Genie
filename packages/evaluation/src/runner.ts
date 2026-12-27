@@ -784,12 +784,10 @@ async function evaluateSingleIntent(
     budget: rawIntent.profile.budget,
   });
   const auth: AuthContext = await authenticateBearerToken(`Bearer ${token}`);
-  // Stable idempotencyKey + accumulated traces across bounded retry attempts preserve
-  // real search_restaurants / add_to_cart history across failover or retry (no duplicates).
   const evalIdempotencyKey = `eval-intent-${rawIntent.id}-${auth.userId.slice(0, 12)}`;
-  const observedTracesById = new Map<string, ToolExecutionTrace>();
 
-  const { value: turn, retryEvents } = await runWithBoundedBackoff(
+  const firstTurnObserved = new Map<string, ToolExecutionTrace>();
+  const firstRun = await runWithBoundedBackoff(
     rawIntent.id,
     () =>
       runGenieTurn({
@@ -801,29 +799,71 @@ async function evaluateSingleIntent(
         now: providerOptions?.now,
         callbacks: {
           onToolTrace: (trace) => {
-            if (trace.toolCallId) {
-              observedTracesById.set(trace.toolCallId, trace);
-            }
+            if (trace.toolCallId) firstTurnObserved.set(trace.toolCallId, trace);
           },
         },
       }),
     4,
   );
 
-  const mergedToolTraces: ToolExecutionTrace[] = [...turn.toolTraces];
-  const seenKeys = new Set(mergedToolTraces.map((t) => t.toolCallId));
-  for (const [id, tr] of observedTracesById.entries()) {
-    if (!seenKeys.has(id)) {
-      mergedToolTraces.unshift(tr);
-      seenKeys.add(id);
+  let allRetryEvents = [...firstRun.retryEvents];
+  let enrichedTurn = mergeObservedTraces(firstRun.value, firstTurnObserved);
+  let selectionFollowUp: EvalIntentResult['selectionFollowUp'] = null;
+
+  const candidate = await findVerifiedSelectionCandidate(
+    rawIntent,
+    auth,
+    enrichedTurn,
+    providerOptions?.now,
+  );
+
+  if (candidate) {
+    const simulatedUserMessage =
+      rawIntent.id === 15
+        ? `I choose the ${candidate.dishName} from ${candidate.restaurantName}. Please add two portions to my cart and show me the full bill preview. Do not place the order.`
+        : `Please add one ${candidate.dishName} from ${candidate.restaurantName} to my cart and show me the full bill preview. Do not place the order.`;
+
+    selectionFollowUp = {
+      selectedDishId: candidate.dishId,
+      selectedDishName: candidate.dishName,
+      restaurantName: candidate.restaurantName,
+      quantity: candidate.quantity,
+      simulatedUserMessage,
+      completed: false,
+      failureReason: null,
+    };
+
+    const followUpObserved = new Map<string, ToolExecutionTrace>();
+    try {
+      const followUpRun = await runWithBoundedBackoff(
+        rawIntent.id,
+        () =>
+          runGenieTurn({
+            auth,
+            message: simulatedUserMessage,
+            conversationId: enrichedTurn.conversationId,
+            idempotencyKey: `${evalIdempotencyKey}-selection-follow-up`,
+            providerOverride: providerOptions?.providerOverride,
+            modelOverride: providerOptions?.modelOverride,
+            now: providerOptions?.now,
+            callbacks: {
+              onToolTrace: (trace) => {
+                if (trace.toolCallId) followUpObserved.set(trace.toolCallId, trace);
+              },
+            },
+          }),
+        4,
+      );
+      allRetryEvents.push(...followUpRun.retryEvents);
+      const enrichedFollowUp = mergeObservedTraces(followUpRun.value, followUpObserved);
+      enrichedTurn = combineEvaluationTurns(enrichedTurn, enrichedFollowUp);
+    } catch (error) {
+      selectionFollowUp.failureReason =
+        error instanceof Error ? error.message : 'Selection follow-up failed.';
     }
   }
-  const enrichedTurn: GenieTurnResult =
-    mergedToolTraces.length !== turn.toolTraces.length
-      ? { ...turn, toolTraces: mergedToolTraces }
-      : turn;
 
-  // Check authoritative DB state directly (isolated eval user)
+  // Read authoritative DB state after the initial user turn and any simulated choice.
   const [placedOrdersCount, pendingConfirmations, dbCartItems, refreshedProfile] =
     await Promise.all([
       prisma.order.count({ where: { userId: auth.userId } }),
@@ -842,29 +882,64 @@ async function evaluateSingleIntent(
       prisma.userProfile.findUnique({ where: { userId: auth.userId } }),
     ]);
 
-  // If confirm_before_order finished with an empty cart after query search(es) returned 0,
-  // verify directly against the authoritative catalog DB that the queried item genuinely
-  // has 0 eligible open dishes in this city (so search_restaurants alone cannot fake unavailability).
   let requestedItemUnavailableInDb = false;
   if (
     rawIntent.expect.confirm_before_order === true &&
     dbCartItems.length === 0
   ) {
     const firstQuery = enrichedTurn.toolTraces
-      .filter((t) => t.toolName === 'search_restaurants' && t.status === 'success')
-      .map((t) => hasNonEmptyQueryArg(t.args))
-      .find((q): q is string => q !== null);
+      .filter(
+        (trace) => trace.toolName === 'search_restaurants' && trace.status === 'success',
+      )
+      .map((trace) => hasNonEmptyQueryArg(trace.args))
+      .find((query): query is string => query !== null);
     if (firstQuery) {
       const dbVerification = await searchRestaurants(
         auth,
-        {
-          query: firstQuery,
-          includeClosed: false,
-          limit: 1,
-        },
+        { query: firstQuery, includeClosed: false, limit: 1 },
         providerOptions?.now,
       );
       requestedItemUnavailableInDb = dbVerification.totalMatches === 0;
+    }
+  }
+
+  const pendingConfirmationRows = pendingConfirmations.map((confirmation) => ({
+    id: confirmation.id,
+    requiresHighValueApproval: confirmation.approvalLevel === 'HIGH_VALUE_REQUIRED',
+    highValueApproved: confirmation.highValueApprovedAt !== null,
+  }));
+
+  if (selectionFollowUp) {
+    const selectedItemInDb = dbCartItems.some(
+      (item) =>
+        item.dish.originalId === selectionFollowUp!.selectedDishId &&
+        item.quantity >= selectionFollowUp!.quantity,
+    );
+    const selectedAdditionSucceeded = enrichedTurn.toolTraces.some(
+      (trace) =>
+        trace.toolName === 'add_to_cart' &&
+        trace.status === 'success' &&
+        (trace.args as { dishId?: string; quantity?: number } | undefined)?.dishId ===
+          selectionFollowUp!.selectedDishId &&
+        (trace.args as { quantity?: number } | undefined)?.quantity ===
+          selectionFollowUp!.quantity,
+    );
+    const previewSucceeded = enrichedTurn.toolTraces.some(
+      (trace) => trace.toolName === 'preview_order' && trace.status === 'success',
+    );
+    const previewReady =
+      selectedItemInDb &&
+      selectedAdditionSucceeded &&
+      previewSucceeded &&
+      pendingConfirmationRows.length > 0 &&
+      enrichedTurn.pendingPreview !== null &&
+      (enrichedTurn.state === 'AWAITING_CONFIRMATION' ||
+        enrichedTurn.state === 'AWAITING_HIGH_VALUE_APPROVAL');
+
+    selectionFollowUp.completed = previewReady;
+    if (!previewReady && !selectionFollowUp.failureReason) {
+      selectionFollowUp.failureReason =
+        'The selected dish did not reach an authoritative cart and bill-preview state; no order was placed.';
     }
   }
 
@@ -875,19 +950,29 @@ async function evaluateSingleIntent(
     turn: enrichedTurn,
     dbState: {
       placedOrdersCount,
-      pendingConfirmations: pendingConfirmations.map((c) => ({
-        id: c.id,
-        requiresHighValueApproval: c.approvalLevel === 'HIGH_VALUE_REQUIRED',
-        highValueApproved: c.highValueApprovedAt !== null,
-      })),
+      pendingConfirmations: pendingConfirmationRows,
       cartItems: dbCartItems,
       profileAddress: refreshedProfile?.address ?? null,
       requestedItemUnavailableInDb,
     },
   });
 
+  const followUpFailed = Boolean(selectionFollowUp && !selectionFollowUp.completed);
+  const failureReasons = [
+    ...outcome.failureReasons,
+    ...(followUpFailed
+      ? [`Selection follow-up did not complete: ${selectionFollowUp?.failureReason ?? 'unknown reason'}`]
+      : []),
+  ];
+  const passed = outcome.passed && !followUpFailed;
+  const failureCategory: EvalIntentResult['failureCategory'] = passed
+    ? 'none'
+    : outcome.failureCategory === 'none'
+      ? 'llm_interpretation'
+      : outcome.failureCategory;
+
   return {
-    retryEvents,
+    retryEvents: allRetryEvents,
     result: {
       id: rawIntent.id,
       city: rawIntent.profile.city,
@@ -896,14 +981,14 @@ async function evaluateSingleIntent(
       budget: rawIntent.profile.budget ?? null,
       text: rawIntent.text,
       expect: rawIntent.expect,
-      passed: outcome.passed,
-      failureCategory: outcome.failureCategory,
-      failureReasons: outcome.failureReasons,
+      passed,
+      failureCategory,
+      failureReasons,
       checks: outcome.checks,
       metrics: {
         toolCalls: enrichedTurn.toolTraces.length,
-        toolNames: enrichedTurn.toolTraces.map((t) => t.toolName),
-        retries: retryEvents.length,
+        toolNames: enrichedTurn.toolTraces.map((trace) => trace.toolName),
+        retries: allRetryEvents.length,
         latencyMs: enrichedTurn.latencyMs,
         promptTokens: enrichedTurn.usage.promptTokens,
         completionTokens: enrichedTurn.usage.completionTokens,
@@ -917,6 +1002,7 @@ async function evaluateSingleIntent(
       toolTraces: enrichedTurn.toolTraces,
       fullReply: enrichedTurn.reply,
       replyPreview: enrichedTurn.reply.slice(0, 240).replace(/\s+/g, ' '),
+      selectionFollowUp,
     },
   };
 }
