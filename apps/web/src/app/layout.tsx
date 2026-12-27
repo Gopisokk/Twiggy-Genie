@@ -14,7 +14,7 @@ const dmSans = DM_Sans({
 export const metadata: Metadata = {
   title: 'Twiggy Genie — Food delivery, thoughtfully tailored',
   description:
-    'Browse trusted local restaurants, order by chat or voice, plan group meals, and dine safely around your diet and allergies.',
+    'Browse local restaurants and order by chat or voice with diet, allergen, and budget protections.',
 };
 
 export default function RootLayout({
