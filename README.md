@@ -225,7 +225,7 @@ node tests/e2e/browser-voice-and-pricing.mjs   # Against running :3000 & :4000
 | `pnpm validate-dataset` | `120` restaurants, `3,000` dishes, `40` intents, `0` issues |
 | `pnpm db:migrate:deploy` + double `pnpm db:seed` | `8/8` migrations applied on fresh DB, idempotent |
 | `pnpm test:unit` | **13/13 files, 101/101 tests passed** |
-| `pnpm test:integration` (fresh DB) | **16/16 active files, 53/53 tests passed** (`1` opt-in live Groq STT file skipped with `3` tests) |
+| `pnpm test:integration` (fresh DB) | **16/16 active files, 52/52 tests passed** (`1` opt-in live Groq STT file skipped with `3` tests) |
 | `pnpm typecheck` & `pnpm build` | **8/8** typechecks passed; 6 packages + `@twiggy/server` + `@twiggy/web` (`11` routes) built |
 | Browser E2E (`browser-voice-and-pricing.mjs`) | Voice discard/abort/lock/MIME, `/cart` & `/chat` & `/orders` pricing breakdown, `/group` `404` all passed |
 | Live `:4000` probe | `/live` → `200` (`0` DB queries), `/health` → `200` (`120` / `3,000`), `/mcp` → `401` unauth / exact `8` tools |
@@ -261,7 +261,7 @@ Built by **Gopisokk** with **Google Antigravity** (Gemini coding agents). Full l
 | Area | How AI Agents Assisted | Verification / Human Gate |
 | --- | --- | --- |
 | Scaffolding & Full-Stack Features | Monorepo wiring, Prisma schema/migrations, Fastify routes, MCP server, Next.js UI redesign, free LLM failover | Typecheck (`8/8`), production builds, Chrome CDP visual/E2E audits |
-| Security & Deterministic Logic | Argon2id auth, diet/allergen/budget engine, `FOR UPDATE` confirmation locks, injection fencing, event-driven simulator | Unit (`101/101`) & fresh-DB integration (`53/53`) suites |
+| Security & Deterministic Logic | Argon2id auth, diet/allergen/budget engine, `FOR UPDATE` confirmation locks, injection fencing, event-driven simulator | Unit (`101/101`) & fresh-DB integration (`52/52`) suites |
 | Evaluation & Real Bug Fixes | Diagnosed `P2034` concurrency races, MCP `-32602` schema mismatch, `@ai-sdk/openai` `.chat()`, curly-apostrophe regex, failover trace loss, bulk `maxDishPrice` blind spot, idle timer race | Re-ran suites & live M6 eval (`14/25 → 23/25`); all historical runs separated honestly |
 | Oversight & Ownership | — | Repository owner directed architecture, reviewed PRs #1–#10, configured `.env` secrets locally, and controls deployment |
 
