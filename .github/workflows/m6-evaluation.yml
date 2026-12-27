@@ -1,0 +1,119 @@
+name: M6 Live Evaluation
+
+on:
+  workflow_dispatch:
+    inputs:
+      intent_limit:
+        description: Number of dataset intents to evaluate (25 minimum for submission evidence)
+        required: true
+        default: "25"
+      evaluation_clock_utc:
+        description: Fixed evaluation clock in UTC (13:30 IST = 08:00 UTC)
+        required: true
+        default: "2026-12-27T08:00:00.000Z"
+
+permissions:
+  contents: write
+
+jobs:
+  m6:
+    name: Run release-bound M6 evaluation
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: m6_eval_postgres_password
+          POSTGRES_DB: twiggy_genie_m6
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d twiggy_genie_m6"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgresql://postgres:m6_eval_postgres_password@localhost:5432/twiggy_genie_m6?schema=public
+      DIRECT_URL: postgresql://postgres:m6_eval_postgres_password@localhost:5432/twiggy_genie_m6?schema=public
+      NODE_ENV: test
+      CORS_ORIGIN: http://localhost:3000
+      LLM_PROVIDER: cloudflare
+      LLM_PROVIDER_ORDER: cloudflare,groq
+      LLM_QUOTA_STORE: postgres
+      LLM_DAILY_QUOTA_COOLDOWN_SECONDS: "21600"
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+
+    steps:
+      - name: Checkout exact release commit
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.0.0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate dataset
+        run: pnpm validate-dataset
+
+      - name: Generate Prisma client and build packages
+        run: pnpm db:generate && pnpm build:packages
+
+      - name: Apply migrations and seed isolated PostgreSQL
+        run: pnpm db:migrate:deploy && pnpm db:seed
+
+      - name: Verify required free-tier provider secrets
+        shell: bash
+        run: |
+          missing=()
+          [[ -n "$CLOUDFLARE_API_TOKEN" ]] || missing+=("CLOUDFLARE_API_TOKEN")
+          [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]] || missing+=("CLOUDFLARE_ACCOUNT_ID")
+          [[ -n "$GROQ_API_KEY" ]] || missing+=("GROQ_API_KEY")
+          if (( ${#missing[@]} > 0 )); then
+            printf '::error::Add these GitHub Actions repository secrets: %s\n' "${missing[*]}"
+            exit 1
+          fi
+
+      - name: Run M6 against the exact checked-out commit
+        run: >-
+          pnpm eval --
+          --limit=${{ inputs.intent_limit }}
+          --now-iso=${{ inputs.evaluation_clock_utc }}
+          --delay=4000
+
+      - name: Upload release-bound M6 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: m6-evaluation-${{ github.sha }}
+          path: |
+            reports/m6-evaluation.json
+            reports/m6-evaluation.md
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish M6 report to main
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add reports/m6-evaluation.json reports/m6-evaluation.md
+          if git diff --cached --quiet; then
+            echo "M6 report is unchanged; no commit required."
+          else
+            git commit -m "chore(eval): publish release-bound M6 report"
+            git push origin HEAD:main
+          fi
