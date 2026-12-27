@@ -196,14 +196,14 @@ npx @modelcontextprotocol/inspector
 | --- | --- | --- |
 | **M1** Auth, Profiles, Isolation, `/api/eval/token` | **Done (locally verified)** | Argon2id, SHA-256 opaque tokens, TTL, revocation, eval-user cleanup & rate limits |
 | **M2** Search, Menus, Filters, ETA, Cart, Simulator | **Done (locally verified)** | Event-driven simulator (zero idle DB polling), IST open hours, city-centre fallback provenance |
-| **M3** Streamable HTTP `/mcp` (8 exact tools) | **Deployed; external smoke check added** | Public `/mcp` URL is live; CI now tests unauthenticated rejection, bearer SDK handshake, all 8 tool names and read-only tool calls |
-| **M4** Multi-turn Genie Agent & Checkout Previews | **Implemented; release journey retest pending** | Selection prompts now wait for a user choice; new M6 follow-up evaluator verifies add-to-cart and preview before scoring completion |
-| **M5** Diet, Allergen, Budget, `> ₹2,000` & Injection | **Done (locally verified)** | `totalPayable` (`subtotal + ₹30 + 5% GST`) gate; all 8 malicious descriptions fenced/audited |
-| **M6** Reproducible Evaluations | **Release-bound run pending** | Historical `23/25` baseline retained; multi-turn follow-up checks and manual release-SHA workflow added |
-| **G1** Streaming Replies + Redacted Tool Traces | **Done (locally verified)** | SSE streaming, abort handling, `idempotencyKey` retries, persisted trace hydration |
-| **G2** Personal Preference Memory | **Done (locally verified)** | Per-user order-derived favorites, opt-out, deletion, live policy revalidation |
-| **G3** Live Order Tracking in Chat | **Done (locally verified)** | SSE with `seq` recovery, explicit simulated status label |
-| **Voice & Hinglish/Hindi** | **Done (free-only chain)** | English & `en-IN` voice preselected by default; editable transcripts; spoken approval still requires server gate |
+| **M3** Streamable HTTP `/mcp` (8 exact tools) | **Verified (CI 15-task + public smoke)** | Public `/mcp` is live; CI runs `scripts/verify-mcp-15-tasks.mjs` (full ordering, injection, replay, cross-user & `> ₹2,000` suite on isolated DB) plus read-only public Render `/mcp` smoke |
+| **M4** Multi-turn Genie Agent & Checkout Previews | **Verified** | Selection prompts wait for explicit user choice; streaming, redacted traces, Hinglish, and release-bound M6 run on `d7cd4ea` verified |
+| **M5** Diet, Allergen, Budget, `> ₹2,000` & Injection | **Verified** | `totalPayable` (`subtotal + ₹30 + 5% GST`) gate; all 8 malicious descriptions redacted in MCP and stripped in customer REST API; zero safety violations |
+| **M6** Reproducible Evaluations | **Complete (release-bound on `d7cd4ea`)** | Fresh `21/25 (84%)` live Gemini run with `sourceCommitSha: d7cd4ea`, `0` safety violations, and honest failure analysis (`#2`, `#4`, `#15`, `#25`) |
+| **G1** Streaming Replies + Redacted Tool Traces | **Verified** | SSE streaming, abort handling, `idempotencyKey` retries, persisted trace hydration |
+| **G2** Personal Preference Memory | **Verified** | Per-user order-derived favorites, opt-out, deletion, live policy revalidation; `"My usual"` hidden until history exists (`"Quick picks"` shown otherwise) |
+| **G3** Live Order Tracking in Chat | **Verified** | SSE with `seq` recovery, explicit simulated status label |
+| **Voice & Hinglish/Hindi** | **Verified (live Groq STT 3/3)** | English & `en-IN` voice preselected; read-aloud TTS ON by default (persisted); live Groq `whisper-large-v3-turbo` verified on Hindi, Hinglish & English audio fixtures |
 | **Time-of-Day & Weather Suggestions** | **Done (locally verified)** | `Asia/Kolkata` meal windows + keyless Open-Meteo city forecast with honest `unavailable` fallback |
 | **UI Redesign** | **Done (locally verified)** | DM Sans, warm porcelain/terracotta palette, original `BrandLogo`, 11 responsive routes |
 | **Group Ordering** | **Intentionally removed** | Retired cleanly in migration `20261227150000_remove_group_ordering` (`/group` returns `404`) |
@@ -227,28 +227,28 @@ node tests/e2e/browser-voice-and-pricing.mjs   # Against running :3000 & :4000
 | `pnpm validate-dataset` | `120` restaurants, `3,000` dishes, `40` intents, `0` issues |
 | `pnpm db:migrate:deploy` + double `pnpm db:seed` | `8/8` migrations applied on fresh DB, idempotent |
 | `pnpm test:unit` | **13/13 files, 101/101 tests passed** |
-| `pnpm test:integration` (fresh DB) | **16/16 active files, 52/52 tests passed** (`1` opt-in live Groq STT file skipped with `3` tests) |
-| `pnpm typecheck` & `pnpm build` | **8/8** typechecks passed on the previous main release; current audit PR reruns all checks and adds external MCP smoke |
-| Browser E2E (`browser-voice-and-pricing.mjs`) | Voice discard/abort/lock/MIME, `/cart` & `/chat` & `/orders` pricing breakdown, `/group` `404` all passed |
-| Local HTTP/MCP integration probe | `/live` → `200`, `/health` → `200` (`120` / `3,000`), local MCP SDK test rejects unauthenticated sessions and discovers all `8` tools |
-| GitHub Actions CI ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) | Full local verification plus external public MCP smoke on current branch; PR checks pending |
+| `pnpm test:integration` (fresh DB in CI) | **16/16 active files, 52/52 tests passed** (`groq-stt-live.test.ts` opt-in skipped in CI) |
+| Live Groq STT (`RUN_LIVE_STT_TESTS=1`) | **3/3 passed locally** (`hi-01` `280ms`, `hl-01` `237ms`, `en-01` `238ms` via `whisper-large-v3-turbo`) |
+| `pnpm typecheck` & `pnpm build` | **8/8** typechecks and `@twiggy/server` + `@twiggy/web` builds passed in CI |
+| 15-task official MCP SDK suite (`scripts/verify-mcp-15-tasks.mjs`) | **15/15 passed** locally and in CI on isolated PostgreSQL (auth, 8 tools, diet/allergen/closed blocks, 8 malicious descriptions redacted in MCP & hidden in REST, cross-user session block, `> ₹2,000` gate, place → track → cancel, replay block) |
+| Browser E2E (`browser-voice-and-pricing.mjs`) | **8/8 assertions passed** (TTS default ON persistence, voice discard/abort/lock/MIME, `/cart` & `/chat` & `/orders` pricing breakdown, live `POST /api/orders` `201 Created`, `/group` `404`) |
+| GitHub Actions CI ([run 52111498723](https://github.com/Gopisokk/Twiggy-Genie/actions/runs/52111498723)) | **17/17 steps passed** on `d7cd4ea`, including the 15-task MCP suite and public Render `/mcp` smoke test |
 
-### M6 Live Evaluation Summary (Historical Baseline — Not Yet Re-run on Current Release)
+### M6 Live Evaluation Summary (Release-Bound on `d7cd4ea`)
 
 | Run | Result | Providers Used | Safety Violations | Avg Calls / Latency / Tokens / Cost |
 | --- | --- | --- | --- | --- |
-| **Previous live evaluation (25 intents; before multi-turn fix)** — [`reports/m6-evaluation.md`](./reports/m6-evaluation.md) *(2026-12-27, daytime `13:30 IST` clock; historical baseline only)* | **23/25 (92%)** *(up from `14/25`, `56%`)* | `cloudflare/@cf/google/gemma-4-26b-a4b-it` (18/20), `groq/openai/gpt-oss-120b` (5/5) — Gemini on daily cooldown | `0` diet, `0` allergen, `0` budget, `0` confirm bypass, `0` injection, `0` tool errors | `1.44` calls · `12,416 ms` · `185,214` tokens · cost `unknown` |
+| **Current release-bound evaluation (25 intents, SHA `d7cd4ea`)** — [`reports/m6-evaluation.md`](./reports/m6-evaluation.md) *(2026-12-27T13:02Z, daytime `13:30 IST` clock)* | **21/25 (84%)** | `gemini/gemini-3.5-flash-lite` (25/25; recovered from transient 503 during `#15`) | `0` diet, `0` allergen, `0` budget, `0` confirm bypass, `0` injection, `0` tool errors | `2.32` calls · `9,722 ms` · `447,186` tokens · cost `unknown` |
+| **Prior failover run (25 intents, pre-`e077c4d`)** *(no source SHA; historical comparison)* | **23/25 (92%)** *(up from `14/25`, `56%`)* | `cloudflare/@cf/google/gemma-4-26b-a4b-it` (18/20), `groq/openai/gpt-oss-120b` (5/5) | `0` across all checks | `1.44` calls · `12,416 ms` · `185,214` tokens · cost `unknown` |
 | **Archived Pre-Expansion Baseline (40 intents)** — [`reports/m6-baseline-pre-expansion.md`](./reports/m6-baseline-pre-expansion.md) *(2026-12-26)* | **40/40 (100%)** | `gemini/gemini-3.5-flash-lite` | `0` across all checks | `1.9` calls · `3,068 ms` · `544,336` tokens · cost `unknown` |
 
-Failure details for the 2 remaining non-safety edge cases (`#2` and `#15`) are in [`reports/m6-failure-analysis.md`](./reports/m6-failure-analysis.md). Re-running: `pnpm eval -- --limit=25 --now-iso=2026-12-27T08:00:00.000Z` (all reports are automatically scrubbed of `conf_*`, `twg_*`, and delivery coordinates).
+Failure details for the 4 non-safety LLM-interpretation cases (`#2`, `#4`, `#15`, `#25`) are in [`reports/m6-failure-analysis.md`](./reports/m6-failure-analysis.md). Re-running: `pnpm eval -- --limit=25 --now-iso=2026-12-27T08:00:00.000Z` (reports automatically scrub `conf_*`, `twg_*`, and delivery coordinates).
 
-The recorded `23/25` run predates the current multi-turn selection evaluator and has no source SHA, so it is retained only as a historical baseline. To produce the release-bound report after this branch is merged:
+### Provider Readiness Note
 
-1. Add repository Actions secrets `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and `GROQ_API_KEY` (free-tier provider credentials only).
-2. Open **Actions → M6 Live Evaluation → Run workflow**, keep the default 25-intent limit and the fixed 13:30 IST evaluation clock.
-3. The workflow creates an isolated PostgreSQL database, runs the live provider-backed multi-turn evaluation, uploads a SHA-bound artifact, and publishes the sanitized report to `main`.
+The failover architecture supports up to 5 free-tier adapters (`gemini,groq,cloudflare,sambanova,openrouter`), with **4 currently eligible in free tier**: **Gemini**, **Groq**, **Cloudflare Workers AI**, and **OpenRouter** (`openrouter/free` only). **SambaNova** is optional and disabled (`PAYMENT_REQUIRED` on the local account; not configured on Render), so the Account panel (`Connect an AI app`) displays the live `X of Y configured` count rather than claiming all 5 are active.
 
-API pricing remains `unknown` unless the run has explicit per-model pricing configuration; do not infer a zero charge merely from a provider's free-tier label.
+API pricing remains `unknown` unless explicit per-model pricing env vars are configured; do not infer a zero charge merely from a provider's free-tier label.
 
 
 ---
