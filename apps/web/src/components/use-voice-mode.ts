@@ -55,6 +55,8 @@ interface TranscribeResponse {
   notice?: string | null;
 }
 
+const TTS_ENABLED_STORAGE_KEY = 'twiggy_genie_tts_enabled';
+
 const PREFERRED_MEDIA_RECORDER_MIME_TYPES = [
   'audio/webm;codecs=opus',
   'audio/webm',
@@ -124,9 +126,10 @@ export function useVoiceMode(
   const [editableTranscript, setEditableTranscript] = useState('');
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [voiceErrorCode, setVoiceErrorCode] = useState<VoiceErrorCode>(null);
-  const [ttsEnabled, setTtsEnabled] = useState(false);
+  const [ttsEnabled, setTtsEnabledState] = useState(true);
   const [ttsStatus, setTtsStatus] = useState<TtsStatus>('idle');
 
+  const ttsEnabledRef = useRef(true);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -157,6 +160,18 @@ export function useVoiceMode(
     setMediaRecorderSupported(mrOk);
     mediaRecorderSupportedRef.current = mrOk;
     setTtsSupported('speechSynthesis' in window);
+    try {
+      const savedTts = window.localStorage.getItem(TTS_ENABLED_STORAGE_KEY);
+      if (savedTts === 'false') {
+        ttsEnabledRef.current = false;
+        setTtsEnabledState(false);
+      } else if (savedTts === 'true') {
+        ttsEnabledRef.current = true;
+        setTtsEnabledState(true);
+      }
+    } catch {
+      // ignore storage access errors in restricted webviews
+    }
 
     // Probe authenticated-free backend STT status so priority order matches Groq -> Faster-Whisper -> Browser
     void apiFetch<VoiceStatusResponse>('/api/voice/status')
@@ -702,24 +717,49 @@ export function useVoiceMode(
     await startBrowserDictation();
   }, [clearVoiceError, startBrowserDictation, startServerRecording]);
 
+  const setTtsEnabled = useCallback((value: boolean | ((prev: boolean) => boolean)) => {
+    const next = typeof value === 'function' ? value(ttsEnabledRef.current) : value;
+    ttsEnabledRef.current = next;
+    setTtsEnabledState(next);
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(TTS_ENABLED_STORAGE_KEY, String(next));
+      } catch {
+        // ignore storage access errors in restricted webviews
+      }
+      if (!next && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore speech cancellation errors
+        }
+        setTtsStatus('idle');
+      }
+    }
+  }, []);
+
   const speak = useCallback(
     (text: string, overrideLang?: 'en-IN' | 'hi-IN') => {
-      if (!ttsSupported || !ttsEnabled || typeof window === 'undefined') return;
+      if (!ttsSupported || !ttsEnabledRef.current || typeof window === 'undefined') return;
       const clean = text.replace(/[*#`]/g, '').trim().slice(0, 600);
       if (!clean) return;
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(clean);
-      const hasDevanagari = /[\u0900-\u097F]/.test(clean);
-      utterance.lang = overrideLang ?? (hasDevanagari ? 'hi-IN' : speechLang);
-      utterance.onstart = () => setTtsStatus('speaking');
-      utterance.onpause = () => setTtsStatus('paused');
-      utterance.onresume = () => setTtsStatus('speaking');
-      utterance.onend = () => setTtsStatus('idle');
-      utterance.onerror = () => setTtsStatus('idle');
-      window.speechSynthesis.speak(utterance);
-      setTtsStatus('speaking');
+      try {
+        window.speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(clean);
+        const hasDevanagari = /[\u0900-\u097F]/.test(clean);
+        utterance.lang = overrideLang ?? (hasDevanagari ? 'hi-IN' : speechLang);
+        utterance.onstart = () => setTtsStatus('speaking');
+        utterance.onpause = () => setTtsStatus('paused');
+        utterance.onresume = () => setTtsStatus('speaking');
+        utterance.onend = () => setTtsStatus('idle');
+        utterance.onerror = () => setTtsStatus('idle');
+        window.speechSynthesis.speak(utterance);
+        setTtsStatus('speaking');
+      } catch {
+        setTtsStatus('idle');
+      }
     },
-    [speechLang, ttsEnabled, ttsSupported],
+    [speechLang, ttsSupported],
   );
 
   const pauseSpeech = useCallback(() => {
