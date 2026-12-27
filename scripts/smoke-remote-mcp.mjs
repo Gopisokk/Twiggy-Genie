@@ -22,12 +22,25 @@ if (url.pathname.replace(/\/+$/, '') !== '/mcp') {
 const origin = url.origin;
 
 async function getJson(path) {
-  const response = await fetch(new URL(path, origin), {
-    headers: { Accept: 'application/json' },
-    signal: AbortSignal.timeout(120_000),
-  });
-  if (!response.ok) throw new Error(`${path} returned HTTP ${response.status}`);
-  return response.json();
+  let lastError;
+  for (let attempt = 1; attempt <= 8; attempt += 1) {
+    try {
+      const response = await fetch(new URL(path, origin), {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(45_000),
+      });
+      if (!response.ok) {
+        throw new Error(`${path} returned HTTP ${response.status}`);
+      }
+      return await response.json();
+    } catch (error) {
+      lastError = error;
+      if (attempt < 8) {
+        await new Promise((resolve) => setTimeout(resolve, 10_000));
+      }
+    }
+  }
+  throw new Error(`Public endpoint ${path} did not recover after 8 attempts: ${lastError instanceof Error ? lastError.message : String(lastError)}`);
 }
 
 const live = await getJson('/live');
